@@ -33,7 +33,6 @@ const NETWORK: &str = "evm-11155111";
 const W: &str = "0x8ba1f109551bd432803012645ac136ddd64dba72";
 const CHAIN_ID: u64 = 11_155_111;
 const NONCE: u64 = 5;
-const GAS_LIMIT: u128 = 65_000;
 const FEE_CEILING: u128 = 10u128.pow(16);
 const DEST: [u8; 20] = [0xde; 20];
 
@@ -175,7 +174,7 @@ fn assert_signed_by_wallet(unsigned: &[u8], signature: &SignatureBytes, wallet: 
     let sig = k256::ecdsa::Signature::from_slice(&bytes[..64]).unwrap();
     let recid = k256::ecdsa::RecoveryId::from_byte(bytes[64]).unwrap();
     let key = k256::ecdsa::VerifyingKey::recover_from_prehash(&digest, &sig, recid).unwrap();
-    assert_eq!(evm_address(&key.to_encoded_point(true).as_bytes()), wallet, "the wallet address key signed it");
+    assert_eq!(evm_address(key.to_encoded_point(true).as_bytes()), wallet, "the wallet address key signed it");
 }
 
 struct Party<'a> {
@@ -198,7 +197,7 @@ impl<'a> Party<'a> {
             .zip(&self.ledgers)
             .map(|(provider, ledger)| LocalValidator {
                 participant: provider.participant().clone(),
-                validator: CosignValidator { provider, adapter: &EvmAdapter, ledger, reservations: &self.source, generation: Epoch(1) },
+                validator: CosignValidator::new(provider, &EvmAdapter, ledger, &self.source, Epoch(1)),
                 ctx: self.registry.ctx(),
             })
             .collect();
@@ -213,7 +212,7 @@ fn two_of_three_validators_and_the_user_sign_an_evm_transfer() {
     let e = enrolled();
     let r = registry(&e.key);
     let party = Party::new(&r);
-    let candidate = EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, AMOUNT, FEE_CEILING)).unwrap();
+    let candidate = EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, "op-a", AMOUNT, FEE_CEILING)).unwrap();
     let reserved = reservation(root(), "op-a", &r, slot(&r), FEE_CEILING);
     party.source.put(&reserved);
 
@@ -229,7 +228,7 @@ fn a_second_operation_at_a_claimed_slot_is_refused_and_a_fee_bump_is_signed() {
     let e = enrolled();
     let r = registry(&e.key);
     let party = Party::new(&r);
-    let original = EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, AMOUNT, FEE_CEILING)).unwrap();
+    let original = EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, "op-a", AMOUNT, FEE_CEILING)).unwrap();
     let op_a = reservation(root(), "op-a", &r, slot(&r), FEE_CEILING);
     let op_b = reservation(root(), "op-b", &r, slot(&r), FEE_CEILING);
     party.source.put(&op_a);
@@ -237,7 +236,7 @@ fn a_second_operation_at_a_claimed_slot_is_refused_and_a_fee_bump_is_signed() {
     party.sign("evm-a", &original, &op_a).unwrap();
 
     // A fee bump of op-a: new bytes at the same nonce, a higher fee within the ceiling.
-    let bump = EvmAdapter.build_fee_replacement(&r.build_ctx("cand-2", 2, AMOUNT, FEE_CEILING), &original).unwrap();
+    let bump = EvmAdapter.build_fee_replacement(&r.build_ctx("cand-2", 2, "op-a", AMOUNT, FEE_CEILING), &original).unwrap();
     assert_ne!(bump.native_unsigned_bytes, original.native_unsigned_bytes);
     let fee = |c: &Candidate| EvmAdapter.decode_candidate(c, &r.ctx()).unwrap().max_native_fee();
     assert!(fee(&bump) > fee(&original) && fee(&bump).0 <= FEE_CEILING);
@@ -246,7 +245,8 @@ fn a_second_operation_at_a_claimed_slot_is_refused_and_a_fee_bump_is_signed() {
 
     // op-b at op-a's nonce: v1 and v2 hold op-a there and refuse; v3 alone
     // is below the threshold, so nothing is signed.
-    let refused = party.sign("evm-b", &original, &op_b).unwrap_err();
+    let other = EvmAdapter.build_candidate(&r.build_ctx("cand-3", 1, "op-b", AMOUNT, FEE_CEILING)).unwrap();
+    let refused = party.sign("evm-b", &other, &op_b).unwrap_err();
     let refusers: Vec<&ParticipantId> = refused.aborts.iter().map(|a| &a.party).collect();
     assert_eq!(refusers, vec![&pid("v1"), &pid("v2")]);
     for a in &refused.aborts {

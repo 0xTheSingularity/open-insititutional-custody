@@ -33,8 +33,9 @@
 //! whether a published but not yet durable block counts. This engine takes
 //! the safe reading: a reservation counts only when its height is at or
 //! below the durable height ([`EtoHeights::durable`]). The expiry is checked
-//! against the head height ([`EtoHeights::head`]), so a lagging durable
-//! height never extends a reservation's life.
+//! against the head height ([`EtoHeights::head`]), at open and again before
+//! every message a validator processes, so a lagging durable height never
+//! extends a reservation's life and a slow session cannot outlive it.
 //!
 //! No async runtime, network or service code lives here: callers move
 //! [`PeerMessage`]s between parties through [`ValidatorLink`].
@@ -242,6 +243,9 @@ pub fn check_candidate(
     if user.root_id != e.wallet {
         return Err(CosignAbort::Differs(Field::Wallet));
     }
+    if candidate.operation_family_id != e.operation {
+        return Err(CosignAbort::Differs(Field::Operation));
+    }
     let decoded = adapter.decode_candidate(candidate, ctx).map_err(CosignAbort::Adapter)?;
     if decoded.network_id() != &e.network || e.nonce_slot.network != e.network {
         return Err(CosignAbort::Differs(Field::Network));
@@ -323,9 +327,25 @@ pub struct CosignValidator<'a> {
     pub reservations: &'a dyn ReservationSource,
     /// This signer instance's generation (§6.3).
     pub generation: Epoch,
+    /// The reservation each open session was opened for, so `advance`
+    /// re-checks that reservation and not one a requester names later.
+    sessions: std::sync::Mutex<std::collections::BTreeMap<SigningSessionId, (RootId, OperationFamilyId)>>,
 }
 
-impl CosignValidator<'_> {
+impl<'a> CosignValidator<'a> {
+    pub fn new(
+        provider: &'a dyn CryptoProvider,
+        adapter: &'a dyn ChainAdapter,
+        ledger: &'a dyn OneTimeStateLedger,
+        reservations: &'a dyn ReservationSource,
+        generation: Epoch,
+    ) -> Self {
+        CosignValidator { provider, adapter, ledger, reservations, generation, sessions: Default::default() }
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<SigningSessionId, (RootId, OperationFamilyId)>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
     /// Open a session for `request`: look the reservation up, run
     /// [`check_candidate`] with `ctx` (this validator's registry objects and
     /// chain evidence), claim `(nonce slot, operation)` in the ledger, then
@@ -339,6 +359,12 @@ impl CosignValidator<'_> {
             return Err(CosignAbort::Differs(Field::Operation));
         }
         let checked = check_candidate(self.adapter, request.candidate, ctx, &reservation)?;
+        // The wallet key in `ctx` must be the address key this validator's
+        // own backend holds for the user, so the sender is bound to it.
+        let address_key = self.provider.user_address_key(&checked.network_key_id, &checked.party.key).map_err(|_| CosignAbort::NotUserKey)?;
+        if address_key != ctx.key.public_key {
+            return Err(CosignAbort::Differs(Field::Wallet));
+        }
         claim(self.ledger, &checked.party)?;
         let step = self
             .provider
@@ -352,12 +378,45 @@ impl CosignValidator<'_> {
                 self.generation,
             )
             .map_err(CosignAbort::Session)?;
+        self.sessions().insert(request.session_id.clone(), (request.wallet, request.operation.clone()));
         step_result(step)
     }
 
-    /// Feed one peer message to an open session.
+    /// Feed one peer message to a session this validator opened. Reads the
+    /// session's reservation again first: once ETO's head reaches its
+    /// expiry, or the reservation is gone, the session is aborted and no
+    /// share leaves.
     pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage) -> Result<ProtocolStep, CosignAbort> {
-        step_result(self.provider.advance_protocol(session_id, message, self.ledger).map_err(CosignAbort::Session)?)
+        let (wallet, operation) = self
+            .sessions()
+            .get(session_id)
+            .cloned()
+            .ok_or_else(|| CosignAbort::Session(OicError::new(ErrorCode::NotFound, format!("no co-sign session {session_id}"))))?;
+        let fresh = match self.reservations.finalized(&wallet, &operation) {
+            Err(e) => Err(CosignAbort::Source(e)),
+            Ok(None) => Err(CosignAbort::NoReservation),
+            Ok(Some(r)) if r.heights.head >= r.expectation.expiry_height => {
+                Err(CosignAbort::Expired { expiry_height: r.expectation.expiry_height, head_height: r.heights.head })
+            }
+            Ok(Some(_)) => Ok(()),
+        };
+        if let Err(abort) = fresh {
+            self.abort(session_id);
+            return Err(abort);
+        }
+        let step = step_result(self.provider.advance_protocol(session_id, message, self.ledger).map_err(CosignAbort::Session)?)?;
+        if matches!(step, ProtocolStep::Share(_) | ProtocolStep::Complete(_)) {
+            self.sessions().remove(session_id);
+        }
+        Ok(step)
+    }
+
+    /// Stop a session that will not finish: the backend wipes its one-time
+    /// state. The native nonce claim stays in the ledger.
+    pub fn abort(&self, session_id: &SigningSessionId) {
+        if self.sessions().remove(session_id).is_some() {
+            let _ = self.provider.abort_session(session_id, "abandoned by the co-sign driver");
+        }
     }
 }
 
@@ -382,6 +441,8 @@ pub trait ValidatorLink {
     fn open(&self, request: &SessionRequest<'_>) -> Result<ProtocolStep, CosignAbort>;
     /// [`CosignValidator::advance`] on that validator.
     fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage) -> Result<ProtocolStep, CosignAbort>;
+    /// [`CosignValidator::abort`] on that validator.
+    fn abort(&self, session_id: &SigningSessionId);
 }
 
 /// An in-process validator: a [`CosignValidator`] with its verify context.
@@ -400,6 +461,9 @@ impl ValidatorLink for LocalValidator<'_> {
     }
     fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage) -> Result<ProtocolStep, CosignAbort> {
         self.validator.advance(session_id, message)
+    }
+    fn abort(&self, session_id: &SigningSessionId) {
+        self.validator.abort(session_id)
     }
 }
 
@@ -499,23 +563,30 @@ impl CosignDriver<'_> {
             if chosen.len() < self.threshold {
                 break;
             }
-            let session_id = SigningSessionId::new(format!("{session_prefix}/{attempt}"))
-                .ok_or_else(|| NotCosigned { aborts: vec![AbortEvidence { session_id: None, party: me.clone(), abort: CosignAbort::Session(OicError::invalid_request("session prefix is not a valid id")) }] })?;
+            let Some(session_id) = SigningSessionId::new(format!("{session_prefix}/{attempt}")) else {
+                aborts.push(AbortEvidence { session_id: None, party: me.clone(), abort: CosignAbort::Session(OicError::invalid_request("session prefix is not a valid id")) });
+                break;
+            };
             match self.attempt(&session_id, candidate, &checked, &chosen) {
-                Ok(signature) => {
-                    let transaction = self
-                        .adapter
-                        .assemble_signed_transaction(candidate, ctx.key, std::slice::from_ref(&signature))
-                        .map_err(|e| NotCosigned { aborts: vec![AbortEvidence { session_id: Some(session_id.clone()), party: me.clone(), abort: CosignAbort::Adapter(e) }] })?;
-                    let validators = chosen.iter().map(|v| v.participant().clone()).collect();
-                    return Ok(Cosigned { transaction, signature, session_id, validators, aborts });
-                }
+                Ok(signature) => match self.adapter.assemble_signed_transaction(candidate, ctx.key, std::slice::from_ref(&signature)) {
+                    Ok(transaction) => {
+                        let validators = chosen.iter().map(|v| v.participant().clone()).collect();
+                        return Ok(Cosigned { transaction, signature, session_id, validators, aborts });
+                    }
+                    Err(e) => {
+                        aborts.push(AbortEvidence { session_id: Some(session_id), party: me.clone(), abort: CosignAbort::Adapter(e) });
+                        break;
+                    }
+                },
                 Err(evidence) => {
-                    self.user.abort(&session_id);
+                    // `attempt` blames only the chosen validators or the
+                    // user, so every pass either leaves a validator out of
+                    // the next subset or stops here.
                     let user_failed = evidence.iter().any(|a| a.party == me);
-                    failed.extend(evidence.iter().map(|a| a.party.clone()));
+                    let before = failed.len();
+                    failed.extend(evidence.iter().filter(|a| chosen.iter().any(|v| *v.participant() == a.party)).map(|a| a.party.clone()));
                     aborts.extend(evidence);
-                    if user_failed {
+                    if user_failed || failed.len() == before {
                         break;
                     }
                 }
@@ -524,7 +595,11 @@ impl CosignDriver<'_> {
         Err(NotCosigned { aborts })
     }
 
-    /// One session with `chosen`; on failure, the evidence naming whom to leave out.
+    /// One session with `chosen`; on failure, the evidence naming whom to
+    /// leave out. Evidence only ever names a chosen validator or the user.
+    /// A failed attempt aborts the validator sessions it opened and the user
+    /// session it started, and nothing else: another call's session under
+    /// the same id is left alone.
     fn attempt(
         &self,
         session_id: &SigningSessionId,
@@ -532,15 +607,53 @@ impl CosignDriver<'_> {
         checked: &CheckedCandidate,
         chosen: &[&dyn ValidatorLink],
     ) -> Result<SignatureBytes, Vec<AbortEvidence>> {
+        let (mut opened, mut user_started) = (0, false);
+        let result = self.run(session_id, candidate, checked, chosen, &mut opened, &mut user_started);
+        if result.is_err() {
+            for v in &chosen[..opened] {
+                v.abort(session_id);
+            }
+            if user_started {
+                self.user.abort(session_id);
+            }
+        }
+        result
+    }
+
+    fn run(
+        &self,
+        session_id: &SigningSessionId,
+        candidate: &Candidate,
+        checked: &CheckedCandidate,
+        chosen: &[&dyn ValidatorLink],
+        opened: &mut usize,
+        user_started: &mut bool,
+    ) -> Result<SignatureBytes, Vec<AbortEvidence>> {
         let me = self.user.participant().clone();
         let mut participants: Vec<ParticipantId> = chosen.iter().map(|v| v.participant().clone()).collect();
         participants.push(me.clone());
-        let blame = |party: &ParticipantId, abort: CosignAbort| -> Vec<AbortEvidence> {
-            let culprits = match &abort {
-                CosignAbort::Session(e) if !e.culprits.is_empty() => e.culprits.clone(),
-                _ => vec![party.clone()],
+        let is_validator = |p: &ParticipantId| chosen.iter().any(|v| v.participant() == p);
+        let evidence = |parties: Vec<ParticipantId>, abort: CosignAbort| -> Vec<AbortEvidence> {
+            parties.into_iter().map(|p| AbortEvidence { session_id: Some(session_id.clone()), party: p, abort: abort.clone() }).collect()
+        };
+        // A backend's culprits count only when they are chosen validators;
+        // otherwise blame `fallback`. A reporter cannot name an outsider
+        // (or the user) to keep itself in the next subset.
+        let blame = |fallback: Vec<ParticipantId>, abort: CosignAbort| -> Vec<AbortEvidence> {
+            let culprits: Vec<ParticipantId> = match &abort {
+                CosignAbort::Session(e) => e.culprits.iter().filter(|p| is_validator(p)).cloned().collect(),
+                _ => Vec::new(),
             };
-            culprits.into_iter().map(|p| AbortEvidence { session_id: Some(session_id.clone()), party: p, abort: abort.clone() }).collect()
+            evidence(if culprits.is_empty() { fallback } else { culprits }, abort)
+        };
+        // The validators to blame for a refusal of message `m` by `receiver`:
+        // the receiver, and the sender when it is a validator.
+        let receiver_and_sender = |receiver: &ParticipantId, m: &PeerMessage| -> Vec<ParticipantId> {
+            let mut out = vec![receiver.clone()];
+            if is_validator(&m.from) && m.from != *receiver {
+                out.push(m.from.clone());
+            }
+            out
         };
         let request = SessionRequest {
             session_id: session_id.clone(),
@@ -557,36 +670,54 @@ impl CosignDriver<'_> {
             ProtocolStep::Waiting | ProtocolStep::Complete(_) | ProtocolStep::Aborted(_) => {}
         };
         for v in chosen {
-            let step = v.open(&request).map_err(|a| blame(v.participant(), a))?;
+            let step = v.open(&request).map_err(|a| blame(vec![v.participant().clone()], a))?;
+            *opened += 1;
             absorb(v.participant(), step, &mut queue);
         }
-        let first = self.user.start(session_id, &checked.payload, &participants, &checked.party).map_err(|e| blame(&me, CosignAbort::Session(e)))?;
+        let first = self.user.start(session_id, &checked.payload, &participants, &checked.party).map_err(|e| evidence(vec![me.clone()], CosignAbort::Session(e)))?;
+        *user_started = true;
         queue.extend(first);
         let mut seen = Vec::new();
         loop {
             while let Some(m) = queue.pop_front() {
                 for v in chosen.iter().filter(|v| *v.participant() != m.from && m.to.as_ref().is_none_or(|to| to == v.participant())) {
-                    let step = v.advance(session_id, &m).map_err(|a| blame(v.participant(), a))?;
+                    let step = v.advance(session_id, &m).map_err(|a| blame(receiver_and_sender(v.participant(), &m), a))?;
                     absorb(v.participant(), step, &mut queue);
                 }
                 if m.from != me && m.to.as_ref().is_none_or(|to| *to == me) {
-                    let step = self.user.advance(session_id, &m, self.ledger).map_err(|e| blame(&me, user_abort(e)))?;
-                    let step = step_result(step).map_err(|a| blame(&me, a))?;
+                    // The user's own slot conflict stops the driver; any other
+                    // refusal of a validator's message is that validator's.
+                    let sender = if is_validator(&m.from) { vec![m.from.clone()] } else { vec![me.clone()] };
+                    let step = self.user.advance(session_id, &m, self.ledger).map_err(|e| match user_abort(e) {
+                        a @ CosignAbort::SlotClaimed(_) => evidence(vec![me.clone()], a),
+                        a => blame(sender.clone(), a),
+                    })?;
+                    let step = step_result(step).map_err(|a| blame(sender.clone(), a))?;
                     absorb(&me, step, &mut queue);
                 }
                 seen.push(m);
             }
-            let relayed = self.user.relay(&seen, &checked.payload, &participants).map_err(|e| blame(&me, CosignAbort::Session(e)))?;
+            let relayed = self.user.relay(&seen, &checked.payload, &participants).map_err(|e| evidence(vec![me.clone()], CosignAbort::Session(e)))?;
             if relayed.is_empty() {
                 break;
             }
             queue.extend(relayed);
         }
-        let missing: Vec<ParticipantId> = participants.iter().filter(|p| !shares.iter().any(|(s, _)| s == *p)).cloned().collect();
-        if !missing.is_empty() {
-            return Err(missing.into_iter().map(|p| AbortEvidence { session_id: Some(session_id.clone()), party: p, abort: CosignAbort::Stalled }).collect());
+        if shares.len() < participants.len() {
+            // A silent validator blocks every share; blame the ones that sent
+            // nothing, else the validators without a share, else the user.
+            let silent: Vec<ParticipantId> = chosen.iter().map(|v| v.participant().clone()).filter(|p| !seen.iter().any(|m| m.from == *p)).collect();
+            let unshared: Vec<ParticipantId> = chosen.iter().map(|v| v.participant().clone()).filter(|p| !shares.iter().any(|(s, _)| s == p)).collect();
+            let parties = if !silent.is_empty() {
+                silent
+            } else if !unshared.is_empty() {
+                unshared
+            } else {
+                vec![me.clone()]
+            };
+            return Err(evidence(parties, CosignAbort::Stalled));
         }
-        self.user.aggregate(session_id, &shares).map_err(|e| blame(&me, CosignAbort::Session(e)))
+        self.user.aggregate(session_id, &shares).map_err(|e| blame(vec![me.clone()], CosignAbort::Session(e)))
     }
 }
 

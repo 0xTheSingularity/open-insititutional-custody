@@ -104,7 +104,7 @@ impl ValidatorLink for Offline {
     }
     fn advance(&self, _session_id: &SigningSessionId, _message: &PeerMessage) -> Result<ProtocolStep, CosignAbort> {
         Err(CosignAbort::Session(OicError::new(ErrorCode::AuthorityUnavailable, "validator unreachable")))
-    }
+    }    fn abort(&self, _session_id: &SigningSessionId) {}
 }
 
 /// The registry objects a party verifies a candidate with.
@@ -130,7 +130,7 @@ impl Registry {
     }
 
     /// The builder's view of an intent for `amount` with fee limit `max_fee`.
-    pub fn build_ctx(&self, candidate: &str, revision: u32, amount: u128, max_fee: u128) -> oic_adapter_api::BuildContext {
+    pub fn build_ctx(&self, candidate: &str, revision: u32, family: &str, amount: u128, max_fee: u128) -> oic_adapter_api::BuildContext {
         oic_adapter_api::BuildContext {
             intent: Intent {
                 schema_version: 1,
@@ -164,7 +164,7 @@ impl Registry {
             evidence: self.evidence.clone(),
             candidate_id: CandidateId::unchecked(candidate),
             candidate_revision: revision,
-            operation_family_id: OperationFamilyId::unchecked("family-1"),
+            operation_family_id: OperationFamilyId::unchecked(family),
             built_at: UnixSeconds(OBSERVED_AT + 10),
         }
     }

@@ -124,14 +124,19 @@ fn slot(registry: &Registry) -> NativeNonceSlot {
     NativeNonceSlot { network: NetworkId::unchecked(DEVNET), account: format!("{}@{}", registry.wallet.address_display, to_base58(&BLOCKHASH)), nonce: 0 }
 }
 
+/// The transfer candidate of operation `op-1`.
 fn candidate(registry: &Registry) -> Candidate {
-    SolanaAdapter.build_candidate(&registry.build_ctx("cand-1", 1, AMOUNT, 10_000_000)).unwrap()
+    candidate_for(registry, "op-1")
+}
+
+fn candidate_for(registry: &Registry, operation: &str) -> Candidate {
+    SolanaAdapter.build_candidate(&registry.build_ctx("cand-1", 1, operation, AMOUNT, 10_000_000)).unwrap()
 }
 
 fn validator<'a>(provider: &'a FrostEd25519Provider, ledger: &'a dyn OneTimeStateLedger, source: &'a dyn ReservationSource, registry: &'a Registry) -> LocalValidator<'a> {
     LocalValidator {
         participant: provider.participant().clone(),
-        validator: CosignValidator { provider, adapter: &SolanaAdapter, ledger, reservations: source, generation: Epoch(1) },
+        validator: CosignValidator::new(provider, &SolanaAdapter, ledger, source, Epoch(1)),
         ctx: registry.ctx(),
     }
 }
@@ -220,12 +225,8 @@ fn each_field_that_differs_from_the_reservation_is_refused_before_the_ledger() {
         let links: Vec<&dyn ValidatorLink> = links.iter().map(|l| l as &dyn ValidatorLink).collect();
         let driver = CosignDriver { user: &FrostUser(&net.user), ledger: &user_ledger, adapter: &SolanaAdapter, threshold: 2 };
         let refused = driver.sign(&format!("u-{name}"), &c, &r.ctx(), &bad, &links).unwrap_err();
-        // The user's own check has no operation lookup: an operation id the
-        // validators would not find is the user's to choose.
-        if name != "operation" {
-            assert_eq!(refused.aborts, vec![AbortEvidence { session_id: None, party: net.user.participant().clone(), abort: expected.clone() }], "{name}");
-            assert_eq!((user_ledger.writes(), validator_ledger.writes()), (0, 0), "{name}: nothing was written");
-        }
+        assert_eq!(refused.aborts, vec![AbortEvidence { session_id: None, party: net.user.participant().clone(), abort: expected.clone() }], "{name}");
+        assert_eq!((user_ledger.writes(), validator_ledger.writes()), (0, 0), "{name}: nothing was written");
     }
 
     // No reservation at all.
@@ -297,7 +298,8 @@ fn a_crash_after_the_claim_does_not_bring_the_record_back() {
     let ledger = FileLedger::open_fenced(&log, mark()).unwrap();
     let provider = &net.vs[0];
     let v1 = validator(provider, &ledger, &source, r);
-    match v1.open(&request(&c, "crash-2", "op-2", &net)) {
+    let c2 = candidate_for(r, "op-2");
+    match v1.open(&request(&c2, "crash-2", "op-2", &net)) {
         Err(CosignAbort::SlotClaimed(e)) => assert_eq!(e.code, ErrorCode::ResourceConflict),
         other => panic!("op-2 at op-1's slot must be refused, got {other:?}"),
     }
@@ -316,4 +318,119 @@ fn a_crash_after_the_claim_does_not_bring_the_record_back() {
     std::fs::write(&log, before).unwrap();
     let err = FileLedger::open_fenced(&log, mark()).err().expect("a rolled-back ledger must not open");
     assert_eq!(err.code, ErrorCode::RecoveryRequired);
+}
+
+/// Opens its session but never sends a message.
+struct Silent<'a>(LocalValidator<'a>);
+
+impl ValidatorLink for Silent<'_> {
+    fn participant(&self) -> &ParticipantId {
+        self.0.participant()
+    }
+    fn open(&self, request: &SessionRequest<'_>) -> Result<ProtocolStep, CosignAbort> {
+        self.0.open(request).map(|_| ProtocolStep::Waiting)
+    }
+    fn advance(&self, _session_id: &SigningSessionId, _message: &PeerMessage) -> Result<ProtocolStep, CosignAbort> {
+        Ok(ProtocolStep::Waiting)
+    }
+    fn abort(&self, session_id: &SigningSessionId) {
+        self.0.abort(session_id)
+    }
+}
+
+/// Fails in round 2 and names a party outside the session as the culprit.
+struct Framer<'a>(LocalValidator<'a>);
+
+impl ValidatorLink for Framer<'_> {
+    fn participant(&self) -> &ParticipantId {
+        self.0.participant()
+    }
+    fn open(&self, request: &SessionRequest<'_>) -> Result<ProtocolStep, CosignAbort> {
+        self.0.open(request)
+    }
+    fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage) -> Result<ProtocolStep, CosignAbort> {
+        if message.round == 2 {
+            return Err(CosignAbort::Session(OicError::misbehaving(vec![pid("ghost")], "blames someone else")));
+        }
+        self.0.advance(session_id, message)
+    }
+    fn abort(&self, session_id: &SigningSessionId) {
+        self.0.abort(session_id)
+    }
+}
+
+#[test]
+fn a_validator_that_fails_mid_session_is_left_out_of_the_retry() {
+    let net = net();
+    let r = &net.registry;
+    let c = candidate(r);
+    let reserved = reservation(root(), "op-1", r, slot(r), FEE);
+    let source = Reservations::of(&[&reserved]);
+
+    for (name, misbehaves) in [("silent", true), ("framer", false)] {
+        let ledgers: Vec<InMemoryLedger> = (0..3).map(|_| InMemoryLedger::new()).collect();
+        let v1 = validator(&net.vs[0], &ledgers[0], &source, r);
+        let bad: Box<dyn ValidatorLink> = if misbehaves { Box::new(Silent(v1)) } else { Box::new(Framer(v1)) };
+        let v2 = validator(&net.vs[1], &ledgers[1], &source, r);
+        let v3 = validator(&net.vs[2], &ledgers[2], &source, r);
+        let user_ledger = InMemoryLedger::new();
+        let driver = CosignDriver { user: &FrostUser(&net.user), ledger: &user_ledger, adapter: &SolanaAdapter, threshold: 2 };
+
+        let signed = driver.sign(&format!("sol-{name}"), &c, &r.ctx(), &reserved, &[bad.as_ref(), &v2, &v3]).unwrap();
+
+        assert_eq!(signed.validators, vec![net.vs[1].participant().clone(), net.vs[2].participant().clone()], "{name}");
+        let blamed: Vec<&ParticipantId> = signed.aborts.iter().map(|a| &a.party).collect();
+        assert_eq!(blamed, vec![net.vs[0].participant()], "{name}: only the misbehaving validator is blamed");
+        assert_signed_by_wallet(signed.transaction.signed_bytes.as_slice(), c.native_unsigned_bytes.as_slice(), r.wallet.address.as_slice());
+        // v2's session of the failed first attempt was aborted, not left open.
+        let first = SigningSessionId::unchecked(format!("sol-{name}/1"));
+        let poke = PeerMessage {
+            session_id: first.clone(),
+            key_id: KeyId::unchecked(NET),
+            key_epoch: Epoch(1),
+            from: net.vs[2].participant().clone(),
+            from_generation: Epoch(1),
+            to: None,
+            round: 1,
+            sequence: 9,
+            protocol_version: oic_crypto_provider_frost_ed25519::user_share::USER_PROTOCOL_VERSION.into(),
+            payload: Bytes(vec![]),
+        };
+        assert!(matches!(net.vs[1].advance_protocol(&first, &poke, &ledgers[1]), Ok(ProtocolStep::Aborted(_))), "{name}");
+    }
+}
+
+/// The first two lookups (the opens) see the head before expiry; every
+/// later one sees it at expiry.
+struct Ticking(FinalizedReservation, std::sync::atomic::AtomicUsize);
+
+impl ReservationSource for Ticking {
+    fn finalized(&self, _wallet: &RootId, _operation: &OperationFamilyId) -> OicResult<Option<FinalizedReservation>> {
+        let mut r = self.0.clone();
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2 {
+            r.heights.head = r.expectation.expiry_height;
+        }
+        Ok(Some(r))
+    }
+}
+
+#[test]
+fn a_session_opened_before_expiry_releases_no_share_after_it() {
+    let net = net();
+    let r = &net.registry;
+    let c = candidate(r);
+    let reserved = reservation(root(), "op-1", r, slot(r), FEE);
+    let source = Ticking(reserved.clone(), Default::default());
+    let ledgers: Vec<InMemoryLedger> = (0..2).map(|_| InMemoryLedger::new()).collect();
+    let v1 = validator(&net.vs[0], &ledgers[0], &source, r);
+    let v2 = validator(&net.vs[1], &ledgers[1], &source, r);
+    let user_ledger = InMemoryLedger::new();
+    let driver = CosignDriver { user: &FrostUser(&net.user), ledger: &user_ledger, adapter: &SolanaAdapter, threshold: 2 };
+
+    let refused = driver.sign("sol-late", &c, &r.ctx(), &reserved, &[&v1, &v2]).unwrap_err();
+
+    assert!(!refused.aborts.is_empty());
+    for a in &refused.aborts {
+        assert_eq!(a.abort, CosignAbort::Expired { expiry_height: EXPIRY, head_height: EXPIRY }, "{a:?}");
+    }
 }
