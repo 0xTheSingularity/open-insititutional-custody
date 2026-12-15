@@ -2033,6 +2033,64 @@ fn allowance_inventory_follows_approval_logs() {
     assert_eq!(r.allowance_inventory(&profile, &[0x99; 20]).unwrap_err().code, ErrorCode::InvalidRequest);
 }
 
+/// A store indexed before the current allowance log parsing (Permit2),
+/// or rewritten by an older binary that drops the version, serves no
+/// inventory until `sync` has rescanned the whole history from genesis.
+/// Verify: `cargo test -p oic-service-reconciler --test money_loop allowance_index_from_an_older`.
+#[test]
+fn allowance_index_from_an_older_parser_is_rescanned_before_use() {
+    let world = World::new();
+    let mut evm = evm_chain(&world);
+    let sk = k256::ecdsa::SigningKey::from_bytes(&[0x32; 32].into()).unwrap();
+    let owner = address_of(&sk).unwrap();
+    evm.chain.wallet.address = Bytes(owner.to_vec());
+    let c = &evm.chain;
+    let token: [u8; 20] = match &c.asset.asset {
+        AssetKind::Erc20 { contract } => contract.as_slice().try_into().unwrap(),
+        _ => unreachable!(),
+    };
+    evm.sim.fund(owner, 10u128.pow(18)).unwrap();
+    evm.sim.mine().unwrap();
+    let (base, prio) = evm.sim.fees();
+    let tx = oic_adapter_evm::tx::Eip1559Tx {
+        chain_id: evm.sim.chain_id(),
+        nonce: 0,
+        max_priority_fee_per_gas: prio,
+        max_fee_per_gas: 2 * base + prio,
+        gas_limit: 60_000,
+        to: token,
+        value: 0,
+        data: [SELECTOR_APPROVE.to_vec(), vec![0; 12], vec![0x51; 20], vec![0xff; 32]].concat(),
+        access_list: vec![],
+    };
+    evm.sim.submit(&sign_eip1559(&sk, &tx).unwrap()).unwrap();
+    evm.sim.mine().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("operations.json");
+    let r = reconciler(Arc::new(OperationsStore::open(&path).unwrap()));
+    enroll(&r, c, &native(c));
+    let source = EvmBlocks(evm.sim.clone());
+    let profile = c.profile.chain_profile_id.clone();
+    r.sync(&source).unwrap();
+    assert_eq!(r.allowance_inventory(&profile, &owner).unwrap().entries.len(), 1);
+    drop(r);
+    // What an older parser left: no version, and an approval it never indexed.
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let fields = snapshot.as_object_mut().unwrap();
+    assert!(fields.remove("allowance_index_version").is_some());
+    fields.insert("approvals".into(), serde_json::json!({}));
+    std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+    let r = reconciler(Arc::new(OperationsStore::open(&path).unwrap()));
+    // Not an empty inventory: a refusal to answer until rescanned.
+    assert_eq!(r.allowance_inventory(&profile, &owner).unwrap_err().code, ErrorCode::StaleEvidence);
+    let head = source.head();
+    assert_eq!(r.allowance_pairs(&profile, &owner, &head).unwrap_err().code, ErrorCode::StaleEvidence);
+    r.sync(&source).unwrap();
+    assert_eq!(r.allowance_inventory(&profile, &owner).unwrap().entries.len(), 1, "the rescan restored the approval");
+    let pairs = r.allowance_pairs(&profile, &owner, &source.head()).unwrap();
+    assert_eq!(pairs.pairs.len(), 1);
+}
+
 /// A token the admin quorum enrolls after the wallet was enrolled is
 /// journaled from then on, and the provisioning-time re-enrollment on
 /// restart keeps it.

@@ -6,7 +6,7 @@
 //!
 //! | Adapter | Asset | Items |
 //! |---|---|---|
-//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `allowances:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>`, `code_bytes:<contract>` and the contract's proxy slots `storage:<contract>:<slot>` (`PROXY_SLOTS`) |
+//! | EVM | native, ERC-20 | `chain_id`, `genesis_hash`, `base_fee`, `priority_fee`, `nonce:<sender>`, `code:<sender>`, `allowances:<sender>`, `gas_estimate` for the exact transfer call; ERC-20 adds `code:<contract>`, `code_bytes:<contract>`, the contract's proxy slots `storage:<contract>:<slot>` (`PROXY_SLOTS`) and `loupe:<contract>` (EIP-2535 loupe probe) |
 //! | Bitcoin | native | `genesis_hash`, `fee_rate`, and `utxo:<txid>:<vout>` for every unspent output paying the wallet's `wpkh()` script |
 //! | XRPL | native | `network_id`, `ledger`, `account:<sender>`, `account:<destination>` (from the validated ledger) |
 //! | Solana | native, SPL | `genesis_hash`, `recent_blockhash`, `blockhash_last_valid_height`, `lamports_per_signature`, `rent_exempt_minimum:token_account` (and `cu_limit`/`cu_price` when the chain publishes them); SPL adds `token_account:<source ATA>`, `token_account:<destination ATA>` and `mint:<mint>`; v0 candidates add `alt:<table>` per lookup table |

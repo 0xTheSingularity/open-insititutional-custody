@@ -19,7 +19,7 @@ use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_evm::address::{keccak256, Address};
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, loupe_key, loupe_probe, call_probe, probe_result, ProbeOutcome, ALLOWANCE_READ_GAS, ALLOWANCE_READ_MAX_OUT, AllowanceEntry, AllowanceInventory, PERMIT2_ADDRESS, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
 use oic_adapter_evm::{gas_limit_for_estimate, network_binding, recover_address, EvmFeeModel, ADAPTER_ID, VERSION_TYPE2};
@@ -403,7 +403,8 @@ impl EvmRpcClient {
     /// `priority_fee` (and `l1_fee_params` under [`EvmFeeModel::OpStack`]).
     /// For each sender it adds `nonce:` and `code:` (the adapter refuses a
     /// sender with code, such as an EIP-7702 delegation); for each contract
-    /// it adds `code:`, `code_bytes:` and every slot in `PROXY_SLOTS`; with `gas_call` it runs
+    /// it adds `code:`, `code_bytes:`, every slot in `PROXY_SLOTS` and the
+    /// `loupe:` probe that reveals an EIP-2535 diamond; with `gas_call` it runs
     /// `eth_estimateGas` for exactly that call and adds `gas_estimate`.
     ///
     /// For an adapter-built transfer pass the wallet as sender, the ERC-20
@@ -414,9 +415,10 @@ impl EvmRpcClient {
     /// `StaleEvidence`; there is no fallback gas limit.
     ///
     /// The bundle does not carry the sender's `allowances:` item: a node
-    /// cannot list outstanding ERC-20 allowances, so the caller inserts the
-    /// inventory from `oic_service_reconciler::Reconciler::allowance_inventory`
-    /// (indexed from this client's Approval logs) under
+    /// cannot list outstanding allowances, so the caller takes the pairs
+    /// `oic_service_reconciler::Reconciler::allowance_pairs` indexed from
+    /// this client's logs, reads them with [`Self::live_allowance_inventory`]
+    /// at the bundle's state, inserts the result under
     /// `oic_adapter_evm::evidence::allowances_key(&sender)` and then calls
     /// [`Self::attest`], because the inserted item is not covered by the
     /// attestation `build_evidence` made. Without it the adapter refuses
@@ -440,6 +442,11 @@ impl EvmRpcClient {
                 )?;
                 items.insert(storage_key(contract, &slot), Bytes(word.to_vec()));
             }
+            // The probe turns a reverting facetAddresses() into data, so a
+            // node error still fails the bundle.
+            let call = json!({ "data": to_hex(&loupe_probe(contract)) });
+            let probe = data_bytes(&self.rpc.call_value("eth_call", json!([call, block_ref(&view)]))?, "loupe probe")?;
+            items.insert(loupe_key(contract), Bytes(probe));
         }
         // Without a gas call there is no gas limit to price the operator fee
         // for; 0 makes the adapter refuse any transaction built on it.
@@ -543,6 +550,79 @@ impl EvmRpcClient {
             verifier_version: VERIFIER_VERSION.to_string(),
             items,
         })
+    }
+
+    /// The allowance inventory of `owner` at `state` (a bundle's state),
+    /// with every value read from the chain there: `allowance(owner,
+    /// spender)` on the token for ERC-20 pairs, and Permit2's
+    /// `allowance(owner, token, spender)` amount for Permit2 pairs.
+    ///
+    /// `pairs` are the reconciler's [`oic_service_reconciler::AllowancePairs`]
+    /// as of exactly `state` (`Reconciler::allowance_pairs(.., &state)`), so
+    /// every pair a log named up to the evidence block is read; a value
+    /// changed without a log (spent by `transferFrom`, raised by a token
+    /// that does not emit `Approval`) is then the chain's own. A Permit2
+    /// amount counts even after its expiration: an expired allowance is
+    /// revoked only by `Lockdown` or a new approval, and the refusal stays
+    /// conservative.
+    ///
+    /// Each read runs through `oic_adapter_evm::evidence::call_probe` with
+    /// `ALLOWANCE_READ_GAS` and `ALLOWANCE_READ_MAX_OUT`, so a contract that
+    /// reverts, runs out of gas, answers too much or in another shape is
+    /// data, not an error: the pair keeps the value its logs had set by the
+    /// evidence block. Any contract can emit an `Approval`-shaped log naming
+    /// the wallet, and such a log must not fail evidence; the result is
+    /// never less than the logs alone show. At most
+    /// [`MAX_LIVE_ALLOWANCE_PAIRS`] pairs are read, one bounded `eth_call`
+    /// each. Errors: `StaleEvidence` when the pairs are not as of `state` or
+    /// a node call fails, `UnsupportedCapability` above the pair bound
+    /// (never a partial inventory), `InvalidRequest` for a pair that is not
+    /// 20/20/32 bytes. Pairs no log ever named cannot be read;
+    /// see `oic_adapter_evm::evidence::AllowanceInventory`. Test:
+    /// `live_allowances_follow_the_chain_not_the_logs` (tests/evm_allowances.rs).
+    pub fn live_allowance_inventory(&self, owner: &Address, pairs: &oic_service_reconciler::AllowancePairs, state: &StateReference) -> OicResult<AllowanceInventory> {
+        if pairs.as_of_height != state.height || pairs.as_of_hash != state.hash {
+            return Err(OicError::stale_evidence(format!(
+                "allowance pairs are as of block {}, not the evidence block {}",
+                pairs.as_of_height, state.height
+            )));
+        }
+        if pairs.pairs.len() > MAX_LIVE_ALLOWANCE_PAIRS {
+            return Err(OicError::unsupported(format!(
+                "the wallet's logs name {} allowance pairs, above the {MAX_LIVE_ALLOWANCE_PAIRS} one evidence build reads; refusing rather than skipping any",
+                pairs.pairs.len()
+            )));
+        }
+        let at = json!({ "blockHash": to_hex(state.hash.as_slice()), "requireCanonical": true });
+        let word = |w: &[u8]| -> Vec<u8> { [&[0u8; 12][..], w].concat() };
+        let mut entries = Vec::new();
+        for p in &pairs.pairs {
+            let (Ok(token), Ok(spender)) = (<Address>::try_from(p.token.as_slice()), <Address>::try_from(p.spender.as_slice())) else {
+                return Err(OicError::invalid_request("allowance pairs must name 20-byte token and spender addresses"));
+            };
+            if p.last_logged.len() != 32 {
+                return Err(OicError::invalid_request("allowance pair's logged value must be 32 bytes"));
+            }
+            let (target, data, out_len) = if p.permit2 {
+                // allowance(address,address,address) -> (uint160, uint48, uint48)
+                (PERMIT2_ADDRESS, [&[0x92, 0x7d, 0xa1, 0x05][..], &word(owner), &word(&token), &word(&spender)].concat(), 96)
+            } else {
+                // allowance(address,address) -> uint256
+                (token, [&[0xdd, 0x62, 0xed, 0x3e][..], &word(owner), &word(&spender)].concat(), 32)
+            };
+            let call = json!({ "data": to_hex(&call_probe(&target, &data, ALLOWANCE_READ_GAS, ALLOWANCE_READ_MAX_OUT)) });
+            let out = data_bytes(&self.rpc.call_value("eth_call", json!([call, at.clone()]))?, "allowance probe")?;
+            let amount = match probe_result(&out, ALLOWANCE_READ_MAX_OUT)? {
+                ProbeOutcome::Returned(ret) if ret.len() == out_len && !(p.permit2 && ret[..12].iter().any(|b| *b != 0)) => ret[..32].to_vec(),
+                // Reverted, out of gas, oversized or not the ABI shape: not
+                // readable, keep the value the logs had set by this block.
+                _ => p.last_logged.0.clone(),
+            };
+            if amount.iter().any(|b| *b != 0) {
+                entries.push(AllowanceEntry { token: p.token.clone(), spender: p.spender.clone(), amount: Bytes(amount), permit2: p.permit2 });
+            }
+        }
+        Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: state.height, as_of_hash: state.hash.clone(), entries })
     }
 
     /// Attest `bundle` again as this client's source after the caller added
@@ -1008,6 +1088,15 @@ fn commitment_str(commitment: Commitment) -> &'static str {
 fn wall_clock() -> UnixSeconds {
     UnixSeconds(SystemTime::now().duration_since(UNIX_EPOCH).expect("time went backwards").as_secs())
 }
+
+/// Most allowance pairs [`EvmRpcClient::live_allowance_inventory`] reads for
+/// one evidence build. A wallet with more is refused: reading a subset
+/// could miss a live allowance. Only the owner's own Permit2 approvals,
+/// registered assets and non-zero logs count
+/// (`Reconciler::allowance_pairs`), and any non-zero `Approval`-shaped log
+/// was refused before live reads existed, so a zero-value log cannot reach
+/// the bound; it only keeps the work per build fixed.
+pub const MAX_LIVE_ALLOWANCE_PAIRS: usize = 128;
 
 /// EIP-1898 block reference pinning reads to the view block by hash.
 fn block_ref(view: &BlockHeader) -> Value {

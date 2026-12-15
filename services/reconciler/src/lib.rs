@@ -40,6 +40,38 @@ use store::{MovementRecord, StoredEffectKind};
 /// [`Reconciler::resolve_difference`] (over HTTP:
 /// `POST /v1/reconciliation/corrections`). Shown by
 /// `tests/money_loop.rs::unknown_token_is_quarantined_and_differences_need_unique_admin_quorum`.
+/// Version of the allowance log parsing in `oic_adapter_evm::evidence::parse_approval_log`
+/// that an EVM profile's indexed history must have been scanned with: 1
+/// adds Permit2 `Approval`, `Permit` and `Lockdown`. A profile indexed with
+/// an older version is rescanned from genesis by the next `sync`, and its
+/// allowance queries are `StaleEvidence` until then.
+pub const ALLOWANCE_INDEX_VERSION: u32 = 1;
+
+/// The allowance pairs an owner's indexed logs ever named, from
+/// [`Reconciler::allowance_pairs`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowancePairs {
+    /// Last scanned block height; the set is complete only up to it.
+    pub as_of_height: u64,
+    /// Hash of that block.
+    pub as_of_hash: Bytes,
+    /// Sorted by `(token, spender, permit2)`.
+    pub pairs: Vec<AllowancePair>,
+}
+
+/// One `(token, spender, permit2)` an owner's indexed logs named.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllowancePair {
+    /// Contract that emitted the log (20 bytes); for Permit2 pairs, the token.
+    pub token: Bytes,
+    /// Spender the log named (20 bytes).
+    pub spender: Bytes,
+    /// Named by a Permit2 log, not a token `Approval`.
+    pub permit2: bool,
+    /// The value the last such log set, 32 bytes; zero after a revocation.
+    pub last_logged: Bytes,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JournalCorrection {
     /// Must be the reconciler's institution.
@@ -551,10 +583,13 @@ impl Reconciler {
                 .filter(|e| e.address.chain_profile_id == profile.chain_profile_id)
                 .count() as u64;
             let first = s.anchors.get(&profile.chain_profile_id).map(|(h, _)| h + 1).unwrap_or(0);
-            let start = if s
-                .cursors
-                .get(&profile.chain_profile_id)
-                .is_some_and(|c| c.monitored_addresses != monitored)
+            let evm = profile.adapter_id.as_str() == oic_adapter_evm::ADAPTER_ID;
+            let stale_index = evm && s.allowance_index_version.get(&profile.chain_profile_id).copied().unwrap_or(0) < ALLOWANCE_INDEX_VERSION;
+            let start = if stale_index
+                || s
+                    .cursors
+                    .get(&profile.chain_profile_id)
+                    .is_some_and(|c| c.monitored_addresses != monitored)
             {
                 first
             } else {
@@ -649,6 +684,11 @@ impl Reconciler {
                     return Err(OicError::stale_evidence("chain changed during scan; retry"));
                 }
             }
+            // Only a scan of the whole history to the head re-parses every
+            // block's allowance logs; a bounded backfill does not.
+            if evm && start == first && backfill.is_none() {
+                s.allowance_index_version.insert(profile.chain_profile_id.clone(), ALLOWANCE_INDEX_VERSION);
+            }
             // Recorded block hashes are kept for the whole scanned range:
             // they are the durable anchor that keeps rescans and fork
             // detection fail-closed instead of trusting the current source.
@@ -678,19 +718,24 @@ impl Reconciler {
         })
     }
 
-    /// The outstanding ERC-20 allowances `owner` has granted on
+    /// The outstanding ERC-20 and Permit2 allowances `owner` has granted on
     /// `chain_profile_id`, as of the last scanned block: the evidence item
     /// the EVM adapter requires as `allowances:<owner>` (RFC 0001 §9.3).
     ///
     /// How to use it: enroll the wallet's address, `sync` the profile's
-    /// block source (every `Approval` log of an enrolled owner is indexed;
+    /// block source (every ERC-20 `Approval` and Permit2 `Approval`,
+    /// `Permit` and `Lockdown` log of an enrolled owner is indexed;
     /// enrolling a new address rescans from genesis), then insert
     /// `canonical_bytes(&inventory)` under
     /// `oic_adapter_evm::evidence::allowances_key(&owner)` in the build or
     /// verify evidence. The adapter refuses a bundle whose state is above
-    /// `as_of_height`, so sync at least to the evidence view first.
+    /// `as_of_height`, so sync at least to the evidence view first. A live
+    /// source should rather re-read every pair of [`Self::allowance_pairs`]
+    /// at the evidence block, which also catches allowances changed without
+    /// a log. `StaleEvidence` also while the profile's history predates
+    /// [`ALLOWANCE_INDEX_VERSION`]; the next `sync` rescans it.
     ///
-    /// The last `Approval` value per `(token, spender)` wins and zero values
+    /// The last value per `(token, spender, permit2)` wins and zero values
     /// are dropped; reorged approvals were removed by `sync`. Errors:
     /// `InvalidRequest` when `owner` is not enrolled on the profile (its
     /// approvals were never indexed), `StaleEvidence` when the profile has
@@ -701,6 +746,72 @@ impl Reconciler {
         owner: &[u8; 20],
     ) -> OicResult<oic_adapter_evm::evidence::AllowanceInventory> {
         use oic_adapter_evm::evidence::{AllowanceEntry, AllowanceInventory};
+        let (height, hash, last) = self.indexed_allowances(chain_profile_id, owner, None)?;
+        let entries = last
+            .into_iter()
+            .filter(|(_, (amount, _))| amount.0.iter().any(|b| *b != 0))
+            .map(|((token, spender, permit2), (amount, _))| AllowanceEntry { token, spender, amount, permit2 })
+            .collect();
+        Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: height, as_of_hash: hash, entries })
+    }
+
+    /// The `(token, spender, permit2)` pairs an indexed log of `owner` named
+    /// on `chain_profile_id` up to and including the block `at`, sorted,
+    /// each with the value the last such log set by then. These are the
+    /// pairs whose live allowance a node is asked for at that block
+    /// (`EvmRpcClient::live_allowance_inventory`).
+    ///
+    /// Which pairs: every Permit2 pair (only the owner can create one),
+    /// every ERC-20 pair whose last log set a non-zero value, and ERC-20
+    /// pairs whose last log revoked an allowance an earlier log granted,
+    /// only on contracts registered as assets on the owner's network; there
+    /// a raise without a log after the revocation is read. A pair whose
+    /// logs were all zero is not read: any contract can emit such a log
+    /// naming the wallet, and on a registered OpenZeppelin ERC-20 anyone can
+    /// (`transferFrom(owner, to, 0)` emits `Approval(owner, caller, 0)`), so
+    /// reading them would let anyone add work to every evidence build. A
+    /// granting log on a conforming registered token needs the owner's
+    /// `approve` or signature; a non-zero log elsewhere was refused before
+    /// live reads existed.
+    ///
+    /// Errors as [`Self::allowance_inventory`], and `StaleEvidence` when the
+    /// block `at` is not indexed yet (sync and retry) or the indexed block
+    /// at its height has another hash.
+    pub fn allowance_pairs(&self, chain_profile_id: &ChainProfileId, owner: &[u8; 20], at: &StateReference) -> OicResult<AllowancePairs> {
+        let (height, hash, last) = self.indexed_allowances(chain_profile_id, owner, Some(at))?;
+        // ERC-20 contracts registered as assets on the owner's network: an
+        // admin-controlled set, unlike the contracts that can emit logs.
+        let s = self.store.export()?;
+        let network = s.enrollments.values().find(|e| &e.address.chain_profile_id == chain_profile_id).map(|e| e.address.network_id.clone());
+        let registered: Vec<&Bytes> = s
+            .assets
+            .values()
+            .filter(|a| Some(&a.network_id) == network.as_ref())
+            .filter_map(|a| match &a.asset {
+                AssetKind::Erc20 { contract } => Some(contract),
+                _ => None,
+            })
+            .collect();
+        let pairs = last
+            .into_iter()
+            .filter(|((token, _, permit2), (amount, ever_granted))| {
+                *permit2 || amount.0.iter().any(|b| *b != 0) || (*ever_granted && registered.contains(&token))
+            })
+            .map(|((token, spender, permit2), (last_logged, _))| AllowancePair { token, spender, permit2, last_logged })
+            .collect();
+        Ok(AllowancePairs { as_of_height: height, as_of_hash: hash, pairs })
+    }
+
+    /// The last indexed allowance value per `(token, spender, permit2)` of
+    /// `owner`, and whether any log set it non-zero, as of the block `at`
+    /// or the last scanned block, with that block's height and hash.
+    #[allow(clippy::type_complexity)]
+    fn indexed_allowances(
+        &self,
+        chain_profile_id: &ChainProfileId,
+        owner: &[u8; 20],
+        at: Option<&StateReference>,
+    ) -> OicResult<(u64, Bytes, BTreeMap<(Bytes, Bytes, bool), (Bytes, bool)>)> {
         let s = self.store.export()?;
         if !s
             .enrollments
@@ -709,24 +820,30 @@ impl Reconciler {
         {
             return Err(OicError::invalid_request("owner is not an enrolled address on this chain profile"));
         }
-        let (height, hash) = s
-            .scanned_blocks
-            .get(chain_profile_id)
-            .and_then(|b| b.last_key_value())
-            .map(|(h, hash)| (*h, hash.clone()))
-            .ok_or_else(|| OicError::stale_evidence("chain profile has not been scanned"))?;
-        let mut last: BTreeMap<(Bytes, Bytes), Bytes> = BTreeMap::new();
-        for (_, a) in s.approvals.get(chain_profile_id).into_iter().flatten() {
-            if a.owner.as_slice() == owner {
-                last.insert((a.token.clone(), a.spender.clone()), a.amount.clone());
+        if s.allowance_index_version.get(chain_profile_id).copied().unwrap_or(0) < ALLOWANCE_INDEX_VERSION {
+            return Err(OicError::stale_evidence(
+                "the allowance index predates the current log parsing (Permit2); sync rescans it from genesis",
+            ));
+        }
+        let blocks = s.scanned_blocks.get(chain_profile_id);
+        let (height, hash) = match at {
+            None => blocks.and_then(|b| b.last_key_value()).map(|(h, hash)| (*h, hash.clone())),
+            Some(at) => match blocks.and_then(|b| b.get(&at.height)) {
+                Some(hash) if *hash == at.hash => Some((at.height, hash.clone())),
+                Some(_) => return Err(OicError::stale_evidence("the indexed block at the requested height has another hash")),
+                None => None,
+            },
+        }
+        .ok_or_else(|| OicError::stale_evidence("chain profile has not been scanned to the requested block"))?;
+        let mut last: BTreeMap<_, (Bytes, bool)> = BTreeMap::new();
+        for (h, a) in s.approvals.get(chain_profile_id).into_iter().flatten() {
+            if *h <= height && a.owner.as_slice() == owner {
+                let entry = last.entry((a.token.clone(), a.spender.clone(), a.permit2)).or_insert((a.amount.clone(), false));
+                entry.0 = a.amount.clone();
+                entry.1 |= a.amount.0.iter().any(|b| *b != 0);
             }
         }
-        let entries = last
-            .into_iter()
-            .filter(|(_, amount)| amount.0.iter().any(|b| *b != 0))
-            .map(|((token, spender), amount)| AllowanceEntry { token, spender, amount })
-            .collect();
-        Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: height, as_of_hash: hash, entries })
+        Ok((height, hash, last))
     }
 
     /// A durable job records uncertainty before attempting the catch-up scan.

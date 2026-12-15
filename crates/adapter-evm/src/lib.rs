@@ -54,7 +54,7 @@ pub const ADAPTER_ID: &str = "evm";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-cancel-v4");
+    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-cancel-permit2-loupe-v5");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 ///
@@ -470,8 +470,9 @@ pub fn check_allowances(evidence: &EvidenceBundle, sender: &Address) -> OicResul
     }
     if let Some(e) = inv.entries.first() {
         return Err(OicError::unsupported(format!(
-            "sender has {} outstanding ERC-20 allowance(s), e.g. token 0x{} to spender 0x{}; no policy profile admits wallets with allowances",
+            "sender has {} outstanding allowance(s), e.g. {} token 0x{} to spender 0x{}; no policy profile admits wallets with allowances",
             inv.entries.len(),
+            if e.permit2 { "Permit2" } else { "ERC-20" },
             hex::encode(&e.token.0),
             hex::encode(&e.spender.0)
         )));
@@ -677,12 +678,15 @@ fn decode_tx(tx: &EvmTx, ctx: &VerifyContext<'_>, sender: &Address) -> OicResult
 /// Detected, each refused with `UnsupportedCapability`: a non-zero word in
 /// any of [`PROXY_SLOTS`] (EIP-1967 implementation, beacon and admin, the
 /// last covering OpenZeppelin transparent proxies, and EIP-1822 UUPS), and
-/// runtime code that is an EIP-1167 or ERC-7511 minimal proxy. The code must
-/// be supplied as `code_bytes:` and hash to the `code:` item
-/// (`UnverifiableTransaction` otherwise). Not detected: proxies using other
-/// custom slots or a hard-coded target in larger code, and EIP-2535
-/// diamonds; registering one as `Standard` is an onboarding error. Missing
-/// items are `StaleEvidence`. Test: `proxy_patterns_are_refused`.
+/// runtime code that is an EIP-1167 or ERC-7511 minimal proxy, and an
+/// EIP-2535 diamond, whose loupe `facetAddresses()` answers a non-empty
+/// address list in the `loupe:` item (the output of [`evidence::loupe_probe`]
+/// at the evidence block). The code must be supplied as `code_bytes:` and
+/// hash to the `code:` item (`UnverifiableTransaction` otherwise). Not
+/// detected: proxies keeping their target in any slot outside
+/// [`PROXY_SLOTS`] or hard-coding it in larger code, which no evidence can
+/// identify in general; registering one as `Standard` is an onboarding
+/// error. Missing items are `StaleEvidence`. Test: `proxy_patterns_are_refused`.
 fn check_code_evidence(evidence: &EvidenceBundle, contract: &[u8]) -> OicResult<()> {
     let contract: Address = address::to_address(contract, "ERC-20 contract")?;
     let code_hash = get_hash(evidence, &code_key(&contract))?;
@@ -706,6 +710,12 @@ fn check_code_evidence(evidence: &EvidenceBundle, contract: &[u8]) -> OicResult<
         if get_hash(evidence, &storage_key(&contract, &slot))? != [0u8; 32] {
             return Err(OicError::unsupported(format!("registered ERC-20 is a proxy ({what} slot set); proxy-upgradeable assets are watch-only")));
         }
+    }
+    if let Some(facets) = diamond_facets(get_item(evidence, &loupe_key(&contract))?)? {
+        return Err(OicError::unsupported(format!(
+            "registered ERC-20 is an EIP-2535 diamond with {} facet(s); proxy-upgradeable assets are watch-only",
+            facets.len()
+        )));
     }
     Ok(())
 }

@@ -140,6 +140,8 @@ pub fn world(asset: Asset, amount: u128, mode: ApprovalMode, paid_to: Option<Add
     for (slot, _) in PROXY_SLOTS {
         items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
     }
+    // A plain token: the loupe probe's facetAddresses() call failed.
+    items.insert(oic_adapter_evm::evidence::loupe_key(&token_contract()), Bytes(vec![0; 64]));
     let call = oic_adapter_evm::transfer_call(&asset.asset, &paid_to.unwrap_or_else(dest_address), amount).unwrap();
     let est = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
     items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&est).unwrap()));

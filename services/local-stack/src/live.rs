@@ -256,8 +256,9 @@ fn check_profile(req: &EvidenceRequest, served: &oic_adapter_api::ChainProfile) 
 }
 
 /// Sepolia evidence: the client's bundle for the exact transfer call, plus
-/// the sender's ERC-20 allowance inventory from the reconciler, synced past
-/// the evidence block first (the adapter refuses an older inventory).
+/// the sender's ERC-20 and Permit2 allowance inventory: every pair the
+/// reconciler indexed (synced past the evidence block first) read live at
+/// the evidence block.
 pub struct EvmRpcEvidence {
     pub client: Arc<EvmRpcClient>,
     pub blocks: Arc<Paced>,
@@ -285,20 +286,27 @@ impl EvidenceSource for EvmRpcEvidence {
         };
         let mut bundle = self.client.build_evidence(&[sender], &contracts, Some(&gas), commitment(req.commitment))?;
         // Catch the reconciler up to (at least) the evidence block.
+        let mut last = OicError::stale_evidence("the reconciler has not scanned the evidence block yet; retry");
         for _ in 0..64 {
             self.blocks.scan(&self.reconciler)?;
-            let inventory = self.reconciler.allowance_inventory(&req.wallet.chain_profile_id, &sender)?;
-            if inventory.as_of_height >= bundle.state.height {
-                bundle.items.insert(
-                    oic_adapter_evm::evidence::allowances_key(&sender),
-                    Bytes(oic_canonical_encoding::canonical_bytes(&inventory)?),
-                );
-                // The inventory comes from this node's logs; the source vouches for it.
-                return self.client.attest(bundle);
+            // StaleEvidence until the reconciler has indexed the evidence block.
+            match self.reconciler.allowance_pairs(&req.wallet.chain_profile_id, &sender, &bundle.state) {
+                Err(e) if e.code == ErrorCode::StaleEvidence => last = e,
+                Err(e) => return Err(e),
+                Ok(pairs) => {
+                    // Every pair a log named by the evidence block, read there.
+                    let inventory = self.client.live_allowance_inventory(&sender, &pairs, &bundle.state)?;
+                    bundle.items.insert(
+                        oic_adapter_evm::evidence::allowances_key(&sender),
+                        Bytes(oic_canonical_encoding::canonical_bytes(&inventory)?),
+                    );
+                    // The inventory comes from this node's logs and state; the source vouches for it.
+                    return self.client.attest(bundle);
+                }
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        Err(OicError::stale_evidence("the reconciler has not scanned the evidence block yet; retry"))
+        Err(last)
     }
 }
 

@@ -62,7 +62,7 @@ use oic_adapter_api::ChainProfile;
 use oic_adapter_evm::address::{address_from_sec1, keccak256, Address};
 use oic_adapter_evm::calldata;
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, allowances_key, AllowanceEntry, AllowanceInventory, GasEstimate, TxObservation, PROXY_SLOTS, APPROVAL_TOPIC0,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, allowances_key, loupe_key, AllowanceEntry, AllowanceInventory, GasEstimate, TxObservation, PROXY_SLOTS, APPROVAL_TOPIC0,
     KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, Eip1559Tx, EvmTx, RawSignature};
@@ -348,6 +348,9 @@ pub struct EvmEvidenceQuery {
     pub gas_call: Option<EvmGasCall>,
     /// `allowances:<owner>`
     pub allowance_owners: Vec<Address>,
+    /// `loupe:<contract>` (the simulator's contracts are plain tokens with
+    /// no `facetAddresses()`, so the probe reports a failed call).
+    pub loupes: Vec<Address>,
 }
 
 impl EvmEvidenceQuery {
@@ -372,11 +375,13 @@ impl EvmEvidenceQuery {
         self
     }
     /// Ask for every proxy slot in `oic_adapter_evm::evidence::PROXY_SLOTS`
-    /// of `contract`, which the EVM adapter requires for an ERC-20 transfer.
+    /// of `contract` and its `loupe:` item, which the EVM adapter requires
+    /// for an ERC-20 transfer.
     pub fn proxy_slots(mut self, contract: Address) -> Self {
         for (slot, _) in PROXY_SLOTS {
             self.storage.push((contract, slot));
         }
+        self.loupes.push(contract);
         self
     }
     /// Ask for the `allowances:<owner>` inventory at the view block, which
@@ -895,6 +900,7 @@ impl Inner {
                         token: Bytes(token.to_vec()),
                         spender: Bytes(spender.to_vec()),
                         amount: Bytes(amount.to_vec()),
+                        permit2: false,
                     })
                 })
                 .collect();
@@ -904,6 +910,9 @@ impl Inner {
         }
         for (c, slot) in &q.storage {
             items.insert(storage_key(c, slot), Bytes(vec![0u8; 32]));
+        }
+        for c in &q.loupes {
+            items.insert(loupe_key(c), Bytes(vec![0u8; 64]));
         }
         if let Some(call) = &q.gas_call {
             if let Some(gas) = snap.estimate_gas(call) {

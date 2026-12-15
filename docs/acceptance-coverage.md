@@ -33,7 +33,7 @@ uncited test may still cover a scenario.
 | A17 | Approval expires after signature issuance | `crates/authorization-state/src/transition.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/signer/tests/evm.rs` |
 | A18 | Broadcaster claims failure while transaction lands | `crates/chain-simulator/src/lib.rs`<br>`services/broadcaster/src/broadcaster.rs`<br>`services/broadcaster/src/lib.rs`<br>`services/broadcaster/src/store.rs`<br>`services/broadcaster/tests/evm.rs` |
 | A19 | EVM fee bump changes recipient/calldata | `crates/adapter-evm/tests/adapter.rs` |
-| A20 | EVM EIP-712 permit or EIP-7702 disguised as harmless request | `crates/adapter-evm/tests/adapter.rs` |
+| A20 | EVM EIP-712 permit or EIP-7702 disguised as harmless request | `crates/adapter-evm/tests/adapter.rs`<br>`services/chain-rpc/tests/evm_allowances.rs` |
 | A21 | Solana lookup table resolves hidden malicious account | `crates/adapter-solana/tests/adapter.rs` |
 | A22 | Solana transfer includes extra authority/close instruction | `crates/adapter-solana/tests/adapter.rs` |
 | A23 | Solana timeout followed by fresh-blockhash retry | `crates/adapter-solana/tests/adapter.rs`<br>`crates/authorization-state/tests/authority.rs`<br>`crates/chain-simulator/src/lib.rs` |

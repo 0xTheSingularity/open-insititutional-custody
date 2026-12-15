@@ -148,6 +148,7 @@ fn a04_same_symbol_decimals_different_contract_rejected() {
     for (slot, _) in PROXY_SLOTS {
         fake.evidence.items.insert(storage_key(&[0xbb; 20], &slot), Bytes(vec![0; 32]));
     }
+    fake.evidence.items.insert(loupe_key(&[0xbb; 20]), Bytes(vec![0; 64]));
     let c = fake.build();
     let e = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&real.intent), &real.vctx()).unwrap_err();
     assert!(matches!(e.code, ErrorCode::ScopeMismatch | ErrorCode::UnverifiableTransaction), "{e:?}");
@@ -896,6 +897,95 @@ fn proxy_slot_constants_match_their_definitions() {
     assert_eq!(EIP1967_BEACON_SLOT, minus_one("eip1967.proxy.beacon"));
     assert_eq!(EIP1967_ADMIN_SLOT, minus_one("eip1967.proxy.admin"));
     assert_eq!(EIP1822_PROXIABLE_SLOT, oic_adapter_evm::address::keccak256(b"PROXIABLE"));
+    assert_eq!(ZEPPELINOS_IMPLEMENTATION_SLOT, oic_adapter_evm::address::keccak256(b"org.zeppelinos.proxy.implementation"));
+    assert_eq!(ZEPPELINOS_ADMIN_SLOT, oic_adapter_evm::address::keccak256(b"org.zeppelinos.proxy.admin"));
+    assert_eq!(FACET_ADDRESSES_SELECTOR, oic_adapter_evm::address::keccak256(b"facetAddresses()")[..4]);
+}
+
+/// An EIP-2535 diamond (its loupe lists facets) is refused like any proxy;
+/// a contract whose `facetAddresses()` reverts or answers anything but a
+/// non-empty address list is not a diamond.
+#[test]
+fn diamonds_are_refused() {
+    let word = |v: u64| {
+        let mut w = [0u8; 32];
+        w[24..].copy_from_slice(&v.to_be_bytes());
+        w.to_vec()
+    };
+    let facet = |b: u8| [vec![0u8; 12], vec![b; 20]].concat();
+    let with_loupe = |out: Vec<u8>| {
+        let mut f = erc20_fixture();
+        f.evidence.items.insert(loupe_key(&token_contract()), Bytes(out));
+        f
+    };
+    let c = erc20_fixture().build();
+    let verify = |f: &Fx| EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&f.intent), &f.vctx());
+    // A probe output: success word, size word, then the returned data.
+    let probe = |ok: u64, data: Vec<u8>| [word(ok), word(data.len() as u64), data].concat();
+    let diamond = with_loupe(probe(1, [word(32), word(2), facet(0xf1), facet(0xf2)].concat()));
+    assert_eq!(code(EvmAdapter.build_candidate(&diamond.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
+    assert_eq!(code(verify(&diamond).unwrap_err()), ErrorCode::UnsupportedCapability);
+    // Not diamonds: the call reverted (with or without data), returned an
+    // empty list, a bare word, or a list whose length disagrees with its data.
+    for out in [
+        probe(0, vec![]),
+        probe(0, vec![0x08, 0xc3, 0x79, 0xa0]),
+        probe(1, [word(32), word(0)].concat()),
+        probe(1, word(1)),
+        probe(1, [word(32), word(2), facet(0xf1)].concat()),
+        probe(1, [word(32), word(1), vec![0xff; 32]].concat()),
+    ] {
+        verify(&with_loupe(out)).unwrap();
+    }
+    // An answer above the probe's bound is refused, never read as "no facets".
+    let oversized = [word(1), word(u64::from(LOUPE_MAX_OUT) + 1), vec![0; usize::from(LOUPE_MAX_OUT)]].concat();
+    assert_eq!(code(verify(&with_loupe(oversized)).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    // Not the probe's shape: a success word of 2, a size that disagrees with
+    // the data, or a bare word; the item is required.
+    for out in [probe(2, vec![]), [word(1), word(5)].concat(), word(0)] {
+        assert_eq!(code(verify(&with_loupe(out)).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    }
+    let mut missing = erc20_fixture();
+    missing.evidence.items.remove(&loupe_key(&token_contract()));
+    assert_eq!(code(verify(&missing).unwrap_err()), ErrorCode::StaleEvidence);
+}
+
+/// Permit2 `Approval` and `Permit` logs set a Permit2 allowance and
+/// `Lockdown` revokes one; only logs emitted by Permit2 itself count.
+#[test]
+fn permit2_logs_are_parsed() {
+    let topic = |b: u8| {
+        let mut t = [0u8; 32];
+        t[12..].copy_from_slice(&[b; 20]);
+        t
+    };
+    let uint = |v: u64| {
+        let mut w = [0u8; 32];
+        w[24..].copy_from_slice(&v.to_be_bytes());
+        w
+    };
+    let mut amount = [0u8; 32];
+    amount[12..].copy_from_slice(&[0xff; 20]); // type(uint160).max
+    let approval = parse_approval_log(&PERMIT2_ADDRESS, &[PERMIT2_APPROVAL_TOPIC0, topic(1), topic(0xc0), topic(2)], &[amount, uint(99)].concat()).unwrap().unwrap();
+    assert_eq!(approval, ApprovalLog { token: Bytes(vec![0xc0; 20]), owner: Bytes(vec![1; 20]), spender: Bytes(vec![2; 20]), amount: Bytes(amount.to_vec()), permit2: true });
+    let permit = parse_approval_log(&PERMIT2_ADDRESS, &[PERMIT2_PERMIT_TOPIC0, topic(1), topic(0xc0), topic(2)], &[uint(5), uint(99), uint(3)].concat()).unwrap().unwrap();
+    assert_eq!((permit.amount.as_slice(), permit.permit2), (&uint(5)[..], true));
+    let lockdown = parse_approval_log(&PERMIT2_ADDRESS, &[PERMIT2_LOCKDOWN_TOPIC0, topic(1)], &[topic(0xc0), topic(2)].concat()).unwrap().unwrap();
+    assert_eq!(lockdown, ApprovalLog { token: Bytes(vec![0xc0; 20]), owner: Bytes(vec![1; 20]), spender: Bytes(vec![2; 20]), amount: Bytes(vec![0; 32]), permit2: true });
+    // The same log from any other address is not a Permit2 allowance.
+    assert!(parse_approval_log(&[0xc0; 20], &[PERMIT2_APPROVAL_TOPIC0, topic(1), topic(0xc0), topic(2)], &[amount, uint(99)].concat()).unwrap().is_none());
+    // Permit2's other logs change no allowance.
+    assert!(parse_approval_log(&PERMIT2_ADDRESS, &[[0x11; 32], topic(1)], &[]).unwrap().is_none());
+    // Malformed: an amount above uint160, a dirty address topic, wrong data length.
+    for (topics, data) in [
+        (vec![PERMIT2_APPROVAL_TOPIC0, topic(1), topic(0xc0), topic(2)], [uint(1), [0xff; 32]].concat()),
+        (vec![PERMIT2_APPROVAL_TOPIC0, topic(1), topic(0xc0), topic(2)], [[0xff; 32], uint(1)].concat()),
+        (vec![PERMIT2_APPROVAL_TOPIC0, [0xff; 32], topic(0xc0), topic(2)], [uint(1), uint(1)].concat()),
+        (vec![PERMIT2_PERMIT_TOPIC0, topic(1), topic(0xc0), topic(2)], [uint(1), uint(1)].concat()),
+        (vec![PERMIT2_LOCKDOWN_TOPIC0, topic(1)], [[0xff; 32], topic(2)].concat()),
+    ] {
+        assert_eq!(parse_approval_log(&PERMIT2_ADDRESS, &topics, &data).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+    }
 }
 
 /// RFC 0001 §9.2 proxy-upgradeable assets are not `Standard`: EIP-1967
@@ -1058,12 +1148,23 @@ fn outstanding_allowance_is_refused() {
     };
     let empty = get_allowance_inventory(&fx.evidence, &fx.sender).unwrap();
     let verify = |f: &Fx| EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&f.intent), &f.vctx());
-    let entry = |token: u8, spender: u8| AllowanceEntry { token: Bytes(vec![token; 20]), spender: Bytes(vec![spender; 20]), amount: Bytes(vec![0xff; 32]) };
+    let entry = |token: u8, spender: u8| AllowanceEntry { token: Bytes(vec![token; 20]), spender: Bytes(vec![spender; 20]), amount: Bytes(vec![0xff; 32]), permit2: false };
 
     // An unlimited approval to any spender, even on another token than the one sent.
     let granted = with(Some(AllowanceInventory { entries: vec![entry(0xc1, 0x51)], ..empty.clone() }));
     assert_eq!(code(EvmAdapter.build_candidate(&granted.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
     assert_eq!(code(verify(&granted).unwrap_err()), ErrorCode::UnsupportedCapability);
+    // A Permit2 allowance alone is refused the same way.
+    let via_permit2 = AllowanceEntry { permit2: true, ..entry(0xc1, 0x51) };
+    let granted = with(Some(AllowanceInventory { entries: vec![via_permit2.clone()], ..empty.clone() }));
+    let refused = EvmAdapter.build_candidate(&granted.build_ctx()).unwrap_err();
+    assert!(code(refused.clone()) == ErrorCode::UnsupportedCapability && refused.detail.contains("Permit2"), "{refused:?}");
+    assert_eq!(code(verify(&granted).unwrap_err()), ErrorCode::UnsupportedCapability);
+    // An ERC-20 and a Permit2 allowance to the same pair are distinct entries, ERC-20 first.
+    let both = with(Some(AllowanceInventory { entries: vec![entry(0xc1, 0x51), via_permit2.clone()], ..empty.clone() }));
+    assert_eq!(code(verify(&both).unwrap_err()), ErrorCode::UnsupportedCapability);
+    let swapped = with(Some(AllowanceInventory { entries: vec![via_permit2, entry(0xc1, 0x51)], ..empty.clone() }));
+    assert_eq!(code(verify(&swapped).unwrap_err()), ErrorCode::StaleEvidence);
     // No inventory, or one that does not cover the evidence block.
     assert_eq!(code(verify(&with(None)).unwrap_err()), ErrorCode::StaleEvidence);
     assert_eq!(code(verify(&with(Some(AllowanceInventory { as_of_height: 999, ..empty.clone() }))).unwrap_err()), ErrorCode::StaleEvidence);
