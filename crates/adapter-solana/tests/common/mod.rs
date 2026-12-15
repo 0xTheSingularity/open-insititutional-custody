@@ -216,6 +216,26 @@ pub fn spl_fixture() -> Fx {
     fixture_with(spl_asset(mint(), TOKEN_PROGRAM_ID), 1)
 }
 
+/// The durable nonce account of [`durable_fixture`].
+pub const NONCE_ACCOUNT: Pubkey = [0x70; 32];
+/// The durable nonce value stored in [`NONCE_ACCOUNT`]; it differs from
+/// [`BLOCKHASH`], so a message signed against the wrong one is caught.
+pub const NONCE_VALUE: [u8; 32] = [0xd0; 32];
+
+/// A SOL fixture whose profile enables durable nonces and whose evidence
+/// names [`NONCE_ACCOUNT`], authorized by the wallet and storing
+/// [`NONCE_VALUE`].
+pub fn durable_fixture() -> Fx {
+    let mut fx = native_fixture();
+    fx.profile.accepted_versions.push(FEATURE_DURABLE_NONCE.to_string());
+    fx.evidence.items.insert(KEY_DURABLE_NONCE_ACCOUNT.to_string(), Bytes(NONCE_ACCOUNT.to_vec()));
+    fx.evidence.items.insert(
+        nonce_account_key(&NONCE_ACCOUNT),
+        canon(&NonceAccountEvidence { authority: Bytes(fx.wallet_addr.to_vec()), durable_nonce: Bytes(NONCE_VALUE.to_vec()) }),
+    );
+    fx
+}
+
 impl Fx {
     pub fn build_ctx(&self) -> BuildContext {
         BuildContext {

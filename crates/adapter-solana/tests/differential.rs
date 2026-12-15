@@ -453,3 +453,24 @@ fn sdk_legacy_transaction_new_matches_our_bytes() {
     let ours_signed = SolanaAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
     assert_eq!(ours_signed.signed_bytes, signed.signed_bytes);
 }
+
+/// protects=the durable-nonce encoding against Solana's own: the SDK's `Message::new_with_nonce`
+/// (its sysvar id, account metas and instruction data) passes our verifier with the same claim,
+/// and the SDK signs and verifies the message our builder makes;
+/// fails_when=our AdvanceNonceAccount decoder or encoder differs from Solana's.
+#[test]
+fn sdk_new_with_nonce_messages_verify_and_claim_the_same_slot() {
+    let fx = durable_fixture();
+    let kp = keypair_for(1);
+    let ix = solana_system_interface::instruction::transfer(&kp.pubkey(), &addr(&dest_owner()), AMOUNT as u64);
+    let mut msg = LegacyMessage::new_with_nonce(vec![ix], Some(&kp.pubkey()), &addr(&NONCE_ACCOUNT), &kp.pubkey());
+    msg.recent_blockhash = Hash::new_from_array(NONCE_VALUE);
+    let theirs = fx.candidate_for(bincode::serialize(&msg).unwrap(), 2);
+    let c = fx.build();
+    assert_eq!(fx.verify(&theirs).unwrap().claims, fx.verify(&c).unwrap().claims);
+    let ours = OurMessage::decode(c.native_unsigned_bytes.as_slice()).unwrap();
+    assert_eq!(ours.instructions[0].data, msg.instructions[0].data, "AdvanceNonceAccount data");
+    assert_eq!(ours_addr::SYSVAR_RECENT_BLOCKHASHES_ID, ours_addr::from_base58("SysvarRecentB1ockHashes11111111111111111111").unwrap());
+    sdk_signs_ours_verifies(&fx, &c);
+    ours_signs_sdk_verifies(&fx, &c);
+}

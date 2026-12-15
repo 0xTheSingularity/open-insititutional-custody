@@ -662,6 +662,9 @@ impl Overlay<'_> {
         match ix {
             Ix::Memo(data) => std::str::from_utf8(data).map(|_| ()).map_err(|_| "memo is not valid UTF-8".to_string()),
             Ix::Decoded(SolanaInstruction::SetComputeUnitLimit { .. }) | Ix::Decoded(SolanaInstruction::SetComputeUnitPrice { .. }) => Ok(()),
+            // The simulator keeps no nonce accounts, so a durable-nonce
+            // transaction fails here rather than land without advancing one.
+            Ix::Decoded(SolanaInstruction::AdvanceNonceAccount { .. }) => Err("durable nonce accounts are not modelled by the simulator".into()),
             Ix::Decoded(SolanaInstruction::SystemTransfer { from, to, lamports }) => {
                 let mut src = self.get(from).ok_or_else(|| format!("transfer source {} does not exist", to_base58(from)))?;
                 if src.owner != SYSTEM_PROGRAM_ID || !src.data.is_empty() {

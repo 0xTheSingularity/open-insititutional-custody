@@ -17,6 +17,8 @@
 //! | `mint:<mint>`                                | canonical [`MintEvidence`] (required for every SPL transfer)  |
 //! | `tx:<signature>`                             | canonical [`TxObservation`]                                   |
 //! | `signed_tx:<candidate_id>:<rev>`             | signed transaction bytes for a possibly-issued candidate      |
+//! | `durable_nonce_account`                      | 32-byte durable nonce account the builder uses (optional)     |
+//! | `nonce_account:<account>`                    | canonical [`NonceAccountEvidence`] (every durable-nonce message) |
 
 use crate::address::{to_base58, Pubkey};
 use oic_domain_types::{Bytes, EvidenceBundle, OicError, OicResult};
@@ -46,6 +48,44 @@ pub const KEY_CU_LIMIT: &str = "cu_limit";
 /// Optional key of an 8-byte LE compute-unit price in micro-lamports; when
 /// present the builder adds `SetComputeUnitPrice`.
 pub const KEY_CU_PRICE: &str = "cu_price";
+
+/// Key of the 32-byte durable nonce account the builder uses. Present only
+/// when the wallet signs with a durable nonce; the profile must also enable
+/// [`crate::FEATURE_DURABLE_NONCE`].
+pub const KEY_DURABLE_NONCE_ACCOUNT: &str = "durable_nonce_account";
+
+/// Key `nonce_account:<account base58>` of a [`NonceAccountEvidence`].
+pub fn nonce_account_key(account: &Pubkey) -> String {
+    format!("nonce_account:{}", to_base58(account))
+}
+
+/// A System Program nonce account as read from the chain at the evidence
+/// state.
+///
+/// How to produce it: read the nonce account (`getAccountInfo`), check that
+/// the System Program owns it and that it is initialized, and copy its
+/// authority and its stored durable nonce. Insert it under
+/// [`nonce_account_key`]. The adapter refuses a durable-nonce message whose
+/// nonce account has no such item, whose authority is not the wallet, or
+/// whose `recent_blockhash` field is not the stored value. Test:
+/// `a_durable_nonce_message_that_does_not_match_its_account_is_refused`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonceAccountEvidence {
+    /// The key that may advance the nonce; must be the wallet.
+    pub authority: Bytes,
+    /// The durable nonce stored in the account: the value a message signs
+    /// against, in place of a recent blockhash.
+    pub durable_nonce: Bytes,
+}
+
+/// Read and shape-check the [`NonceAccountEvidence`] of `account`;
+/// `StaleEvidence` when it is missing, not canonical, or a field is not 32
+/// bytes.
+pub fn get_nonce_account(ev: &EvidenceBundle, account: &Pubkey) -> OicResult<(Pubkey, [u8; 32])> {
+    let key = nonce_account_key(account);
+    let n: NonceAccountEvidence = canonical(ev, &key, "NonceAccountEvidence")?;
+    Ok((check_32(&n.authority, &key, "authority")?, check_32(&n.durable_nonce, &key, "durable_nonce")?))
+}
 
 /// Block height of the evidence view, for comparison with a blockhash's
 /// `lastValidBlockHeight`.

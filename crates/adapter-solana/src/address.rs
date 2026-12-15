@@ -66,6 +66,12 @@ pub const BPF_LOADER_UPGRADEABLE_PROGRAM_ID: Pubkey = [
     2, 168, 246, 145, 78, 136, 161, 176, 226, 16, 21, 62, 247, 99, 174, 43, 0, 194, 185, 61, 22, 193, 36, 210, 192, 83, 122, 16, 4, 128, 0, 0,
 ];
 
+/// `SysvarRecentB1ockHashes11111111111111111111`, the second account of
+/// System `AdvanceNonceAccount`.
+pub const SYSVAR_RECENT_BLOCKHASHES_ID: Pubkey = [
+    6, 167, 213, 23, 25, 44, 86, 142, 224, 138, 132, 95, 115, 210, 151, 136, 207, 3, 92, 49, 69, 178, 26, 179, 68, 216, 6, 46, 169, 64, 0, 0,
+];
+
 /// Marker appended to every PDA hash input.
 pub const PDA_MARKER: &[u8] = b"ProgramDerivedAddress";
 /// Maximum number of seeds and maximum seed length accepted by the runtime.
@@ -180,6 +186,7 @@ mod tests {
             (STAKE_PROGRAM_ID, "Stake11111111111111111111111111111111111111"),
             (VOTE_PROGRAM_ID, "Vote111111111111111111111111111111111111111"),
             (BPF_LOADER_UPGRADEABLE_PROGRAM_ID, "BPFLoaderUpgradeab1e11111111111111111111111"),
+            (SYSVAR_RECENT_BLOCKHASHES_ID, "SysvarRecentB1ockHashes11111111111111111111"),
         ] {
             assert_eq!(to_base58(&id), s);
             assert_eq!(from_base58(s).unwrap(), id);
