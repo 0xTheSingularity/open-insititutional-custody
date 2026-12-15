@@ -54,7 +54,7 @@ pub const ADAPTER_ID: &str = "evm";
 pub const ADAPTER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Identity of the pinned verification code; its SHA-256 is `verifier_build_hash`.
 pub const VERIFIER_BUILD_ID: &str =
-    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-cancel-v4");
+    concat!("oic-adapter-evm/", env!("CARGO_PKG_VERSION"), "/verifier/strict-rlp-eip1559-erc20transfer-genesis-gasestimate-l1fee-operatorfee-proxies-allowances-cancel-permit2-loupe-v5");
 
 /// `ChainProfile.accepted_versions` strings understood by this adapter.
 ///

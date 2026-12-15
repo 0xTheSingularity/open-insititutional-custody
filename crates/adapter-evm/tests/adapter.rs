@@ -148,7 +148,7 @@ fn a04_same_symbol_decimals_different_contract_rejected() {
     for (slot, _) in PROXY_SLOTS {
         fake.evidence.items.insert(storage_key(&[0xbb; 20], &slot), Bytes(vec![0; 32]));
     }
-    fake.evidence.items.insert(loupe_key(&[0xbb; 20]), Bytes(vec![0; 32]));
+    fake.evidence.items.insert(loupe_key(&[0xbb; 20]), Bytes(vec![0; 64]));
     let c = fake.build();
     let e = EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&real.intent), &real.vctx()).unwrap_err();
     assert!(matches!(e.code, ErrorCode::ScopeMismatch | ErrorCode::UnverifiableTransaction), "{e:?}");
@@ -920,23 +920,31 @@ fn diamonds_are_refused() {
     };
     let c = erc20_fixture().build();
     let verify = |f: &Fx| EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&f.intent), &f.vctx());
-    let diamond = with_loupe([word(1), word(32), word(2), facet(0xf1), facet(0xf2)].concat());
+    // A probe output: success word, size word, then the returned data.
+    let probe = |ok: u64, data: Vec<u8>| [word(ok), word(data.len() as u64), data].concat();
+    let diamond = with_loupe(probe(1, [word(32), word(2), facet(0xf1), facet(0xf2)].concat()));
     assert_eq!(code(EvmAdapter.build_candidate(&diamond.build_ctx()).unwrap_err()), ErrorCode::UnsupportedCapability);
     assert_eq!(code(verify(&diamond).unwrap_err()), ErrorCode::UnsupportedCapability);
     // Not diamonds: the call reverted (with or without data), returned an
     // empty list, a bare word, or a list whose length disagrees with its data.
     for out in [
-        word(0),
-        [word(0), vec![0x08, 0xc3, 0x79, 0xa0]].concat(),
-        [word(1), word(32), word(0)].concat(),
-        [word(1), word(1)].concat(),
-        [word(1), word(32), word(2), facet(0xf1)].concat(),
-        [word(1), word(32), word(1), vec![0xff; 32]].concat(),
+        probe(0, vec![]),
+        probe(0, vec![0x08, 0xc3, 0x79, 0xa0]),
+        probe(1, [word(32), word(0)].concat()),
+        probe(1, word(1)),
+        probe(1, [word(32), word(2), facet(0xf1)].concat()),
+        probe(1, [word(32), word(1), vec![0xff; 32]].concat()),
     ] {
         verify(&with_loupe(out)).unwrap();
     }
-    // The probe's success word must be 0 or 1; the item is required.
-    assert_eq!(code(verify(&with_loupe(word(2))).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    // An answer above the probe's bound is refused, never read as "no facets".
+    let oversized = [word(1), word(u64::from(LOUPE_MAX_OUT) + 1), vec![0; usize::from(LOUPE_MAX_OUT)]].concat();
+    assert_eq!(code(verify(&with_loupe(oversized)).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    // Not the probe's shape: a success word of 2, a size that disagrees with
+    // the data, or a bare word; the item is required.
+    for out in [probe(2, vec![]), [word(1), word(5)].concat(), word(0)] {
+        assert_eq!(code(verify(&with_loupe(out)).unwrap_err()), ErrorCode::UnverifiableTransaction);
+    }
     let mut missing = erc20_fixture();
     missing.evidence.items.remove(&loupe_key(&token_contract()));
     assert_eq!(code(verify(&missing).unwrap_err()), ErrorCode::StaleEvidence);

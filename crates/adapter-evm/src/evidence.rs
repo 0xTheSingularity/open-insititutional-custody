@@ -103,52 +103,96 @@ pub fn loupe_key(contract: &Address) -> String {
     format!("loupe:{}", hex::encode(contract))
 }
 
+/// Gas each [`call_probe`] gives an `allowance` read: a contract cannot make
+/// one read cost more.
+pub const ALLOWANCE_READ_GAS: u32 = 100_000;
+/// Return data an `allowance` read keeps: Permit2's three words.
+pub const ALLOWANCE_READ_MAX_OUT: u16 = 96;
+/// Gas the `loupe:` probe gives `facetAddresses()`.
+pub const LOUPE_GAS: u32 = 3_000_000;
+/// Return data the `loupe:` probe keeps: an `address[]` of up to 512 facets.
+pub const LOUPE_MAX_OUT: u16 = 32 * (2 + 512);
+
 /// Creation code that, run by `eth_call` without a `to`, `STATICCALL`s
-/// `target` with `calldata` and returns a 32-byte success word (0 or 1)
-/// followed by whatever the call returned; decode it with [`probe_result`].
+/// `target` with `calldata` and at most `gas`, and returns a success word
+/// (0 or 1), a word with the call's full return data size, and the first
+/// `min(size, max_out)` bytes of that data; read it with [`probe_result`].
 ///
 /// Why a probe and not a plain `eth_call` to `target`: a plain call that
 /// reverts comes back as a node error, which cannot be told apart from a
-/// failing node without parsing error text. Inside the probe a revert is
-/// data, so any node error remains an error and the source fails closed.
+/// failing node without parsing error text. Inside the probe a revert, an
+/// out-of-gas and an oversized answer are data, so a node error remains an
+/// error and the source fails closed, while the called contract can neither
+/// fail the call nor choose how much it returns or costs.
 ///
 /// ```
 /// use oic_adapter_evm::evidence::call_probe;
-/// let probe = call_probe(&[0xaa; 20], &[1, 2, 3, 4]);
+/// let probe = call_probe(&[0xaa; 20], &[1, 2, 3, 4], 50_000, 32);
 /// assert!(probe.windows(20).any(|w| w == [0xaa; 20]) && probe.ends_with(&[1, 2, 3, 4]));
 /// ```
-pub fn call_probe(target: &Address, calldata: &[u8]) -> Vec<u8> {
-    const PREFIX_LEN: u16 = 57;
+pub fn call_probe(target: &Address, calldata: &[u8], gas: u32, max_out: u16) -> Vec<u8> {
+    const PREFIX_LEN: u16 = 77;
     let len = u16::try_from(calldata.len()).expect("probe calldata fits in 64 KiB").to_be_bytes();
+    let max = max_out.to_be_bytes();
+    // Arguments sit above the output area, so the output is zero past what the call wrote.
+    let args = (64 + max_out).to_be_bytes();
     let mut code = vec![0x61, len[0], len[1], 0x61];
     code.extend_from_slice(&PREFIX_LEN.to_be_bytes());
-    code.extend_from_slice(&[0x60, 0x00, 0x39]); // CODECOPY the calldata to memory 0
-    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x61, len[0], len[1], 0x60, 0x00, 0x73]); // retSize, retOffset, argsSize, argsOffset, PUSH20
+    code.extend_from_slice(&[0x61, args[0], args[1], 0x39]); // CODECOPY calldata to args
+    code.extend_from_slice(&[0x61, max[0], max[1], 0x60, 0x40]); // retSize max_out, retOffset 64
+    code.extend_from_slice(&[0x61, len[0], len[1], 0x61, args[0], args[1], 0x73]); // argsSize, argsOffset, PUSH20
     code.extend_from_slice(target);
-    code.extend_from_slice(&[0x5a, 0xfa]); // GAS; STATICCALL
+    code.push(0x63); // PUSH4 gas
+    code.extend_from_slice(&gas.to_be_bytes());
+    code.push(0xfa); // STATICCALL
     code.extend_from_slice(&[0x60, 0x00, 0x52]); // MSTORE success at 0
-    code.extend_from_slice(&[0x3d, 0x60, 0x00, 0x60, 0x20, 0x3e]); // RETURNDATACOPY to 32
-    code.extend_from_slice(&[0x3d, 0x60, 0x20, 0x01, 0x60, 0x00, 0xf3]); // RETURN 0..32+size
+    code.extend_from_slice(&[0x3d, 0x60, 0x20, 0x52]); // MSTORE RETURNDATASIZE at 32
+    // RETURN 0..64 + min(RETURNDATASIZE, max_out), branch-free:
+    // min = r ^ ((r ^ m) * (m < r)).
+    code.extend_from_slice(&[0x3d, 0x61, max[0], max[1], 0x81, 0x81, 0x10]); // [m<r, m, r]
+    code.extend_from_slice(&[0x91, 0x80, 0x91, 0x18, 0x91, 0x90, 0x91, 0x02, 0x18]); // [min]
+    code.extend_from_slice(&[0x60, 0x40, 0x01, 0x60, 0x00, 0xf3]); // RETURN 0..64+min
     debug_assert_eq!(code.len(), usize::from(PREFIX_LEN));
     code.extend_from_slice(calldata);
     code
 }
 
-/// What a [`call_probe`] run reports: `Some(returned data)` when the call
-/// succeeded, `None` when it reverted. `UnverifiableTransaction` when the
-/// output is shorter than one word, its first word is neither 0 nor 1, or
-/// it exceeds [`MAX_CODE_BYTES`].
-pub fn probe_result(probe_output: &[u8]) -> OicResult<Option<&[u8]>> {
-    if probe_output.len() < 32 || probe_output.len() > MAX_CODE_BYTES || probe_output[..31].iter().any(|b| *b != 0) || probe_output[31] > 1 {
-        return Err(OicError::unverifiable("call probe output must start with a 0 or 1 success word"));
-    }
-    Ok((probe_output[31] == 1).then(|| &probe_output[32..]))
+/// What a [`call_probe`] run reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome<'a> {
+    /// The call reverted or ran out of its gas.
+    Reverted,
+    /// The call succeeded and returned this data, at most `max_out` bytes.
+    Returned(&'a [u8]),
+    /// The call succeeded but returned more than `max_out` bytes.
+    Oversized,
 }
 
-/// [`call_probe`] of `contract.facetAddresses()`, the EIP-2535 loupe; its
-/// output is the `loupe:` item.
+/// Decode a [`call_probe`] output run with `max_out`.
+/// `UnverifiableTransaction` when the output is not the probe's shape: a
+/// success word of 0 or 1, a size word, and exactly `min(size, max_out)`
+/// bytes of data.
+pub fn probe_result(output: &[u8], max_out: u16) -> OicResult<ProbeOutcome<'_>> {
+    let bad = || OicError::unverifiable("call probe output is not a success word, a size word and the truncated data");
+    if output.len() < 64 || output[..31].iter().any(|b| *b != 0) || output[31] > 1 || output[32..56].iter().any(|b| *b != 0) {
+        return Err(bad());
+    }
+    let size = u64::from_be_bytes(output[56..64].try_into().expect("8 bytes"));
+    let data = &output[64..];
+    if data.len() as u64 != size.min(u64::from(max_out)) {
+        return Err(bad());
+    }
+    Ok(match (output[31], size > u64::from(max_out)) {
+        (0, _) => ProbeOutcome::Reverted,
+        (_, true) => ProbeOutcome::Oversized,
+        _ => ProbeOutcome::Returned(data),
+    })
+}
+
+/// [`call_probe`] of `contract.facetAddresses()`, the EIP-2535 loupe, with
+/// [`LOUPE_GAS`] and [`LOUPE_MAX_OUT`]; its output is the `loupe:` item.
 pub fn loupe_probe(contract: &Address) -> Vec<u8> {
-    call_probe(contract, &FACET_ADDRESSES_SELECTOR)
+    call_probe(contract, &FACET_ADDRESSES_SELECTOR, LOUPE_GAS, LOUPE_MAX_OUT)
 }
 
 /// The facets an EIP-2535 diamond reports, decoded from a [`loupe_probe`]
@@ -163,14 +207,21 @@ pub fn loupe_probe(contract: &Address) -> Vec<u8> {
 /// ```
 /// use oic_adapter_evm::evidence::diamond_facets;
 /// let word = |v: u8| { let mut w = [0u8; 32]; w[31] = v; w };
-/// assert_eq!(diamond_facets(&word(0)).unwrap(), None);
+/// // Reverted with no data: success 0, size 0.
+/// assert_eq!(diamond_facets(&[word(0), word(0)].concat()).unwrap(), None);
 /// let mut facet = [0u8; 32];
 /// facet[12..].copy_from_slice(&[0xfa; 20]);
-/// let out = [word(1), word(0x20), word(1), facet].concat();
+/// let out = [word(1), word(96), word(0x20), word(1), facet].concat();
 /// assert_eq!(diamond_facets(&out).unwrap(), Some(vec![[0xfa; 20]]));
 /// ```
 pub fn diamond_facets(probe_output: &[u8]) -> OicResult<Option<Vec<Address>>> {
-    let Some(ret) = probe_result(probe_output)? else { return Ok(None) };
+    let ret = match probe_result(probe_output, LOUPE_MAX_OUT)? {
+        ProbeOutcome::Reverted => return Ok(None),
+        // The registered token chose to answer with more than 512 facets'
+        // worth of data: refuse rather than guess.
+        ProbeOutcome::Oversized => return Err(OicError::unverifiable("facetAddresses() answered above the loupe probe's bound")),
+        ProbeOutcome::Returned(ret) => ret,
+    };
     let word = |i: usize| ret.get(32 * i..32 * (i + 1));
     let small = |w: &[u8]| -> Option<usize> { w[..24].iter().all(|b| *b == 0).then(|| u64::from_be_bytes(w[24..].try_into().expect("8 bytes")) as usize) };
     let (Some(offset), Some(n)) = (word(0).and_then(small), word(1).and_then(small)) else { return Ok(None) };

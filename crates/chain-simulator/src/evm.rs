@@ -912,7 +912,7 @@ impl Inner {
             items.insert(storage_key(c, slot), Bytes(vec![0u8; 32]));
         }
         for c in &q.loupes {
-            items.insert(loupe_key(c), Bytes(vec![0u8; 32]));
+            items.insert(loupe_key(c), Bytes(vec![0u8; 64]));
         }
         if let Some(call) = &q.gas_call {
             if let Some(gas) = snap.estimate_gas(call) {

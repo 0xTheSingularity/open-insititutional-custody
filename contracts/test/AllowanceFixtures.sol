@@ -96,3 +96,33 @@ contract ApprovalSpoofer {
         emit Approval(owner, spender, value);
     }
 }
+
+/// Names the wallet in `Approval`-shaped logs and answers `allowance` with
+/// 100 KB of data (`huge`) or by burning all its gas: neither may fail the
+/// wallet's evidence or cost more than one bounded read.
+contract HostileAllowance {
+    event Approval(address indexed owner, address indexed spender, uint256 value);
+
+    bool private immutable huge;
+
+    constructor(bool huge_) {
+        huge = huge_;
+    }
+
+    function spoof(address owner, address spender, uint256 value) external {
+        emit Approval(owner, spender, value);
+    }
+
+    function allowance(address, address) external view returns (uint256) {
+        if (huge) {
+            assembly {
+                return(0, 100000)
+            }
+        }
+        uint256 i;
+        while (gasleft() > 0) {
+            ++i;
+        }
+        return i;
+    }
+}

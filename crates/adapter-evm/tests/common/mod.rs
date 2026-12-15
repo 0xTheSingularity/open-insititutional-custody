@@ -143,7 +143,7 @@ pub fn fixture_with(asset: Asset, seed: u8) -> Fx {
         items.insert(storage_key(&token_contract(), &slot), Bytes(vec![0; 32]));
     }
     // A plain token: the loupe probe's facetAddresses() call failed.
-    items.insert(oic_adapter_evm::evidence::loupe_key(&token_contract()), Bytes(vec![0; 32]));
+    items.insert(oic_adapter_evm::evidence::loupe_key(&token_contract()), Bytes(vec![0; 64]));
     items.insert(KEY_GAS_ESTIMATE.to_string(), gas_estimate(&sender, &asset.asset, AMOUNT, GAS_ESTIMATE));
     let evidence = EvidenceBundle { attestations: Vec::new(),
         chain_profile_id: profile.chain_profile_id.clone(),

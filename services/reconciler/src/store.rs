@@ -93,6 +93,12 @@ pub struct OperationsExport {
     /// Absent in snapshots written before allowance indexing.
     #[serde(default)]
     pub(crate) approvals: BTreeMap<ChainProfileId, Vec<(u64, oic_adapter_evm::evidence::ApprovalLog)>>,
+    /// Per EVM chain profile, the `crate::ALLOWANCE_INDEX_VERSION` its
+    /// whole indexed history was parsed with. Absent (0) in snapshots from
+    /// before Permit2 indexing, and dropped by an older writer, so such
+    /// history is rescanned from genesis before it serves an inventory.
+    #[serde(default)]
+    pub(crate) allowance_index_version: BTreeMap<ChainProfileId, u32>,
 }
 
 impl OperationsExport {

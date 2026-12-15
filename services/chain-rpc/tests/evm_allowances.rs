@@ -54,6 +54,9 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     let facet_arg = tool("cast", &["abi-encode", "constructor(address)", &hex_addr(&token)]).unwrap();
     let diamond = deploy(&url, &artifact("AllowanceFixtures.sol", "MiniDiamond"), &facet_arg);
     let spoofer = deploy(&url, &artifact("AllowanceFixtures.sol", "ApprovalSpoofer"), "");
+    let hostile = artifact("AllowanceFixtures.sol", "HostileAllowance");
+    let huge = deploy(&url, &hostile, &tool("cast", &["abi-encode", "constructor(bool)", "true"]).unwrap());
+    let burner = deploy(&url, &hostile, &tool("cast", &["abi-encode", "constructor(bool)", "false"]).unwrap());
 
     let dir = tempfile::tempdir().unwrap();
     let reconciler = Reconciler::open(
@@ -109,11 +112,15 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     // A contract with no allowance() names the wallet in a zero-value log: it
     // cannot be read and must not block evidence.
     send(&url, &spoofer, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
+    // Contracts answering 100 KB or burning all their gas are contained to
+    // their pair: bounded reads, the logged zero kept.
+    send(&url, &huge, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
+    send(&url, &burner, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
 
     let inventory = |reconciler: &Reconciler| {
         let bundle = client.build_evidence(&[owner], &[], None, Commitment::Latest).unwrap();
         reconciler.sync(&client).unwrap();
-        let pairs = reconciler.allowance_pairs(&profile.chain_profile_id, &owner).unwrap();
+        let pairs = reconciler.allowance_pairs(&profile.chain_profile_id, &owner, &bundle.state).unwrap();
         let mut bundle = bundle;
         let inv = client.live_allowance_inventory(&owner, &pairs, &bundle.state).unwrap();
         bundle.items.insert(allowances_key(&owner), Bytes(oic_canonical_encoding::canonical_bytes(&inv).unwrap()));
