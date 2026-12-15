@@ -1,0 +1,32 @@
+[package]
+name = "oic-cosign"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Super wallet co-sign engine: signs only for a finalized ETO reservation (not audited; never use with real funds)"
+
+[features]
+# User-side adapters for the two co-sign backends. Off by default, so a
+# crate that only checks candidates links neither backend.
+frost-ed25519 = ["dep:oic-crypto-provider-frost-ed25519"]
+cggmp24 = ["dep:oic-crypto-provider-cggmp24-secp256k1"]
+
+[dependencies]
+oic-domain-types = { workspace = true }
+oic-crypto-provider = { workspace = true }
+oic-adapter-api = { workspace = true }
+oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
+oic-crypto-provider-cggmp24-secp256k1 = { workspace = true, optional = true }
+
+[dev-dependencies]
+oic-cosign = { path = ".", features = ["frost-ed25519", "cggmp24"] }
+oic-one-time-state-ledger = { workspace = true }
+oic-adapter-evm = { workspace = true }
+oic-adapter-solana = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+ed25519-dalek = { workspace = true }
+k256 = { workspace = true }
+sha3 = { workspace = true }
+serde_json = { workspace = true }
+rand = { workspace = true }
+tempfile = { workspace = true }
