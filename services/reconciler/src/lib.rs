@@ -755,19 +755,44 @@ impl Reconciler {
         Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: height, as_of_hash: hash, entries })
     }
 
-    /// Every `(token, spender, permit2)` an indexed log of `owner` named on
-    /// `chain_profile_id` up to and including the block `at`, revoked ones
-    /// included, sorted, each with the value the last such log set by then.
-    /// These are the pairs whose live allowance a node can be asked for at
-    /// that block (`EvmRpcClient::live_allowance_inventory`): a pair revoked
-    /// by its last log may have been raised again without one.
+    /// The `(token, spender, permit2)` pairs an indexed log of `owner` named
+    /// on `chain_profile_id` up to and including the block `at`, sorted,
+    /// each with the value the last such log set by then. These are the
+    /// pairs whose live allowance a node is asked for at that block
+    /// (`EvmRpcClient::live_allowance_inventory`).
+    ///
+    /// Which pairs: every Permit2 pair (only the owner can create one),
+    /// every ERC-20 pair whose last log set a non-zero value, and ERC-20
+    /// pairs revoked by their last log only on contracts registered as
+    /// assets on the owner's network, where a raise without a log is read.
+    /// A zero-value `Approval`-shaped log from any other contract changes
+    /// nothing: any contract can emit one naming the wallet, and reading
+    /// them all would let anyone add work to every evidence build. A
+    /// non-zero one is kept, as it was refused before live reads existed.
     ///
     /// Errors as [`Self::allowance_inventory`], and `StaleEvidence` when the
     /// block `at` is not indexed yet (sync and retry) or the indexed block
     /// at its height has another hash.
     pub fn allowance_pairs(&self, chain_profile_id: &ChainProfileId, owner: &[u8; 20], at: &StateReference) -> OicResult<AllowancePairs> {
         let (height, hash, last) = self.indexed_allowances(chain_profile_id, owner, Some(at))?;
-        let pairs = last.into_iter().map(|((token, spender, permit2), last_logged)| AllowancePair { token, spender, permit2, last_logged }).collect();
+        // ERC-20 contracts registered as assets on the owner's network: an
+        // admin-controlled set, unlike the contracts that can emit logs.
+        let s = self.store.export()?;
+        let network = s.enrollments.values().find(|e| &e.address.chain_profile_id == chain_profile_id).map(|e| e.address.network_id.clone());
+        let registered: Vec<&Bytes> = s
+            .assets
+            .values()
+            .filter(|a| Some(&a.network_id) == network.as_ref())
+            .filter_map(|a| match &a.asset {
+                AssetKind::Erc20 { contract } => Some(contract),
+                _ => None,
+            })
+            .collect();
+        let pairs = last
+            .into_iter()
+            .filter(|((token, _, permit2), amount)| *permit2 || amount.0.iter().any(|b| *b != 0) || registered.contains(&token))
+            .map(|((token, spender, permit2), last_logged)| AllowancePair { token, spender, permit2, last_logged })
+            .collect();
         Ok(AllowancePairs { as_of_height: height, as_of_hash: hash, pairs })
     }
 

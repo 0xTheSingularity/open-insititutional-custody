@@ -1090,10 +1090,12 @@ fn wall_clock() -> UnixSeconds {
 }
 
 /// Most allowance pairs [`EvmRpcClient::live_allowance_inventory`] reads for
-/// one evidence build. A wallet whose logs name more is refused: reading a
-/// subset could miss a live allowance. Logs naming the wallet could refuse
-/// it before this bound existed too, since any non-zero `Approval`-shaped
-/// log was refused; the bound only keeps the work per build fixed.
+/// one evidence build. A wallet with more is refused: reading a subset
+/// could miss a live allowance. Only the owner's own Permit2 approvals,
+/// registered assets and non-zero logs count
+/// (`Reconciler::allowance_pairs`), and any non-zero `Approval`-shaped log
+/// was refused before live reads existed, so a zero-value log cannot reach
+/// the bound; it only keeps the work per build fixed.
 pub const MAX_LIVE_ALLOWANCE_PAIRS: usize = 128;
 
 /// EIP-1898 block reference pinning reads to the view block by hash.

@@ -67,14 +67,23 @@ fn live_allowances_follow_the_chain_not_the_logs() {
         AuditKey::from_bytes(&[45; 32]),
     )
     .unwrap();
-    let native = Asset {
-        asset_id: AssetId::unchecked("native-evm"),
+    let asset = |id: &str, kind: AssetKind| Asset {
+        asset_id: AssetId::unchecked(id),
         network_id: profile.network_id.clone(),
-        asset: AssetKind::Native,
+        asset: kind,
         decimals: 18,
-        symbol: "ETH".into(),
+        symbol: id.to_uppercase(),
         behavior: AssetBehaviorProfile::Standard,
     };
+    let erc20 = |c: [u8; 20]| AssetKind::Erc20 { contract: Bytes(c.to_vec()) };
+    // The silent token and the two hostile contracts are registered assets,
+    // so their revoked pairs are read live; the spoofer is not.
+    let assets = vec![
+        asset("native-evm", AssetKind::Native),
+        asset("silent", erc20(token)),
+        asset("huge", erc20(huge)),
+        asset("burner", erc20(burner)),
+    ];
     reconciler
         .enroll(
             DepositAddress {
@@ -88,13 +97,13 @@ fn live_allowances_follow_the_chain_not_the_logs() {
                 address: Bytes(owner.to_vec()),
                 address_display: RELAYER_ADDRESS.into(),
                 custody: AddressCustody::Controlled,
-                supported_assets: vec![native.asset_id.clone()],
+                supported_assets: assets.iter().map(|a| a.asset_id.clone()).collect(),
                 routing_reference: None,
                 state: DepositAddressState::Active,
                 created_at: UnixSeconds(1),
                 retired_at: None,
             },
-            &[native],
+            &assets,
             Amount(100),
         )
         .unwrap();
@@ -127,6 +136,12 @@ fn live_allowances_follow_the_chain_not_the_logs() {
         (inv, bundle)
     };
     let (inv, bundle) = inventory(&reconciler);
+    // The unregistered spoofer's zero-value log adds no pair to read.
+    let head = client.build_evidence(&[owner], &[], None, Commitment::Latest).unwrap().state;
+    reconciler.sync(&client).unwrap();
+    let pairs = reconciler.allowance_pairs(&profile.chain_profile_id, &owner, &head).unwrap();
+    assert!(pairs.pairs.iter().all(|p| p.token.as_slice() != spoofer), "{pairs:?}");
+    assert!(pairs.pairs.iter().any(|p| p.token.as_slice() == huge) && pairs.pairs.iter().any(|p| p.token.as_slice() == burner));
     // The logs alone say A holds 100 and C nothing; the chain says the opposite.
     let logged = reconciler.allowance_inventory(&profile.chain_profile_id, &owner).unwrap();
     assert!(logged.entries.iter().any(|e| e.spender.as_slice() == a), "{logged:?}");
