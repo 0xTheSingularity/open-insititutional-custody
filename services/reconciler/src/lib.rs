@@ -749,8 +749,8 @@ impl Reconciler {
         let (height, hash, last) = self.indexed_allowances(chain_profile_id, owner, None)?;
         let entries = last
             .into_iter()
-            .filter(|(_, amount)| amount.0.iter().any(|b| *b != 0))
-            .map(|((token, spender, permit2), amount)| AllowanceEntry { token, spender, amount, permit2 })
+            .filter(|(_, (amount, _))| amount.0.iter().any(|b| *b != 0))
+            .map(|((token, spender, permit2), (amount, _))| AllowanceEntry { token, spender, amount, permit2 })
             .collect();
         Ok(AllowanceInventory { owner: Bytes(owner.to_vec()), as_of_height: height, as_of_hash: hash, entries })
     }
@@ -763,12 +763,16 @@ impl Reconciler {
     ///
     /// Which pairs: every Permit2 pair (only the owner can create one),
     /// every ERC-20 pair whose last log set a non-zero value, and ERC-20
-    /// pairs revoked by their last log only on contracts registered as
-    /// assets on the owner's network, where a raise without a log is read.
-    /// A zero-value `Approval`-shaped log from any other contract changes
-    /// nothing: any contract can emit one naming the wallet, and reading
-    /// them all would let anyone add work to every evidence build. A
-    /// non-zero one is kept, as it was refused before live reads existed.
+    /// pairs whose last log revoked an allowance an earlier log granted,
+    /// only on contracts registered as assets on the owner's network; there
+    /// a raise without a log after the revocation is read. A pair whose
+    /// logs were all zero is not read: any contract can emit such a log
+    /// naming the wallet, and on a registered OpenZeppelin ERC-20 anyone can
+    /// (`transferFrom(owner, to, 0)` emits `Approval(owner, caller, 0)`), so
+    /// reading them would let anyone add work to every evidence build. A
+    /// granting log on a conforming registered token needs the owner's
+    /// `approve` or signature; a non-zero log elsewhere was refused before
+    /// live reads existed.
     ///
     /// Errors as [`Self::allowance_inventory`], and `StaleEvidence` when the
     /// block `at` is not indexed yet (sync and retry) or the indexed block
@@ -790,22 +794,24 @@ impl Reconciler {
             .collect();
         let pairs = last
             .into_iter()
-            .filter(|((token, _, permit2), amount)| *permit2 || amount.0.iter().any(|b| *b != 0) || registered.contains(&token))
-            .map(|((token, spender, permit2), last_logged)| AllowancePair { token, spender, permit2, last_logged })
+            .filter(|((token, _, permit2), (amount, ever_granted))| {
+                *permit2 || amount.0.iter().any(|b| *b != 0) || (*ever_granted && registered.contains(&token))
+            })
+            .map(|((token, spender, permit2), (last_logged, _))| AllowancePair { token, spender, permit2, last_logged })
             .collect();
         Ok(AllowancePairs { as_of_height: height, as_of_hash: hash, pairs })
     }
 
     /// The last indexed allowance value per `(token, spender, permit2)` of
-    /// `owner`, as of the block `at` or the last scanned block, with that
-    /// block's height and hash.
+    /// `owner`, and whether any log set it non-zero, as of the block `at`
+    /// or the last scanned block, with that block's height and hash.
     #[allow(clippy::type_complexity)]
     fn indexed_allowances(
         &self,
         chain_profile_id: &ChainProfileId,
         owner: &[u8; 20],
         at: Option<&StateReference>,
-    ) -> OicResult<(u64, Bytes, BTreeMap<(Bytes, Bytes, bool), Bytes>)> {
+    ) -> OicResult<(u64, Bytes, BTreeMap<(Bytes, Bytes, bool), (Bytes, bool)>)> {
         let s = self.store.export()?;
         if !s
             .enrollments
@@ -829,10 +835,12 @@ impl Reconciler {
             },
         }
         .ok_or_else(|| OicError::stale_evidence("chain profile has not been scanned to the requested block"))?;
-        let mut last = BTreeMap::new();
+        let mut last: BTreeMap<_, (Bytes, bool)> = BTreeMap::new();
         for (h, a) in s.approvals.get(chain_profile_id).into_iter().flatten() {
             if *h <= height && a.owner.as_slice() == owner {
-                last.insert((a.token.clone(), a.spender.clone(), a.permit2), a.amount.clone());
+                let entry = last.entry((a.token.clone(), a.spender.clone(), a.permit2)).or_insert((a.amount.clone(), false));
+                entry.0 = a.amount.clone();
+                entry.1 |= a.amount.0.iter().any(|b| *b != 0);
             }
         }
         Ok((height, hash, last))

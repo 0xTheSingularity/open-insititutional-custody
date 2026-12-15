@@ -108,12 +108,16 @@ fn live_allowances_follow_the_chain_not_the_logs() {
         )
         .unwrap();
 
-    let (a, b, c, d) = ([0xa1u8; 20], [0xb2u8; 20], [0xc3u8; 20], [0xd4u8; 20]);
+    let (a, b, c, d, e) = ([0xa1u8; 20], [0xb2u8; 20], [0xc3u8; 20], [0xd4u8; 20], [0xe5u8; 20]);
     // A: approved with a log, then spent to zero without one.
     send(&url, &token, "approve(address,uint256)", &[&hex_addr(&a), "100"]);
     send(&url, &token, "approveSilently(address,uint256)", &[&hex_addr(&a), "0"]);
-    // C: revoked with a log, then raised again without one.
+    // C: granted and revoked with logs, then raised again without one.
+    send(&url, &token, "approve(address,uint256)", &[&hex_addr(&c), "50"]);
     send(&url, &token, "approve(address,uint256)", &[&hex_addr(&c), "0"]);
+    // E: only zero-value logs, as anyone can cause on an OpenZeppelin token
+    // with transferFrom(owner, to, 0): never read, so never extra work.
+    send(&url, &token, "approve(address,uint256)", &[&hex_addr(&e), "0"]);
     send(&url, &token, "approveSilently(address,uint256)", &[&hex_addr(&c), "7"]);
     // B: a Permit2 allowance; D: an allowance no log ever named.
     send(&url, &PERMIT2_ADDRESS, "approve(address,address,uint160,uint48)", &[&hex_addr(&token), &hex_addr(&b), "5", "1"]);
@@ -121,10 +125,13 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     // A contract with no allowance() names the wallet in a zero-value log: it
     // cannot be read and must not block evidence.
     send(&url, &spoofer, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
-    // Contracts answering 100 KB or burning all their gas are contained to
-    // their pair: bounded reads, the logged zero kept.
-    send(&url, &huge, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
-    send(&url, &burner, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
+    // Registered tokens that granted and revoked, then answer 100 KB or burn
+    // all their gas, are contained to their pair: bounded reads, the logged
+    // zero kept.
+    for hostile in [&huge, &burner] {
+        send(&url, hostile, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "5"]);
+        send(&url, hostile, "spoof(address,address,uint256)", &[RELAYER_ADDRESS, &hex_addr(&a), "0"]);
+    }
 
     let inventory = |reconciler: &Reconciler| {
         let bundle = client.build_evidence(&[owner], &[], None, Commitment::Latest).unwrap();
@@ -140,7 +147,7 @@ fn live_allowances_follow_the_chain_not_the_logs() {
     let head = client.build_evidence(&[owner], &[], None, Commitment::Latest).unwrap().state;
     reconciler.sync(&client).unwrap();
     let pairs = reconciler.allowance_pairs(&profile.chain_profile_id, &owner, &head).unwrap();
-    assert!(pairs.pairs.iter().all(|p| p.token.as_slice() != spoofer), "{pairs:?}");
+    assert!(pairs.pairs.iter().all(|p| p.token.as_slice() != spoofer && p.spender.as_slice() != e), "{pairs:?}");
     assert!(pairs.pairs.iter().any(|p| p.token.as_slice() == huge) && pairs.pairs.iter().any(|p| p.token.as_slice() == burner));
     // The logs alone say A holds 100 and C nothing; the chain says the opposite.
     let logged = reconciler.allowance_inventory(&profile.chain_profile_id, &owner).unwrap();
