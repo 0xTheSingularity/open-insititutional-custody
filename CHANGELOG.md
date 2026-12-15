@@ -6,6 +6,26 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Super wallet co-sign engine, `oic-cosign` (ETO R9; not audited).** A
+validator co-signs for a super wallet user key only for a finalized ETO
+reservation. `CosignValidator::open` reads the reservation through its own
+`ReservationSource`, refuses it until its ETO height is durable or once
+ETO's head reaches its expiry (checked again before every message, so a
+session opened in time releases no share after expiry), and runs
+`check_candidate`: the pinned adapter decodes the candidate and every
+reserved field (wallet, operation family, chain, asset, recipient, amount,
+fee ceiling, nonce slot) must match, and the
+payload and slot come from the native bytes, never from the requester. Only
+then does it claim `(nonce slot, operation)` in its one-time ledger and
+start the FROST or cggmp24 user session. A different operation at a claimed
+slot is refused; a fee bump of the same operation is signed. Every refusal
+is a typed `CosignAbort`. `CosignDriver::sign` runs the user side, picks `t`
+validators and retries with another subset when one refuses or fails; a
+failed attempt aborts the sessions it opened through the new
+`CryptoProvider::abort_session`, and the nonce claims stay spent. The
+`frost-ed25519` and `cggmp24` features add the user-side adapters; the crate
+links no async runtime, `oic-signer` or `oic-replicated-authority`.
+
 **Fee replacement through the API (RFC 0001 §9.4; not audited).**
 `POST /v1/intents/{id}/replacement` builds a higher-fee revision of a signed
 intent's candidate (EVM: same sender, nonce and transfer; Bitcoin: the same

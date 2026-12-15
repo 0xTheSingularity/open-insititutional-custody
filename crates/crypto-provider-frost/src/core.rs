@@ -896,6 +896,11 @@ fn native_verify(public_key: &PublicKey, message: &[u8], signature: &SignatureBy
 }
 
 impl CryptoProvider for FrostProvider {
+    /// The inherent [`FrostProvider::abort_session`].
+    fn abort_session(&self, session_id: &SigningSessionId, reason: &str) -> OicResult<()> {
+        FrostProvider::abort_session(self, session_id, reason)
+    }
+
     fn capabilities(&self) -> BackendDescriptor {
         BackendDescriptor {
             backend_id: BACKEND_ID.into(),

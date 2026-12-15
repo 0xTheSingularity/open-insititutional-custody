@@ -39,6 +39,7 @@ They assemble a working transfer before you explore each package.
 | `crates/policy-kernel`, `crates/authorization-state` | Payment rules and globally reserved state |
 | `crates/adapter-*` | Native chain parsing and verification |
 | `crates/signer`, `crates/crypto-provider*`, `crates/one-time-state-ledger` | Key material, signing protocol, and one-time state |
+| `crates/cosign` | Super wallet co-sign engine: signs only for a finalized ETO reservation |
 | `crates/approval-verifier`, `apps/independent-approval-client` | Independent payment review and CLI |
 | `services/builder`, `services/coordinator`, `services/broadcaster` | Prepare, orchestrate, and deliver payments |
 | `crates/membership`, `crates/peer-wire`, `crates/node` | Signed roster, bounded wire objects, and authenticated D1 Commonware transport |

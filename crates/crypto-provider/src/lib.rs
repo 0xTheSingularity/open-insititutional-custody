@@ -402,6 +402,14 @@ pub trait CryptoProvider: Send + Sync {
         ledger: &dyn OneTimeStateLedger,
     ) -> OicResult<ProtocolStep>;
 
+    /// Abort a session that will not finish: its one-time state is wiped and
+    /// it never produces a share afterwards. Records already consumed, and
+    /// native nonce claims, stay spent. `NotFound` for an unknown session.
+    /// The default returns [`ErrorCode::UnsupportedCapability`].
+    fn abort_session(&self, _session_id: &SigningSessionId, _reason: &str) -> OicResult<()> {
+        Err(OicError::unsupported("backend cannot abort a session"))
+    }
+
     /// Aggregate shares into a final signature. Only for backends whose
     /// descriptor declares aggregation is a public (non-secret) operation.
     fn aggregate(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> OicResult<SignatureBytes>;

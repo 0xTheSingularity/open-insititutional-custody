@@ -32,6 +32,7 @@ members = [
     "crates/membership",
     "crates/peer-wire",
     "crates/node",
+    "crates/cosign",
     "models/authorization-state-machine",
     "services/broadcaster",
     "services/reconciler",

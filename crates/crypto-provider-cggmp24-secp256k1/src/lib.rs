@@ -1426,6 +1426,11 @@ fn native_signature(public_key: &PublicKey, digest: &[u8], sig: &Signature<Suite
 }
 
 impl CryptoProvider for Cggmp24Secp256k1Provider {
+    /// The inherent [`Cggmp24Secp256k1Provider::abort_session`].
+    fn abort_session(&self, session_id: &SigningSessionId, reason: &str) -> OicResult<()> {
+        Cggmp24Secp256k1Provider::abort_session(self, session_id, reason)
+    }
+
     fn capabilities(&self) -> BackendDescriptor {
         BackendDescriptor {
             backend_id: BACKEND_ID.into(),
