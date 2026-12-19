@@ -1,0 +1,476 @@
+//! Isolated spot fixtures for O03 (0xTheSingularity/uvm#2146).
+//!
+//! Token, router, factory, messenger and portal addresses are the real
+//! mainnet deployments, so derived pools can be compared with their known
+//! addresses. Executor keys, funded contracts, evidence and amounts are
+//! synthetic test values: no real keys, no funded accounts, no live chain.
+#![allow(dead_code)]
+
+use k256::ecdsa::SigningKey;
+use oic_adapter_api::ChainProfile;
+use oic_adapter_evm::address::{address_from_sec1, Address};
+use oic_adapter_evm::evidence::*;
+use oic_adapter_evm::spot::action::{encode_approve, encode_k02_action, ExecutorCall, K02Action};
+use oic_adapter_evm::spot::assets::{AssetExpectation, Representation, UthAssetEntry, UthManifest, UTH_MANIFEST_SCHEMA_VERSION};
+use oic_adapter_evm::spot::envelope::{native_balance_key, EnvelopeExpectation};
+use oic_adapter_evm::spot::profile::*;
+use oic_adapter_evm::spot::swap::{encode_exact_input_single, encode_swap_exact_tokens_for_tokens, ExactInputSingle, SwapExactTokensForTokens};
+use oic_adapter_evm::spot::*;
+use oic_adapter_evm::tx::{Eip1559Tx, EvmTx};
+use oic_adapter_evm::{network_binding, EvmFeeModel, VERSION_TYPE2};
+use oic_domain_types::*;
+use std::collections::BTreeMap;
+
+pub fn addr(s: &str) -> Address {
+    hex::decode(s.trim_start_matches("0x")).unwrap().try_into().unwrap()
+}
+
+// Ethereum mainnet.
+pub const ETH_USDC: &str = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48";
+pub const ETH_WETH: &str = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2";
+pub const ETH_SWAP_ROUTER02: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
+pub const ETH_V3_FACTORY: &str = "0x1F98431c8aD98523631AE4a59f267346ea31F984";
+/// The known USDC/WETH 0.05% pool on Ethereum.
+pub const ETH_USDC_WETH_500: &str = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640";
+/// OptimismPortal for Base, on Ethereum.
+pub const BASE_PORTAL_ON_L1: &str = "0x49048044D57e1C92A77f79988d3026a7f8f878c9";
+// Base mainnet.
+pub const BASE_USDC: &str = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+/// Bridged USDbC: same symbol family, a different representation.
+pub const BASE_USDBC: &str = "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA";
+pub const BASE_WETH: &str = "0x4200000000000000000000000000000000000006";
+pub const BASE_SWAP_ROUTER02: &str = "0x2626664c2603336E57B271c5C0b26F421741e481";
+pub const BASE_V3_FACTORY: &str = "0x33128a8fC17869897dcE68Ed026d694621f6FDfD";
+/// The known USDC/WETH 0.05% pool on Base.
+pub const BASE_USDC_WETH_500: &str = "0xd0b53D9277642d899DF5C87A3966A349A798F224";
+pub const TOKEN_MESSENGER_V2: &str = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d";
+// BNB Smart Chain.
+pub const BNB_WBNB: &str = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c";
+pub const BNB_USDT: &str = "0x55d398326f99059fF775485246999027B3197955";
+pub const PANCAKE_V2_ROUTER: &str = "0x10ED43C718714eb63d5aA57B78B54704E256024E";
+pub const PANCAKE_V2_FACTORY: &str = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73";
+/// The known WBNB/USDT PancakeSwap v2 pair.
+pub const PANCAKE_WBNB_USDT: &str = "0x16b9a82891338f9bA80E2D6970FddA79D1eb0daE";
+
+pub const UNISWAP_V3_POOL_INIT_CODE_HASH: &str = "e34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54";
+pub const PANCAKE_V2_PAIR_INIT_CODE_HASH: &str = "00fb7f630766e6a796048ea87d01acd3068e8ff67d078148a3fa3f4a84f69bd5";
+
+pub fn h32(s: &str) -> Hash32 {
+    Hash32(hex::decode(s).unwrap().try_into().unwrap())
+}
+
+pub const NONCE: u64 = 7;
+pub const GAS_LIMIT: u64 = 300_000;
+pub const BASE_FEE: u128 = 1_000_000_000;
+pub const PRIORITY_FEE: u128 = 100_000_000;
+pub const MAX_FEE: u128 = 2 * BASE_FEE + PRIORITY_FEE;
+pub const FEE_BUDGET: u128 = 10u128.pow(16);
+pub const DEADLINE: u64 = 1_800_000_000;
+pub const RESERVATION: [u8; 32] = [0x52; 32];
+pub const EXECUTOR_EPOCH: u64 = 3;
+pub const GENERATION: u32 = 4;
+pub const FUNDED_CODE: &[u8] = b"K02 funded contract runtime (fixture)";
+pub const POOL_CODE: &[u8] = b"venue pool runtime (fixture)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Net {
+    Ethereum,
+    Base,
+    Bnb,
+}
+
+impl Net {
+    pub fn chain_id(self) -> u64 {
+        match self {
+            Net::Ethereum => 1,
+            Net::Base => 8453,
+            Net::Bnb => 56,
+        }
+    }
+    pub fn network_id(self) -> NetworkId {
+        NetworkId::unchecked(format!("evm-{}", self.chain_id()))
+    }
+    pub fn fee_model(self) -> EvmFeeModel {
+        if self == Net::Base {
+            EvmFeeModel::OpStack
+        } else {
+            EvmFeeModel::L1
+        }
+    }
+    /// Fixture genesis hash; distinct per network.
+    pub fn genesis(self) -> [u8; 32] {
+        [self.chain_id() as u8; 32]
+    }
+    /// Synthetic funded contract, distinct per network.
+    pub fn funded(self) -> Address {
+        [0xf0 | (self.chain_id() % 15) as u8; 20]
+    }
+}
+
+pub fn executor_sk(net: Net) -> SigningKey {
+    let mut b = [0x31u8; 32];
+    b[0] = net.chain_id() as u8 | 1;
+    SigningKey::from_bytes(&b.into()).unwrap()
+}
+
+pub fn executor_key(net: Net) -> KeyDescriptor {
+    let pubkey = executor_sk(net).verifying_key().to_encoded_point(true).as_bytes().to_vec();
+    KeyDescriptor {
+        key_id: KeyId::unchecked(format!("executor-{}", net.chain_id())),
+        key_epoch: Epoch(EXECUTOR_EPOCH),
+        scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed,
+        public_key: PublicKey { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(pubkey) },
+        backend_id: "dev".into(),
+        backend_commit: "dev".into(),
+        participants: vec![],
+        threshold: 1,
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("isolated"),
+        networks: vec![net.network_id()],
+        recovery_profile: "none".into(),
+    }
+}
+
+pub fn executor(net: Net) -> Address {
+    address_from_sec1(executor_key(net).public_key.bytes.as_slice()).unwrap()
+}
+
+pub fn chain_profile(net: Net) -> ChainProfile {
+    ChainProfile {
+        evidence_sources: Vec::new(),
+        chain_profile_id: ChainProfileId::unchecked(format!("evm-{}-spot", net.chain_id())),
+        adapter_id: AdapterId::unchecked("evm"),
+        network_id: net.network_id(),
+        network_binding: network_binding(net.chain_id(), net.genesis(), net.fee_model()).unwrap(),
+        display_name: format!("{net:?}"),
+        accepted_versions: vec![VERSION_TYPE2.to_string()],
+        finality_commitment: "finalized".into(),
+        finality_depth: 1,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    }
+}
+
+pub fn venue(net: Net, action: SpotActionKind) -> VenueDeployment {
+    match (net, action) {
+        (Net::Ethereum, SpotActionKind::UniswapV3ExactInputSingle) => VenueDeployment::UniswapV3 {
+            router: Bytes(addr(ETH_SWAP_ROUTER02).to_vec()),
+            factory: Bytes(addr(ETH_V3_FACTORY).to_vec()),
+            pool_init_code_hash: h32(UNISWAP_V3_POOL_INIT_CODE_HASH),
+        },
+        (Net::Base, SpotActionKind::UniswapV3ExactInputSingle) => VenueDeployment::UniswapV3 {
+            router: Bytes(addr(BASE_SWAP_ROUTER02).to_vec()),
+            factory: Bytes(addr(BASE_V3_FACTORY).to_vec()),
+            pool_init_code_hash: h32(UNISWAP_V3_POOL_INIT_CODE_HASH),
+        },
+        (Net::Bnb, SpotActionKind::PancakeV2ExactTokensForTokens) => VenueDeployment::UniswapV2 {
+            router: Bytes(addr(PANCAKE_V2_ROUTER).to_vec()),
+            factory: Bytes(addr(PANCAKE_V2_FACTORY).to_vec()),
+            pair_init_code_hash: h32(PANCAKE_V2_PAIR_INIT_CODE_HASH),
+            fee_bps: 25,
+        },
+        (Net::Base, SpotActionKind::CctpV2DepositForBurn) => {
+            VenueDeployment::CctpV2 { token_messenger: Bytes(addr(TOKEN_MESSENGER_V2).to_vec()), burn_token: Bytes(addr(BASE_USDC).to_vec()) }
+        }
+        (Net::Ethereum, SpotActionKind::OpPortalDeposit) => VenueDeployment::OpPortal { portal: Bytes(addr(BASE_PORTAL_ON_L1).to_vec()), l2_chain_id: 8453 },
+        _ => VenueDeployment::None,
+    }
+}
+
+pub fn spot_profile(net: Net, action: SpotActionKind) -> SpotProfile {
+    SpotProfile {
+        schema_version: SPOT_PROFILE_SCHEMA_VERSION,
+        profile_id: format!("{net:?}-{action:?}-v1").to_lowercase(),
+        network_id: net.network_id(),
+        chain_id: net.chain_id(),
+        executor: Bytes(executor(net).to_vec()),
+        executor_epoch: EXECUTOR_EPOCH,
+        funded_contract: Bytes(net.funded().to_vec()),
+        funded_contract_code_hash: Hash32(oic_adapter_evm::code_hash(FUNDED_CODE)),
+        venue: venue(net, action),
+        actions: vec![action],
+        max_gas_limit: 500_000,
+        enabled: true,
+        reviewed_revision: "oic@r0/pkg-oic-o03 fixture".into(),
+    }
+}
+
+pub fn profile_ref(p: &SpotProfile) -> SpotProfileRef {
+    SpotProfileRef { profile_id: p.profile_id.clone(), profile_digest: p.digest().unwrap() }
+}
+
+pub fn entry(net: Net, token: &str, representation: Representation, mint: &str, decimals: u8, uth_decimals: u8) -> UthAssetEntry {
+    UthAssetEntry {
+        generation: GENERATION,
+        network_id: net.network_id(),
+        contract: Bytes(addr(token).to_vec()),
+        representation,
+        uth_mint: mint.into(),
+        decimals,
+        uth_decimals,
+        accountable_owner: "fixture-desk".into(),
+    }
+}
+
+/// The isolated D02-style manifest every spot fixture is authorized under.
+pub fn manifest() -> UthManifest {
+    UthManifest {
+        schema_version: UTH_MANIFEST_SCHEMA_VERSION,
+        generation: GENERATION,
+        entries: vec![
+            entry(Net::Ethereum, ETH_USDC, Representation::Native, "uth:usdc", 6, 6),
+            entry(Net::Ethereum, ETH_WETH, Representation::WrappedGas, "uth:eth", 18, 18),
+            entry(Net::Base, BASE_USDC, Representation::Native, "uth:usdc", 6, 6),
+            entry(Net::Base, BASE_USDBC, Representation::Bridged { bridge: "base-standard-bridge".into() }, "uth:usdc", 6, 6),
+            entry(Net::Base, BASE_WETH, Representation::WrappedGas, "uth:eth", 18, 18),
+            entry(Net::Bnb, BNB_WBNB, Representation::WrappedGas, "uth:bnb", 18, 18),
+            entry(Net::Bnb, BNB_USDT, Representation::Native, "uth:usdt", 18, 6),
+        ],
+    }
+}
+
+pub fn want(net: Net, token: &str, representation: Representation, mint: &str, decimals: u8) -> AssetExpectation {
+    AssetExpectation { network_id: net.network_id(), contract: addr(token), generation: GENERATION, representation, uth_mint: mint.into(), decimals }
+}
+
+pub fn put(items: &mut BTreeMap<String, Bytes>, k: String, v: impl Into<Vec<u8>>) {
+    items.insert(k, Bytes(v.into()));
+}
+
+/// Finalized evidence at block 2000 for `net`: fees, executor nonce and
+/// balance, funded contract code and empty allowance inventory, token
+/// decimals, and code at every pool the fixtures derive.
+pub fn evidence(net: Net) -> EvidenceBundle {
+    let profile = chain_profile(net);
+    let ex = executor(net);
+    let funded = net.funded();
+    let mut items = BTreeMap::new();
+    put(&mut items, KEY_CHAIN_ID.into(), net.chain_id().to_be_bytes());
+    put(&mut items, KEY_GENESIS_HASH.into(), net.genesis());
+    put(&mut items, KEY_BASE_FEE.into(), BASE_FEE.to_be_bytes());
+    put(&mut items, KEY_PRIORITY_FEE.into(), PRIORITY_FEE.to_be_bytes());
+    put(&mut items, nonce_key(&ex), NONCE.to_be_bytes());
+    put(&mut items, code_key(&ex), EMPTY_CODE_HASH);
+    put(&mut items, native_balance_key(&ex), (10u128.pow(17)).to_be_bytes());
+    put(&mut items, code_key(&funded), oic_adapter_evm::code_hash(FUNDED_CODE));
+    let inv = AllowanceInventory { owner: Bytes(funded.to_vec()), as_of_height: 2000, as_of_hash: Bytes(vec![9; 32]), entries: vec![] };
+    put(&mut items, allowances_key(&funded), oic_canonical_encoding::canonical_bytes(&inv).unwrap());
+    for e in manifest().entries.iter().filter(|e| e.network_id == net.network_id()) {
+        let a: Address = e.contract.as_slice().try_into().unwrap();
+        put(&mut items, token_decimals_key(&a), vec![e.decimals]);
+    }
+    for pool in [ETH_USDC_WETH_500, BASE_USDC_WETH_500, PANCAKE_WBNB_USDT] {
+        put(&mut items, code_key(&addr(pool)), oic_adapter_evm::code_hash(POOL_CODE));
+    }
+    if net == Net::Base {
+        let p = L1FeeParams {
+            l1_base_fee: Amount(20_000_000_000),
+            base_fee_scalar: 1368,
+            blob_base_fee: Amount(3),
+            blob_base_fee_scalar: 810_949,
+            operator_fee_gas: 500_000,
+            operator_fee: Amount(0),
+        };
+        put(&mut items, KEY_L1_FEE_PARAMS.into(), oic_canonical_encoding::canonical_bytes(&p).unwrap());
+    }
+    EvidenceBundle {
+        attestations: Vec::new(),
+        chain_profile_id: profile.chain_profile_id.clone(),
+        network_id: profile.network_id.clone(),
+        state: StateReference { height: 2000, hash: Bytes(vec![9; 32]), commitment: "finalized".into() },
+        sources: vec![EvidenceSourceId::unchecked("fixture-simulator")],
+        trust_level: EvidenceTrustLevel::DevelopmentSimulator,
+        observed_at: UnixSeconds(1_700_000_000),
+        max_staleness_seconds: 60,
+        verifier_version: "test".into(),
+        items,
+    }
+}
+
+pub fn envelope_expectation() -> EnvelopeExpectation {
+    EnvelopeExpectation { nonce: NONCE, value: 0, gas_limit: GAS_LIMIT, max_fee_per_gas: MAX_FEE, max_priority_fee_per_gas: PRIORITY_FEE, max_native_fee: FEE_BUDGET }
+}
+
+pub fn outer_tx(net: Net, data: Vec<u8>) -> Eip1559Tx {
+    Eip1559Tx {
+        chain_id: net.chain_id(),
+        nonce: NONCE,
+        max_priority_fee_per_gas: PRIORITY_FEE,
+        max_fee_per_gas: MAX_FEE,
+        gas_limit: GAS_LIMIT,
+        to: net.funded(),
+        value: 0,
+        data,
+        access_list: vec![],
+    }
+}
+
+/// The approve, use, clear sequence around `use_call`.
+pub fn atomic(token: Address, spender: Address, amount: u128, use_data: Vec<u8>) -> K02Action {
+    K02Action {
+        reservation_id: RESERVATION,
+        deadline: DEADLINE,
+        calls: vec![
+            ExecutorCall { target: token, value: 0, data: encode_approve(&spender, amount) },
+            ExecutorCall { target: spender, value: 0, data: use_data },
+            ExecutorCall { target: token, value: 0, data: encode_approve(&spender, 0) },
+        ],
+    }
+}
+
+/// One spot scenario: everything `verify_spot_action` reads, editable.
+#[derive(Clone)]
+pub struct Scenario {
+    pub net: Net,
+    pub chain: ChainProfile,
+    pub enrolled: Vec<SpotProfile>,
+    pub key: KeyDescriptor,
+    pub manifest: UthManifest,
+    pub order: SpotOrder,
+    pub evidence: EvidenceBundle,
+    pub action: K02Action,
+    pub tx: Eip1559Tx,
+    pub policy: SpotPolicy,
+}
+
+impl Scenario {
+    pub fn bytes(&self) -> Vec<u8> {
+        let mut tx = self.tx.clone();
+        tx.data = encode_k02_action(&self.action);
+        EvmTx::Type2(tx).encode_unsigned()
+    }
+
+    pub fn verify(&self) -> OicResult<VerifiedSpot> {
+        verify_spot_action(&self.bytes(), &self.chain, &self.enrolled, &self.key, &self.manifest, &self.order, &self.evidence, &self.policy)
+    }
+
+    /// The use call's calldata.
+    pub fn use_data(&mut self) -> &mut Vec<u8> {
+        &mut self.action.calls[1].data
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scenario(net: Net, action: SpotActionKind, input: AssetExpectation, input_units: u64, terms: SpotTerms, use_call: Vec<u8>, spender: Address, amount_in: u128) -> Scenario {
+    let p = spot_profile(net, action);
+    let m = manifest();
+    let order = SpotOrder {
+        profile_ref: Some(profile_ref(&p)),
+        action,
+        manifest_digest: m.digest().unwrap(),
+        envelope: envelope_expectation(),
+        reservation_id: RESERVATION,
+        deadline: DEADLINE,
+        input: input.clone(),
+        input_units,
+        terms,
+    };
+    Scenario {
+        net,
+        chain: chain_profile(net),
+        enrolled: vec![p],
+        key: executor_key(net),
+        manifest: m,
+        order,
+        evidence: evidence(net),
+        action: atomic(input.contract, spender, amount_in, use_call),
+        tx: outer_tx(net, vec![]),
+        policy: SpotPolicy::default(),
+    }
+}
+
+/// 100 USDC into WETH with a floor of 0.03 WETH through the 0.05% pool.
+pub const SWAP_IN_UNITS: u64 = 100_000_000;
+pub const SWAP_MIN_OUT_UNITS: u64 = 30_000_000_000_000_000;
+
+/// O03.06: USDC to WETH on Ethereum or Base via SwapRouter02.
+pub fn uniswap_scenario(net: Net) -> Scenario {
+    let (usdc, weth, router) = match net {
+        Net::Ethereum => (ETH_USDC, ETH_WETH, ETH_SWAP_ROUTER02),
+        Net::Base => (BASE_USDC, BASE_WETH, BASE_SWAP_ROUTER02),
+        Net::Bnb => panic!("no Uniswap fixture on BNB"),
+    };
+    let call = encode_exact_input_single(&ExactInputSingle {
+        token_in: addr(usdc),
+        token_out: addr(weth),
+        fee: 500,
+        recipient: net.funded(),
+        amount_in: u128::from(SWAP_IN_UNITS),
+        amount_out_minimum: u128::from(SWAP_MIN_OUT_UNITS),
+        sqrt_price_limit: [0; 32],
+    });
+    let terms = SpotTerms::Swap {
+        output: want(net, weth, Representation::WrappedGas, "uth:eth", 18),
+        min_output_units: SWAP_MIN_OUT_UNITS,
+        recipient: net.funded(),
+        fee_tier: 500,
+        sqrt_price_limit: [0; 32],
+    };
+    scenario(
+        net,
+        SpotActionKind::UniswapV3ExactInputSingle,
+        want(net, usdc, Representation::Native, "uth:usdc", 6),
+        SWAP_IN_UNITS,
+        terms,
+        call,
+        addr(router),
+        u128::from(SWAP_IN_UNITS),
+    )
+}
+
+/// 0.5 WBNB into USDT (18 decimals) with a floor of 300 USDT.
+pub const BNB_IN_UNITS: u64 = 500_000_000_000_000_000;
+pub const BNB_MIN_OUT_UNITS: u64 = 300_000_000;
+pub const BNB_MIN_OUT_NATIVE: u128 = 300_000_000 * 1_000_000_000_000;
+
+/// O03.07: WBNB to USDT on BNB via PancakeSwap v2.
+pub fn pancake_scenario() -> Scenario {
+    let net = Net::Bnb;
+    let call = encode_swap_exact_tokens_for_tokens(&SwapExactTokensForTokens {
+        amount_in: u128::from(BNB_IN_UNITS),
+        amount_out_min: BNB_MIN_OUT_NATIVE,
+        path: vec![addr(BNB_WBNB), addr(BNB_USDT)],
+        to: net.funded(),
+        deadline: DEADLINE,
+    });
+    let terms = SpotTerms::Swap {
+        output: want(net, BNB_USDT, Representation::Native, "uth:usdt", 18),
+        min_output_units: BNB_MIN_OUT_UNITS,
+        recipient: net.funded(),
+        fee_tier: 0,
+        sqrt_price_limit: [0; 32],
+    };
+    scenario(
+        net,
+        SpotActionKind::PancakeV2ExactTokensForTokens,
+        want(net, BNB_WBNB, Representation::WrappedGas, "uth:bnb", 18),
+        BNB_IN_UNITS,
+        terms,
+        call,
+        addr(PANCAKE_V2_ROUTER),
+        u128::from(BNB_IN_UNITS),
+    )
+}
+
+/// O03.08: a Base CCTP burn of `amount` USDC with `call` as the
+/// recorded or encoded `depositForBurn` calldata.
+pub fn cctp_scenario(amount: u64, call: Vec<u8>, terms: oic_adapter_evm::spot::cctp::BurnTerms) -> Scenario {
+    let net = Net::Base;
+    scenario(
+        net,
+        SpotActionKind::CctpV2DepositForBurn,
+        want(net, BASE_USDC, Representation::Native, "uth:usdc", 6),
+        amount,
+        SpotTerms::Burn(terms),
+        call,
+        addr(TOKEN_MESSENGER_V2),
+        u128::from(amount),
+    )
+}
+
+/// Sign `digest` with `sk`: 65 bytes r || s || v.
+pub fn sign(sk: &SigningKey, digest: &[u8; 32]) -> oic_adapter_evm::tx::RawSignature {
+    let (sig, recid) = sk.sign_prehash_recoverable(digest).unwrap();
+    let b = sig.to_bytes();
+    oic_adapter_evm::tx::RawSignature { y_parity: recid.to_byte(), r: b[..32].try_into().unwrap(), s: b[32..].try_into().unwrap() }
+}
