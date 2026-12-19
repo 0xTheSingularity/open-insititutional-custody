@@ -13,8 +13,9 @@ rooted nonce evidence at the reservation's slot; an exact signer set with
 named roles, privilege checks, and per-role signature verification; one
 authorized associated token account creation with bounded rent; a CCTP v2
 `receive_message` bound to the attested burn, the exact recipient account, a
-pinned relay and an independent SOL payer; one exact-input Raydium CLMM
-`swap_v2` against the signed floor with no unrequested unwrap; one exclusive
+pinned relay and an independent SOL payer; one exact-input Raydium swap on a
+CLMM (`swap_v2`), CPMM (`swap_base_input`) or AMM v4 (`SwapBaseInV2`) pool
+against the signed floor with no unrequested unwrap; one exclusive
 source lock per principal with a single payout or refund per claim; and the
 classification of a failed durable-nonce attempt (nonce consumed, one fee,
 zero fill). The profiles accept legacy and v0 messages and resolve lookup

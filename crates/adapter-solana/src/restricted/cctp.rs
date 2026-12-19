@@ -57,9 +57,11 @@ const BURN_LEN: usize = 228;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DestinationCallerPolicy {
     /// The burn names `relay` as destination caller and `relay` signs.
-    /// Recommended default (D14): nobody else can mint first.
+    /// Approved default (D14): nobody else can mint first.
     PinnedTo(Pubkey),
-    /// The burn names the zero caller; any signer may submit.
+    /// The burn names the zero caller; any signer may submit. Rejected by
+    /// D14 and never chosen by default; kept so a zero-caller burn can be
+    /// recognized and refused.
     Unrestricted,
 }
 

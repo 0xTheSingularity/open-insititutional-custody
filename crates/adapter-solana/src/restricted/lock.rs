@@ -26,7 +26,7 @@
 //! and [`SourceEntitlements::settle`] consumes the claim once.
 //!
 //! K03 has not fixed the lock program's interface. [`PROPOSED_LOCK_ABI`] is
-//! the recommended default (decision D20 in the O04 report); the program
+//! the approved default (decision D40); the program
 //! id is always supplied by configuration.
 
 use super::signers::{check_signer_roles, SignerPlan, SignerPolicy, SignerRole};
@@ -53,7 +53,7 @@ pub struct LockProgramProfile {
     pub lock_seed: &'static [u8],
 }
 
-/// Recommended interface (D20): `lock_source(commitment, principal)`,
+/// Approved interface (D40): `lock_source(commitment, principal)`,
 /// `settle_payout(commitment)`, `settle_refund(commitment)`, lock account
 /// seeded by the source token account alone.
 pub const PROPOSED_LOCK_ABI: LockProgramProfile =
@@ -61,7 +61,7 @@ pub const PROPOSED_LOCK_ABI: LockProgramProfile =
 
 /// How long after the cutoff a late proof of timely completion is still
 /// awaited before a refund is allowed, in the same unit as
-/// [`SourceLockTerms::cutoff`]. Recommended default (D21).
+/// [`SourceLockTerms::cutoff`]. Approved default (D41).
 pub const DEFAULT_PROOF_GRACE: u64 = 150;
 
 /// Evidence key of the 8-byte LE rent of a lock account.
