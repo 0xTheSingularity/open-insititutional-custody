@@ -55,6 +55,7 @@ pub mod executor;
 pub mod frost;
 /// Release 0 (O02): validator-executor signing for a finalized, authenticated reservation.
 pub mod release0;
+pub mod spot;
 
 /// Where the reserved operation sends value.
 #[derive(Clone, Debug, PartialEq, Eq)]

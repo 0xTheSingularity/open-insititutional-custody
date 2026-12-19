@@ -2,6 +2,7 @@
 //! (A02, A04, A19, A20, A37) for the EVM adapter.
 
 mod common;
+mod spot_fixtures;
 
 use common::*;
 use oic_adapter_api::*;
@@ -83,6 +84,42 @@ fn erc20_build_verify_round_trip() {
     assert_eq!(v.decoded.recipient().as_slice(), dest_address());
     let signed = EvmAdapter.assemble_signed_transaction(&c, &fx.key, &[fx.sign(&c)]).unwrap();
     EvmAdapter.verify_signed_transaction(&signed, &c, &fx.key).unwrap();
+}
+
+/// O03.01 (0xTheSingularity/uvm#2447): spot profiles change nothing on the
+/// transfer path. Native and ERC-20 transfers verify as before; the same K02
+/// spot calldata is refused by `ChainAdapter::verify_candidate` under every
+/// profile state, and the spot verifier admits it only under the matching,
+/// enabled, reviewed profile.
+#[test]
+fn spot_profiles_leave_transfer_behavior_unchanged() {
+    use oic_adapter_evm::spot::action::encode_k02_action;
+    use oic_adapter_evm::spot::profile::SpotProfileRef;
+    use spot_fixtures::{profile_ref, uniswap_scenario, Net};
+
+    for fx in [native_fixture(), erc20_fixture()] {
+        let c = fx.build();
+        EvmAdapter.verify_candidate(&c, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).expect("transfer control");
+    }
+
+    let s = uniswap_scenario(Net::Ethereum);
+    let fx = erc20_fixture();
+    let mut t = type2(&fx);
+    t.data = encode_k02_action(&s.action);
+    let spot_on_transfer_path = fx.candidate_for(EvmTx::Type2(t).encode_unsigned(), 2);
+
+    let mut absent = s.clone();
+    absent.order.profile_ref = None;
+    let mut disabled = s.clone();
+    disabled.enrolled[0].enabled = false;
+    disabled.order.profile_ref = Some(profile_ref(&disabled.enrolled[0]));
+    let mut incorrect = s.clone();
+    incorrect.order.profile_ref = Some(SpotProfileRef { profile_id: s.enrolled[0].profile_id.clone(), profile_digest: Hash32([0; 32]) });
+    for (state, sc, admitted) in [("absent", &absent, false), ("disabled", &disabled, false), ("incorrect", &incorrect, false), ("matching", &s, true)] {
+        let e = EvmAdapter.verify_candidate(&spot_on_transfer_path, &AuthorizationTarget::Intent(&fx.intent), &fx.vctx()).unwrap_err();
+        assert_eq!(e.code, ErrorCode::UnsupportedCapability, "{state}: transfer path must refuse spot calldata");
+        assert_eq!(sc.verify().is_ok(), admitted, "{state}");
+    }
 }
 
 #[test]

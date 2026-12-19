@@ -21,3 +21,5 @@ rand_core = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-primitives = { workspace = true }
+oic-adapter-solana = { workspace = true }
+bs58 = { workspace = true }

@@ -37,6 +37,7 @@ pub mod address;
 pub mod calldata;
 pub mod evidence;
 pub mod rlp;
+pub mod spot;
 pub mod tx;
 
 use address::{address_from_public_key, address_from_uncompressed, eip55, keccak256, Address};

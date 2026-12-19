@@ -16,6 +16,7 @@ oic-domain-types = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-adapter-api = { workspace = true }
 # Release 0 (O02): record digests and the serializable fixture format.
+# O03: spot.rs hashes candidate bytes with oic-canonical-encoding.
 oic-canonical-encoding = { workspace = true }
 serde = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }

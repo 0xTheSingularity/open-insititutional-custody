@@ -92,6 +92,10 @@ All hex is lowercase with no `0x` prefix.
 
   In every other case it returns `Unknown`.
 
+## Spot verification (O03)
+
+`src/spot` verifies the EVM calls a release-0 spot trade needs. By default it decodes K02's `OrderAccount.executeSwap`: a desk-signed EIP-712 mandate plus one `exactInputSingle`, on Uniswap v3 for Ethereum and Base and PancakeSwap V3 for BNB. Behind `K02Abi::LegacyExecuteBatch` it keeps the earlier `execute` batch, which covers PancakeSwap v2 and the Base CCTP v2 burn. It also covers paired delivery and the Base fallback lanes. It sits beside the `ChainAdapter` path, which stays transfer-only. A spot candidate passes only through `spot::verify_spot_action`, under a profile that the sidecar enrols and the reservation pins. See [docs/o03-evm-spot-verification.md](../../docs/o03-evm-spot-verification.md).
+
 ## Tests
 
 `cargo test -p oic-adapter-evm` runs the following:
