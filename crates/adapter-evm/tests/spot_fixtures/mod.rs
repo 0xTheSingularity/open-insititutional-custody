@@ -13,6 +13,7 @@ use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::spot::action::{encode_approve, encode_k02_action, ExecutorCall, K02Action};
 use oic_adapter_evm::spot::assets::{AssetExpectation, Representation, UthAssetEntry, UthManifest, UTH_MANIFEST_SCHEMA_VERSION};
 use oic_adapter_evm::spot::envelope::{native_balance_key, EnvelopeExpectation};
+use oic_adapter_evm::spot::order_account::{encode_execute_swap, signature_bytes, ExecuteSwap, Mandate};
 use oic_adapter_evm::spot::profile::*;
 use oic_adapter_evm::spot::swap::{encode_exact_input_single, encode_swap_exact_tokens_for_tokens, ExactInputSingle, SwapExactTokensForTokens};
 use oic_adapter_evm::spot::*;
@@ -51,9 +52,16 @@ pub const PANCAKE_V2_ROUTER: &str = "0x10ED43C718714eb63d5aA57B78B54704E256024E"
 pub const PANCAKE_V2_FACTORY: &str = "0xcA143Ce32Fe78f1f7019d7d551a6402fC5350c73";
 /// The known WBNB/USDT PancakeSwap v2 pair.
 pub const PANCAKE_WBNB_USDT: &str = "0x16b9a82891338f9bA80E2D6970FddA79D1eb0daE";
+/// PancakeSwap V3 SmartRouter: the `exactInputSingle` shape K02 calls on BNB.
+pub const PANCAKE_V3_SMART_ROUTER: &str = "0x13f4EA83D0bd40E75C8222255bc855a974568Dd4";
+/// PancakeSwap V3 PoolDeployer, the CREATE2 deployer of V3 pools.
+pub const PANCAKE_V3_POOL_DEPLOYER: &str = "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02d071c9";
+/// The known USDT/WBNB 0.05% PancakeSwap V3 pool.
+pub const PANCAKE_V3_USDT_WBNB_500: &str = "0x36696169C63e42cd08ce11f5deeBbCeBae652050";
 
 pub const UNISWAP_V3_POOL_INIT_CODE_HASH: &str = "e34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54";
 pub const PANCAKE_V2_PAIR_INIT_CODE_HASH: &str = "00fb7f630766e6a796048ea87d01acd3068e8ff67d078148a3fa3f4a84f69bd5";
+pub const PANCAKE_V3_POOL_INIT_CODE_HASH: &str = "6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2";
 
 pub fn h32(s: &str) -> Hash32 {
     Hash32(hex::decode(s).unwrap().try_into().unwrap())
@@ -163,6 +171,12 @@ pub fn venue(net: Net, action: SpotActionKind) -> VenueDeployment {
             factory: Bytes(addr(BASE_V3_FACTORY).to_vec()),
             pool_init_code_hash: h32(UNISWAP_V3_POOL_INIT_CODE_HASH),
         },
+        // PancakeSwap V3 shares SwapRouter02's call; `factory` is its CREATE2 deployer.
+        (Net::Bnb, SpotActionKind::UniswapV3ExactInputSingle) => VenueDeployment::UniswapV3 {
+            router: Bytes(addr(PANCAKE_V3_SMART_ROUTER).to_vec()),
+            factory: Bytes(addr(PANCAKE_V3_POOL_DEPLOYER).to_vec()),
+            pool_init_code_hash: h32(PANCAKE_V3_POOL_INIT_CODE_HASH),
+        },
         (Net::Bnb, SpotActionKind::PancakeV2ExactTokensForTokens) => VenueDeployment::UniswapV2 {
             router: Bytes(addr(PANCAKE_V2_ROUTER).to_vec()),
             factory: Bytes(addr(PANCAKE_V2_FACTORY).to_vec()),
@@ -192,6 +206,7 @@ pub fn spot_profile(net: Net, action: SpotActionKind) -> SpotProfile {
         max_gas_limit: 500_000,
         enabled: true,
         reviewed_revision: "oic@r0/pkg-oic-o03 fixture".into(),
+        order_account: None,
     }
 }
 
@@ -259,7 +274,7 @@ pub fn evidence(net: Net) -> EvidenceBundle {
         let a: Address = e.contract.as_slice().try_into().unwrap();
         put(&mut items, token_decimals_key(&a), vec![e.decimals]);
     }
-    for pool in [ETH_USDC_WETH_500, BASE_USDC_WETH_500, PANCAKE_WBNB_USDT] {
+    for pool in [ETH_USDC_WETH_500, BASE_USDC_WETH_500, PANCAKE_WBNB_USDT, PANCAKE_V3_USDT_WBNB_500] {
         put(&mut items, code_key(&addr(pool)), oic_adapter_evm::code_hash(POOL_CODE));
     }
     if net == Net::Base {
@@ -331,12 +346,17 @@ pub struct Scenario {
     pub action: K02Action,
     pub tx: Eip1559Tx,
     pub policy: SpotPolicy,
+    /// The K02 `OrderAccount.executeSwap` call; `None` sends `action` instead.
+    pub swap: Option<ExecuteSwap>,
 }
 
 impl Scenario {
     pub fn bytes(&self) -> Vec<u8> {
         let mut tx = self.tx.clone();
-        tx.data = encode_k02_action(&self.action);
+        tx.data = match &self.swap {
+            Some(call) => encode_execute_swap(call),
+            None => encode_k02_action(&self.action),
+        };
         EvmTx::Type2(tx).encode_unsigned()
     }
 
@@ -347,6 +367,28 @@ impl Scenario {
     /// The use call's calldata.
     pub fn use_data(&mut self) -> &mut Vec<u8> {
         &mut self.action.calls[1].data
+    }
+
+    /// The mandate, for edits; call [`Self::resign`] afterwards to keep
+    /// the desk signature valid.
+    pub fn mandate(&mut self) -> &mut Mandate {
+        &mut self.swap.as_mut().expect("an OrderAccount scenario").mandate
+    }
+
+    /// The OrderAccount venue call.
+    pub fn venue_call(&mut self) -> &mut Vec<u8> {
+        &mut self.swap.as_mut().expect("an OrderAccount scenario").venue_call
+    }
+
+    /// Re-sign the mandate with the desk key.
+    pub fn resign(&mut self) {
+        let call = self.swap.as_mut().expect("an OrderAccount scenario");
+        call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+    }
+
+    /// Edit the reserved OrderAccount terms.
+    pub fn oa_terms(&mut self) -> &mut OrderAccountTerms {
+        self.order.order_account.as_mut().expect("an OrderAccount scenario")
     }
 }
 
@@ -364,6 +406,7 @@ fn scenario(net: Net, action: SpotActionKind, input: AssetExpectation, input_uni
         input: input.clone(),
         input_units,
         terms,
+        order_account: None,
     };
     Scenario {
         net,
@@ -375,7 +418,9 @@ fn scenario(net: Net, action: SpotActionKind, input: AssetExpectation, input_uni
         evidence: evidence(net),
         action: atomic(input.contract, spender, amount_in, use_call),
         tx: outer_tx(net, vec![]),
-        policy: SpotPolicy::default(),
+        // These scenarios send the legacy `execute` batch.
+        policy: SpotPolicy { k02_abi: K02Abi::LegacyExecuteBatch, ..SpotPolicy::default() },
+        swap: None,
     }
 }
 
@@ -473,4 +518,172 @@ pub fn sign(sk: &SigningKey, digest: &[u8; 32]) -> oic_adapter_evm::tx::RawSigna
     let (sig, recid) = sk.sign_prehash_recoverable(digest).unwrap();
     let b = sig.to_bytes();
     oic_adapter_evm::tx::RawSignature { y_parity: recid.to_byte(), r: b[..32].try_into().unwrap(), s: b[32..].try_into().unwrap() }
+}
+
+/// K02's public test desk key, `keccak256("k02-desk")`; its address is
+/// the owner in uvm `contracts/evm/test/vectors/order_account_mandate_v0.json`.
+pub fn desk_sk() -> SigningKey {
+    SigningKey::from_bytes(&oic_adapter_evm::address::keccak256(b"k02-desk").into()).unwrap()
+}
+
+pub fn desk() -> Address {
+    address_from_sec1(desk_sk().verifying_key().to_encoded_point(true).as_bytes()).unwrap()
+}
+
+/// Synthetic enrolled exit destination, distinct per network.
+pub fn destination(net: Net) -> Address {
+    let mut a = [0xde; 20];
+    a[19] = net.chain_id() as u8;
+    a
+}
+
+pub const FEE_RECIPIENT: Address = [0xfe; 20];
+pub const MAPPING_DIGEST: [u8; 32] = [0x6d; 32];
+pub const GRANT_ID: u64 = 1;
+pub const BRANCH: [u8; 32] = [0xb7; 32];
+pub const ORDER_NONCE: u64 = 7;
+
+/// One OrderAccount order's figures in UTH units.
+#[derive(Clone, Copy)]
+pub struct OaFigures {
+    pub input: u64,
+    pub min_out: u64,
+    pub net_min_out: u64,
+    pub outside: u64,
+    pub fee: u64,
+    pub max_fee: u64,
+}
+
+/// K02's X02 figures: 99.4 USDC in, 0.033 WETH token floor, 0.03285 WETH
+/// net floor plus 0.00012 WETH outside cost, 0.10 USDC fee under 0.15.
+pub const OA_USDC_WETH: OaFigures = OaFigures {
+    input: 99_400_000,
+    min_out: 33_000_000_000_000_000,
+    net_min_out: 32_850_000_000_000_000,
+    outside: 120_000_000_000_000,
+    fee: 100_000,
+    max_fee: 150_000,
+};
+
+/// 100 USDT (18 native decimals) into WBNB with a 0.15 WBNB floor.
+pub const OA_USDT_WBNB: OaFigures = OaFigures {
+    input: 100_000_000,
+    min_out: 150_000_000_000_000_000,
+    net_min_out: 149_000_000_000_000_000,
+    outside: 500_000_000_000_000,
+    fee: 100_000,
+    max_fee: 150_000,
+};
+
+/// O03.05-O03.07 under K02 `OrderAccount.executeSwap`: USDC to WETH via
+/// SwapRouter02 on Ethereum and Base, USDT to WBNB via PancakeSwap V3 on
+/// BNB, proceeds to the account.
+pub fn order_account_scenario(net: Net) -> Scenario {
+    let (tin, tout, rin, rout, min_in, mint_out, f) = match net {
+        Net::Ethereum => (ETH_USDC, ETH_WETH, Representation::Native, Representation::WrappedGas, "uth:usdc", "uth:eth", OA_USDC_WETH),
+        Net::Base => (BASE_USDC, BASE_WETH, Representation::Native, Representation::WrappedGas, "uth:usdc", "uth:eth", OA_USDC_WETH),
+        Net::Bnb => (BNB_USDT, BNB_WBNB, Representation::Native, Representation::WrappedGas, "uth:usdt", "uth:bnb", OA_USDT_WBNB),
+    };
+    let action = SpotActionKind::UniswapV3ExactInputSingle;
+    let m = manifest();
+    let input = want(net, tin, rin, min_in, 18);
+    let output = want(net, tout, rout, mint_out, 18);
+    let entry_in = m.entries.iter().find(|e| e.contract.as_slice() == addr(tin)).unwrap().clone();
+    let entry_out = m.entries.iter().find(|e| e.contract.as_slice() == addr(tout)).unwrap().clone();
+    let input = AssetExpectation { decimals: entry_in.decimals, ..input };
+    let output = AssetExpectation { decimals: entry_out.decimals, ..output };
+    let to_in = |u: u64| oic_adapter_evm::spot::assets::uth_to_native(u, &entry_in).unwrap();
+    let to_out = |u: u64| oic_adapter_evm::spot::assets::uth_to_native(u, &entry_out).unwrap();
+    let VenueDeployment::UniswapV3 { router, factory, pool_init_code_hash } = venue(net, action) else { unreachable!() };
+    let router: Address = router.as_slice().try_into().unwrap();
+    let pool = oic_adapter_evm::spot::swap::uniswap_v3_pool(&factory.as_slice().try_into().unwrap(), &pool_init_code_hash.0, &addr(tin), &addr(tout), 500).unwrap();
+    let mut profile = spot_profile(net, action);
+    profile.order_account = Some(OrderAccountDeployment {
+        owner: Bytes(desk().to_vec()),
+        destination: Bytes(destination(net).to_vec()),
+        venues: vec![OrderAccountVenue {
+            router: Bytes(router.to_vec()),
+            spender: Bytes(router.to_vec()),
+            pool: Bytes(pool.to_vec()),
+            token_in: Bytes(addr(tin).to_vec()),
+            token_out: Bytes(addr(tout).to_vec()),
+            fee: 500,
+            mapping_digest: Hash32(MAPPING_DIGEST),
+        }],
+    });
+    let mandate = Mandate {
+        network: net.chain_id(),
+        account: net.funded(),
+        grant_id: GRANT_ID,
+        entitlement: RESERVATION,
+        branch: BRANCH,
+        order_nonce: ORDER_NONCE,
+        mapping_digest: MAPPING_DIGEST,
+        router,
+        spender: router,
+        pool,
+        token_in: addr(tin),
+        token_out: addr(tout),
+        fee: 500,
+        recipient: net.funded(),
+        max_in: to_in(f.input),
+        max_fee: to_in(f.max_fee),
+        fee_recipient: FEE_RECIPIENT,
+        min_out: to_out(f.min_out),
+        net_min_out: to_out(f.net_min_out),
+        max_outside_cost: to_out(f.outside),
+        deadline: DEADLINE,
+    };
+    let venue_call = encode_exact_input_single(&ExactInputSingle {
+        token_in: addr(tin),
+        token_out: addr(tout),
+        fee: 500,
+        recipient: net.funded(),
+        amount_in: to_in(f.input),
+        amount_out_minimum: mandate.output_floor().unwrap(),
+        sqrt_price_limit: [0; 32],
+    });
+    let fee = to_in(f.fee);
+    let order = SpotOrder {
+        profile_ref: Some(profile_ref(&profile)),
+        action,
+        manifest_digest: m.digest().unwrap(),
+        envelope: envelope_expectation(),
+        reservation_id: RESERVATION,
+        deadline: DEADLINE,
+        input,
+        input_units: f.input,
+        terms: SpotTerms::Swap { output, min_output_units: f.min_out, recipient: net.funded(), fee_tier: 500, sqrt_price_limit: [0; 32] },
+        order_account: Some(OrderAccountTerms {
+            grant_id: GRANT_ID,
+            branch: BRANCH,
+            order_nonce: ORDER_NONCE,
+            mapping_digest: MAPPING_DIGEST,
+            fee_units: f.fee,
+            max_fee_units: f.max_fee,
+            fee_recipient: FEE_RECIPIENT,
+            net_min_out_units: f.net_min_out,
+            max_outside_cost_units: f.outside,
+        }),
+    };
+    let mut s = Scenario {
+        net,
+        chain: chain_profile(net),
+        enrolled: vec![profile],
+        key: executor_key(net),
+        manifest: m,
+        order,
+        evidence: evidence(net),
+        action: K02Action { reservation_id: RESERVATION, deadline: DEADLINE, calls: vec![] },
+        tx: outer_tx(net, vec![]),
+        policy: SpotPolicy::default(),
+        swap: Some(ExecuteSwap { mandate, signature: vec![], fee, venue_call }),
+    };
+    s.resign();
+    s
+}
+
+/// Re-pin the scenario's reservation to its (edited) first profile.
+pub fn repin(s: &mut Scenario) {
+    s.order.profile_ref = Some(profile_ref(&s.enrolled[0]));
 }

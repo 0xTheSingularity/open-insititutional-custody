@@ -82,6 +82,58 @@ pub struct SpotProfile {
     pub enabled: bool,
     /// The reviewed source revision this profile was qualified against.
     pub reviewed_revision: String,
+    /// The K02 order account's constructor record, needed under
+    /// [`K02Abi::OrderAccountExecuteSwap`]. `None` for a legacy profile.
+    #[serde(default)]
+    pub order_account: Option<OrderAccountDeployment>,
+}
+
+/// One `OrderAccount.Venue` the account was constructed with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAccountVenue {
+    /// Router the venue call goes to (20 bytes).
+    pub router: Bytes,
+    /// Spender the account approves (20 bytes).
+    pub spender: Bytes,
+    /// Pool (20 bytes).
+    pub pool: Bytes,
+    /// Input token (20 bytes).
+    pub token_in: Bytes,
+    /// Output token (20 bytes).
+    pub token_out: Bytes,
+    /// Fee tier.
+    pub fee: u32,
+    /// UTH mapping digest of this route.
+    pub mapping_digest: Hash32,
+}
+
+/// The reviewed immutables of a K02 `OrderAccount`: who signs mandates,
+/// where exits and proceeds may go, and the fixed venue set. The account
+/// address is [`SpotProfile::funded_contract`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAccountDeployment {
+    /// `owner`, the enrolled desk key that signs mandates (20 bytes).
+    pub owner: Bytes,
+    /// `destination`, the fixed exit (20 bytes).
+    pub destination: Bytes,
+    /// The constructor `venues`.
+    pub venues: Vec<OrderAccountVenue>,
+}
+
+/// Which K02 funded-contract ABI the outer transaction calls (decision D75).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum K02Abi {
+    /// K02's `OrderAccount.executeSwap(Mandate, bytes, uint256, bytes)`
+    /// (uvm `contracts/evm/src/OrderAccount.sol` at `193e43fb2`): one
+    /// desk-signed mandate and one `exactInputSingle`; the account approves
+    /// and clears itself. Only [`SpotActionKind::UniswapV3ExactInputSingle`].
+    #[default]
+    OrderAccountExecuteSwap,
+    /// The earlier O03 fixture shape `execute(bytes32, uint256,
+    /// (address,uint256,bytes)[])` with an explicit approve, use, clear
+    /// batch. Needed for PancakeSwap v2 and the CCTP burn, which
+    /// `OrderAccount` does not call.
+    LegacyExecuteBatch,
 }
 
 impl SpotProfile {
@@ -157,4 +209,6 @@ pub struct SpotPolicy {
     /// O03.09: accept a paired-delivery credit split over several
     /// transfers. Default `false`: one exact credit per asset.
     pub allow_split_delivery_credits: bool,
+    /// O03.05 / D75: the funded-contract ABI. Default: K02 `OrderAccount`.
+    pub k02_abi: K02Abi,
 }

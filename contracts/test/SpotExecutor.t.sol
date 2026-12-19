@@ -3,6 +3,10 @@ pragma solidity 0.8.30;
 
 /// TEST FIXTURES for O03.05 (0xTheSingularity/uvm#2451). Never deployed.
 ///
+/// LEGACY: this is the shape behind `K02Abi::LegacyExecuteBatch`. The
+/// adapter's default is K02's `OrderAccount.executeSwap`; see
+/// `OrderAccountCalldata.t.sol`.
+///
 /// `SpotExecutorFixture` is the reference shape of the K02 funded-contract
 /// action the EVM adapter decodes (`crates/adapter-evm/src/spot/action.rs`):
 /// `execute(bytes32 reservationId, uint256 deadline, Call[] calls)`. It

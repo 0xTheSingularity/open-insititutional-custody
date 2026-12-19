@@ -1,11 +1,13 @@
-//! The K02 funded-contract action and its atomic allowance sequence
-//! (O03.05, 0xTheSingularity/uvm#2451).
+//! The legacy funded-contract action and its atomic allowance sequence
+//! (O03.05, 0xTheSingularity/uvm#2451), used only under
+//! [`super::profile::K02Abi::LegacyExecuteBatch`]. K02's `OrderAccount` is
+//! the default; see [`super::order_account`].
 //!
 //! The outer transaction calls the funded contract with
 //! `execute(bytes32 reservationId, uint256 deadline, (address,uint256,bytes)[] calls)`.
 //! The contract reverts after `deadline`, runs `calls` in order, and then
 //! requires every allowance a call in the batch approved to be zero again
-//! (`contracts/test/SpotExecutorFixtures.sol` is the reference fixture).
+//! (`contracts/test/SpotExecutor.t.sol` is the reference fixture).
 //!
 //! [`verify_atomic_sequence`] accepts exactly three calls: `token.approve(spender,
 //! amount)`, one use call to `spender`, and `token.approve(spender, 0)`.

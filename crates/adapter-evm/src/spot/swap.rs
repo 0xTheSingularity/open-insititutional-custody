@@ -180,7 +180,7 @@ pub fn uniswap_v2_pair(factory: &Address, init_code_hash: &[u8; 32], a: &Address
     Ok(create2(factory, &keccak256(&[t0, t1].concat()), init_code_hash))
 }
 
-fn require_code(evidence: &EvidenceBundle, account: &Address, what: &str) -> OicResult<()> {
+pub(crate) fn require_code(evidence: &EvidenceBundle, account: &Address, what: &str) -> OicResult<()> {
     if get_hash(evidence, &code_key(account))? == EMPTY_CODE_HASH {
         return Err(OicError::unverifiable(format!("{what} 0x{} has no code at the evidence block", hex::encode(account))));
     }
