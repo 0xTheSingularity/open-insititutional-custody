@@ -50,6 +50,7 @@ use std::fmt;
 
 #[cfg(feature = "cggmp24")]
 pub mod cggmp24;
+pub mod executor;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
 

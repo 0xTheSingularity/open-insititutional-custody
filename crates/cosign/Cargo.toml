@@ -15,6 +15,8 @@ cggmp24 = ["dep:oic-crypto-provider-cggmp24-secp256k1"]
 oic-domain-types = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-adapter-api = { workspace = true }
+oic-canonical-encoding = { workspace = true }
+serde = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
 oic-crypto-provider-cggmp24-secp256k1 = { workspace = true, optional = true }
 

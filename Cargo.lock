@@ -4738,6 +4738,7 @@ dependencies = [
  "oic-domain-types",
  "oic-one-time-state-ledger",
  "rand 0.8.8",
+ "serde",
  "serde_json",
  "sha3 0.10.9",
  "tempfile",
