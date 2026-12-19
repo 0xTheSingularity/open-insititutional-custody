@@ -173,6 +173,15 @@ SDK's `Message::new` output.
 
   Otherwise it returns `Unknown`. A timeout never counts as proof (A23).
 
+## Restricted profiles
+
+`src/restricted/` holds offline verifiers for release 0's order actions
+(0xTheSingularity/uvm#2147): reserved durable nonce and signer roles, token
+account creation, CCTP v2 receive, spot swap, source lock with payout or
+refund, and failed-nonce outcome. The module docs list each check; the venue,
+CCTP and lock interfaces need OIC maintainer approval before use. Run
+`cargo test -p oic-adapter-solana --test restricted_o04`.
+
 ## Tests
 
 `cargo test -p oic-adapter-solana` runs these tests:

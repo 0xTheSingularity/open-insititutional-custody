@@ -47,6 +47,7 @@ pub mod address;
 pub mod evidence;
 pub mod instruction;
 pub mod message;
+pub mod restricted;
 pub mod shortvec;
 
 use address::*;

@@ -6,6 +6,21 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**Restricted Solana profiles for release 0 (not audited; 0xTheSingularity/uvm#2147).**
+`oic_adapter_solana::restricted` adds offline verifiers for the native actions
+of an order: a reserved durable nonce held to its reservation digest and to
+rooted nonce evidence at the reservation's slot; an exact signer set with
+named roles, privilege checks, and per-role signature verification; one
+authorized associated token account creation with bounded rent; a CCTP v2
+`receive_message` bound to the attested burn, the exact recipient account, a
+pinned relay and an independent SOL payer; one exact-input Raydium CLMM
+`swap_v2` against the signed floor with no unrequested unwrap; one exclusive
+source lock per principal with a single payout or refund per claim; and the
+classification of a failed durable-nonce attempt (nonce consumed, one fee,
+zero fill). The profiles accept legacy and v0 messages and resolve lookup
+tables from evidence. They are not reachable through `ChainAdapter` yet, and
+the verifier build id is unchanged.
+
 **Solana durable nonces (not audited).** A profile that lists
 `durable-nonce` in `accepted_versions` builds and verifies transfers signed
 against a durable nonce: the message starts with one `AdvanceNonceAccount` of
