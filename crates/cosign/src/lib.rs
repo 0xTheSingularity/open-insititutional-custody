@@ -53,6 +53,8 @@ pub mod cggmp24;
 pub mod executor;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
+/// Release 0 (O02): validator-executor signing for a finalized, authenticated reservation.
+pub mod release0;
 
 /// Where the reserved operation sends value.
 #[derive(Clone, Debug, PartialEq, Eq)]

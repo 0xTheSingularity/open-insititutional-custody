@@ -39,6 +39,21 @@
 //!   operation at the slot, or the operation at another slot, fails with
 //!   [`ErrorCode::ResourceConflict`]. Super wallet user sessions call it on
 //!   both the user side and every validator before a share leaves.
+//! * [`OneTimeStateLedger::claim_bound_nonce`] is the Release 0 claim
+//!   (O02.08): it binds the slot, the operation **and** the verified
+//!   candidate digest in one durable entry. The identical claim again is a
+//!   no-op; another operation at the slot, the operation at another slot,
+//!   another digest at the same slot (a fee-only change included), and a
+//!   slot already claimed without a digest are refused, across restarts.
+//!   [`OneTimeStateLedger::record_bound_signature`] records the signature a
+//!   session completed with, once, so recovery returns it instead of signing
+//!   again; [`OneTimeStateLedger::bound_nonce`] reads both back.
+//! * Entries that carry a bound claim or its signature use the log format
+//!   [`LOG_FORMAT_V2`]; every other entry keeps [`LOG_FORMAT`] and its exact
+//!   bytes, so a log written before this change opens unchanged. A reader
+//!   from before this change refuses a log holding a `v2` entry
+//!   (`RecoveryRequired`): rolling the binary back over such a log is
+//!   blocked, and the recovery path is to roll forward.
 //!
 //! ## What it does not guarantee
 //!
@@ -79,7 +94,7 @@
 //! property tests `never_two_successful_consumes_*`.
 
 use oic_canonical_encoding::{canonical_bytes, from_canonical_bytes, sha256};
-use oic_crypto_provider::{NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
+use oic_crypto_provider::{BoundNonceClaim, BoundNonceRecord, NativeNonceSlot, OneTimeStateLedger, OneTimeStateRecord};
 use oic_domain_types::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -105,6 +120,19 @@ pub const OP_TOMBSTONE: &str = "tombstone";
 
 /// Log format identifier, carried in every log entry.
 pub const LOG_FORMAT: &str = "oic-one-time-state-log/v1";
+
+/// Whether a digest-bound claim may take over a slot the same operation
+/// already claimed through the generic `claim_native_nonce` (no digest).
+///
+/// Default `false`: the generic claim allows fee bumps, so shares for other
+/// bytes at that slot may already exist, and pinning a digest afterwards
+/// proves nothing. Decision for Naman (O02.08, uvm#2344); `true` lets a
+/// ledger move an in-flight operation into the Release 0 profile.
+pub const BOUND_CLAIM_ADOPTS_GENERIC_CLAIM: bool = false;
+
+/// Log format of entries that carry a digest-bound nonce claim or its
+/// signature (O02.08, O02.10). Every other entry keeps [`LOG_FORMAT`].
+pub const LOG_FORMAT_V2: &str = "oic-one-time-state-log/v2";
 
 /// Record identity: lowercase hex of
 /// `SHA-256(u32be(len(key_id)) ‖ key_id ‖ u64be(key_epoch) ‖ u64be(generation) ‖
@@ -150,6 +178,18 @@ enum Mutation {
     Consume { record_id: String, message_hash: Hash32 },
     Tombstone { key_id: KeyId, generation: Epoch },
     ClaimNativeNonce { slot_id: String, operation: OperationFamilyId },
+    ClaimBoundNonce { claim: BoundNonceClaim },
+    RecordBoundSignature { claim: BoundNonceClaim, signature: SignatureBytes },
+}
+
+impl Mutation {
+    /// The log format an entry carrying this mutation must name.
+    fn format(&self) -> &'static str {
+        match self {
+            Mutation::ClaimBoundNonce { .. } | Mutation::RecordBoundSignature { .. } => LOG_FORMAT_V2,
+            _ => LOG_FORMAT,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +212,8 @@ struct LedgerState {
     nonce_claims: BTreeMap<String, OperationFamilyId>,
     /// Operation → the only native replay slot id it may sign at.
     operation_claims: BTreeMap<OperationFamilyId, String>,
+    /// Native replay slot id → its digest-bound claim and completed signature.
+    bound: BTreeMap<String, BoundNonceRecord>,
 }
 
 /// A planned mutation plus the records it changes (for the fault hook).
@@ -289,6 +331,50 @@ impl LedgerState {
         }
     }
 
+    /// `None` when the identical claim is already held (a retry).
+    fn plan_bound_claim(&self, claim: &BoundNonceClaim) -> OicResult<Option<Mutation>> {
+        let slot_id = claim.slot.slot_id();
+        if let Some(held) = self.bound.get(&slot_id) {
+            if held.claim == *claim {
+                return Ok(None);
+            }
+            return Err(OicError::resource_conflict(if held.claim.operation != claim.operation {
+                format!("native nonce slot {slot_id} is bound to operation {}; a different operation at the same nonce is refused", held.claim.operation)
+            } else {
+                format!("native nonce slot {slot_id} is bound to other candidate bytes for operation {}; changed bytes at the same nonce are refused", claim.operation)
+            }));
+        }
+        if let Some(bound) = self.nonce_claims.get(&slot_id) {
+            if BOUND_CLAIM_ADOPTS_GENERIC_CLAIM && *bound == claim.operation {
+                return Ok(Some(Mutation::ClaimBoundNonce { claim: claim.clone() }));
+            }
+            return Err(OicError::resource_conflict(format!(
+                "native nonce slot {slot_id} is claimed for operation {bound} without a candidate digest; a digest-bound claim cannot adopt it"
+            )));
+        }
+        if let Some(bound) = self.operation_claims.get(&claim.operation) {
+            return Err(OicError::resource_conflict(format!(
+                "operation {} already claimed native nonce slot {bound}; one operation signs at one nonce only",
+                claim.operation
+            )));
+        }
+        Ok(Some(Mutation::ClaimBoundNonce { claim: claim.clone() }))
+    }
+
+    /// `None` when the same signature is already recorded.
+    fn plan_bound_signature(&self, claim: &BoundNonceClaim, signature: &SignatureBytes) -> OicResult<Option<Mutation>> {
+        let slot_id = claim.slot.slot_id();
+        let held = self.bound.get(&slot_id).ok_or_else(|| OicError::new(ErrorCode::NotFound, format!("no digest-bound claim at native nonce slot {slot_id}")))?;
+        if held.claim != *claim {
+            return Err(OicError::resource_conflict(format!("native nonce slot {slot_id} is bound to another claim; its signature cannot be recorded")));
+        }
+        match &held.signature {
+            Some(s) if s == signature => Ok(None),
+            Some(_) => Err(OicError::resource_conflict(format!("native nonce slot {slot_id} already completed with another signature"))),
+            None => Ok(Some(Mutation::RecordBoundSignature { claim: claim.clone(), signature: signature.clone() })),
+        }
+    }
+
     /// Apply a mutation, re-validating it. Used both for live commits (after
     /// planning) and log replay.
     fn apply(&mut self, m: &Mutation) -> OicResult<()> {
@@ -326,6 +412,22 @@ impl LedgerState {
                 }
                 self.nonce_claims.insert(slot_id.clone(), operation.clone());
                 self.operation_claims.insert(operation.clone(), slot_id.clone());
+            }
+            Mutation::ClaimBoundNonce { claim } => {
+                if self.plan_bound_claim(claim)?.is_none() {
+                    return Err(OicError::internal("digest-bound claim repeats an existing binding"));
+                }
+                let slot_id = claim.slot.slot_id();
+                self.nonce_claims.insert(slot_id.clone(), claim.operation.clone());
+                self.operation_claims.insert(claim.operation.clone(), slot_id.clone());
+                self.bound.insert(slot_id, BoundNonceRecord { claim: claim.clone(), signature: None });
+            }
+            Mutation::RecordBoundSignature { claim, signature } => {
+                if self.plan_bound_signature(claim, signature)?.is_none() {
+                    return Err(OicError::internal("bound signature repeats an existing record"));
+                }
+                let held = self.bound.get_mut(&claim.slot.slot_id()).ok_or_else(|| OicError::internal("bound claim vanished"))?;
+                held.signature = Some(signature.clone());
             }
         }
         self.sequence += 1;
@@ -452,6 +554,28 @@ impl OneTimeStateLedger for InMemoryLedger {
     fn claim_native_nonce(&self, slot: &NativeNonceSlot, operation: &OperationFamilyId) -> OicResult<()> {
         let mut st = self.state.lock();
         match st.plan_claim(&slot.slot_id(), operation)? {
+            None => Ok(()),
+            Some(m) => st.apply(&m),
+        }
+    }
+
+    /// See [`OneTimeStateLedger::claim_bound_nonce`]. The fault hook is not
+    /// called, as for `claim_native_nonce`.
+    fn claim_bound_nonce(&self, claim: &BoundNonceClaim) -> OicResult<()> {
+        let mut st = self.state.lock();
+        match st.plan_bound_claim(claim)? {
+            None => Ok(()),
+            Some(m) => st.apply(&m),
+        }
+    }
+
+    fn bound_nonce(&self, slot: &NativeNonceSlot) -> OicResult<Option<BoundNonceRecord>> {
+        Ok(self.state.lock().bound.get(&slot.slot_id()).cloned())
+    }
+
+    fn record_bound_signature(&self, claim: &BoundNonceClaim, signature: &SignatureBytes) -> OicResult<()> {
+        let mut st = self.state.lock();
+        match st.plan_bound_signature(claim, signature)? {
             None => Ok(()),
             Some(m) => st.apply(&m),
         }
@@ -922,7 +1046,7 @@ impl FileLedger {
         // Validate against a scratch copy so an invalid mutation never reaches disk.
         let mut next = inner.state.clone();
         next.apply(mutation)?;
-        let entry = LogEntry { format: LOG_FORMAT.into(), sequence: next.sequence, mutation: mutation.clone() };
+        let entry = LogEntry { format: mutation.format().into(), sequence: next.sequence, mutation: mutation.clone() };
         let payload = canonical_bytes(&entry).map_err(unavailable)?;
         if payload.len() > MAX_FRAME_LEN {
             return Err(unavailable("log entry exceeds frame limit"));
@@ -994,6 +1118,29 @@ impl OneTimeStateLedger for FileLedger {
             Some(m) => self.commit(&mut inner, &m),
         }
     }
+
+    /// See [`OneTimeStateLedger::claim_bound_nonce`]. The claim is in the
+    /// fsync'd log (format [`LOG_FORMAT_V2`]) and past the external mark
+    /// before this returns.
+    fn claim_bound_nonce(&self, claim: &BoundNonceClaim) -> OicResult<()> {
+        let mut inner = self.inner.lock();
+        match inner.state.plan_bound_claim(claim)? {
+            None => Ok(()),
+            Some(m) => self.commit(&mut inner, &m),
+        }
+    }
+
+    fn bound_nonce(&self, slot: &NativeNonceSlot) -> OicResult<Option<BoundNonceRecord>> {
+        Ok(self.inner.lock().state.bound.get(&slot.slot_id()).cloned())
+    }
+
+    fn record_bound_signature(&self, claim: &BoundNonceClaim, signature: &SignatureBytes) -> OicResult<()> {
+        let mut inner = self.inner.lock();
+        match inner.state.plan_bound_signature(claim, signature)? {
+            None => Ok(()),
+            Some(m) => self.commit(&mut inner, &m),
+        }
+    }
 }
 
 /// Replay a log. Returns the state and the length of the well-formed prefix
@@ -1020,8 +1167,8 @@ fn replay(bytes: &[u8]) -> OicResult<(LedgerState, u64)> {
         }
         let entry: LogEntry =
             from_canonical_bytes(payload).map_err(|e| recovery(format!("one-time ledger frame at offset {off} undecodable: {}", e.detail)))?;
-        if entry.format != LOG_FORMAT {
-            return Err(recovery(format!("unknown one-time ledger format {}", entry.format)));
+        if entry.format != entry.mutation.format() {
+            return Err(recovery(format!("unknown one-time ledger format {} for this entry", entry.format)));
         }
         if entry.sequence != state.sequence + 1 {
             return Err(recovery(format!("one-time ledger sequence gap: expected {}, found {}", state.sequence + 1, entry.sequence)));

@@ -1,0 +1,10 @@
+before restart | target 90 | evidence unavailable | Unavailable -> Wait
+before restart | target 90 | absence known only through 89 | Absent { through: 89 } -> Wait
+before restart | target 90 | absence confirmed through 90 | Absent { through: 90 } -> FreshInvocation
+before restart | target 90 | lost successful response | Present { through: 100, commitment: Hash32(aa1c308265407e1fb43ddfd727c139b4ffae0d0e05f3324ec811dcfb2542754e) } -> Recover
+before restart | target 90 | another binding committed | Present { through: 100, commitment: Hash32(7777777777777777777777777777777777777777777777777777777777777777) } -> Conflict
+after restart | target 90 | evidence unavailable | Unavailable -> Wait
+after restart | target 90 | absence known only through 89 | Absent { through: 89 } -> Wait
+after restart | target 90 | absence confirmed through 90 | Absent { through: 90 } -> FreshInvocation
+after restart | target 90 | lost successful response | Present { through: 100, commitment: Hash32(aa1c308265407e1fb43ddfd727c139b4ffae0d0e05f3324ec811dcfb2542754e) } -> Recover
+after restart | target 90 | another binding committed | Present { through: 100, commitment: Hash32(7777777777777777777777777777777777777777777777777777777777777777) } -> Conflict

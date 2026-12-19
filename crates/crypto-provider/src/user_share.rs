@@ -327,6 +327,38 @@ impl NativeNonceSlot {
     }
 }
 
+/// A Release 0 nonce claim: one native replay slot (network, executor
+/// account, native nonce) bound to one operation **and** the exact
+/// candidate bytes, in one durable decision (O02.08,
+/// 0xTheSingularity/uvm#2344).
+///
+/// Use: a validator executor claims it with
+/// [`crate::OneTimeStateLedger::claim_bound_nonce`] after it checked the
+/// finalized reservation and before its first share. The identical claim
+/// again is a no-op (a retry). Another operation at the slot, the operation
+/// at another slot, or another `candidate_digest` at the same slot and
+/// operation (a fee bump included) is refused. The generic
+/// [`crate::OneTimeStateLedger::claim_native_nonce`] keeps its fee-bump
+/// semantics outside this profile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundNonceClaim {
+    /// Native replay slot the candidate spends; `account` is the executor.
+    pub slot: NativeNonceSlot,
+    /// Stable operation the candidate carries out.
+    pub operation: OperationFamilyId,
+    /// Digest of the verified candidate bytes.
+    pub candidate_digest: Hash32,
+}
+
+/// A [`BoundNonceClaim`] as a ledger holds it, with the signature the
+/// session completed with, once one was recorded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundNonceRecord {
+    pub claim: BoundNonceClaim,
+    /// Set by [`crate::OneTimeStateLedger::record_bound_signature`].
+    pub signature: Option<SignatureBytes>,
+}
+
 /// Prefix of a user key descriptor's `recovery_profile`; the network key id
 /// follows it (see [`user_key_descriptor`]).
 pub const USER_KEY_PROFILE_PREFIX: &str = "sw-user-share/v1;network-key=";

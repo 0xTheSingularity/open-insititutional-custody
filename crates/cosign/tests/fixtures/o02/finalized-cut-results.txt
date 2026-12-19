@@ -1,0 +1,30 @@
+remove Order -> missing:Order
+substitute Order from another state -> mixed-snapshot:Order
+substitute Order restamped to this cut -> unauthenticated
+remove Authority -> missing:Authority
+substitute Authority from another state -> mixed-snapshot:Authority
+substitute Authority restamped to this cut -> unauthenticated
+remove Grant -> missing:Grant
+substitute Grant from another state -> mixed-snapshot:Grant
+substitute Grant restamped to this cut -> unauthenticated
+remove Epoch -> missing:Epoch
+substitute Epoch from another state -> mixed-snapshot:Epoch
+substitute Epoch restamped to this cut -> unauthenticated
+remove Invocation -> missing:Invocation
+substitute Invocation from another state -> mixed-snapshot:Invocation
+substitute Invocation restamped to this cut -> unauthenticated
+remove NonceClaim -> missing:NonceClaim
+substitute NonceClaim from another state -> mixed-snapshot:NonceClaim
+substitute NonceClaim restamped to this cut -> unauthenticated
+remove Candidate -> missing:Candidate
+substitute Candidate from another state -> mixed-snapshot:Candidate
+substitute Candidate restamped to this cut -> unauthenticated
+remove Reservation -> missing:Reservation
+substitute Reservation from another state -> mixed-snapshot:Reservation
+substitute Reservation restamped to this cut -> unauthenticated
+alter the reservation amount -> unauthenticated
+one record stamped at another height -> mixed-snapshot:Grant
+whole bundle from another height -> unauthenticated
+trusted root differs -> unauthenticated
+cut above the durable height -> not-final
+reservation above the cut -> not-final

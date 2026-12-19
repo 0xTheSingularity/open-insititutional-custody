@@ -1,0 +1,16 @@
+["va", "vb", "vc"] -> signed, shares ["vb", "va", "vc"], recovered 0x91b6df474d5966750722625cb36e516b570a902d
+["va", "vb", "vd"] -> signed, shares ["vb", "va", "vd"], recovered 0x91b6df474d5966750722625cb36e516b570a902d
+["va", "vc", "vd"] -> signed, shares ["vc", "va", "vd"], recovered 0x91b6df474d5966750722625cb36e516b570a902d
+["vb", "vc", "vd"] -> signed, shares ["vc", "vb", "vd"], recovered 0x91b6df474d5966750722625cb36e516b570a902d
+["va"] -> refused [("va", "roster")]
+["vb"] -> refused [("vb", "roster")]
+["vc"] -> refused [("vc", "roster")]
+["vd"] -> refused [("vd", "roster")]
+["va", "vb"] -> refused [("va", "roster")]
+["va", "vc"] -> refused [("va", "roster")]
+["vb", "vc"] -> refused [("vb", "roster")]
+["va", "vd"] -> refused [("va", "roster")]
+["vb", "vd"] -> refused [("vb", "roster")]
+["vc", "vd"] -> refused [("vc", "roster")]
+claim failure at vb -> opened ["va"], refused [("vb", "claim:AuthorityUnavailable")], shares []
+client callbacks: 0 (the coordinator holds no client link)

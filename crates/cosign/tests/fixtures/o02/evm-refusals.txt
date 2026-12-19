@@ -1,0 +1,14 @@
+digest only, no native bytes -> candidate
+one byte flipped -> candidate
+amount + 1 -> differs:Amount
+recipient -> differs:Target
+account nonce 6 -> differs:NonceSlot
+fee above the ceiling -> differs:FeeCeiling
+another operation id -> differs:Operation
+fee bump within the ceiling -> candidate-mismatch
+reserved asset is an ERC-20 -> differs:Asset
+reserved recipient differs -> differs:Target
+reserved amount differs -> differs:Amount
+reserved fee ceiling below the fee -> differs:FeeCeiling
+reserved chain differs -> differs:Network
+reserved nonce 6 -> differs:NonceSlot

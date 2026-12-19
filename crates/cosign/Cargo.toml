@@ -15,6 +15,7 @@ cggmp24 = ["dep:oic-crypto-provider-cggmp24-secp256k1"]
 oic-domain-types = { workspace = true }
 oic-crypto-provider = { workspace = true }
 oic-adapter-api = { workspace = true }
+# Release 0 (O02): record digests and the serializable fixture format.
 oic-canonical-encoding = { workspace = true }
 serde = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
@@ -25,10 +26,10 @@ oic-cosign = { path = ".", features = ["frost-ed25519", "cggmp24"] }
 oic-one-time-state-ledger = { workspace = true }
 oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
-oic-canonical-encoding = { workspace = true }
 ed25519-dalek = { workspace = true }
 k256 = { workspace = true }
 sha3 = { workspace = true }
 serde_json = { workspace = true }
 rand = { workspace = true }
 tempfile = { workspace = true }
+sha2 = { workspace = true }

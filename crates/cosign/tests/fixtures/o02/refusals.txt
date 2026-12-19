@@ -1,0 +1,42 @@
+expiry exactly at the head height -> expired
+expired before the head -> expired
+revoked ancestry -> revoked
+stale wallet revision -> stale-revision
+wrong executor epoch -> wrong-epoch
+mismatched nonce slot -> slot-mismatch
+grant revoked -> grant-not-open:Revoked
+grant settled -> grant-not-open:Settled
+reservation settled -> reservation-not-open
+reservation not final -> not-final
+mandate differs -> mandate-mismatch
+order bytes differ -> order-mismatch
+order signed by another key -> bad-order-signature
+order signature missing -> bad-order-signature
+grant of another wallet -> wrong-owner:Grant
+grant names another executor -> grant-mismatch
+epoch of another executor -> executor-mismatch
+invocation for another binding -> invocation-mismatch
+invocation at another slot -> invocation-mismatch
+candidate commitment differs -> candidate-mismatch
+binding version 2 -> binding:UnsupportedCapability
+binding truncated -> binding:InvalidRequest
+binding missing uih_root -> binding:InvalidRequest
+binding missing mandate -> binding:InvalidRequest
+binding missing order digest -> binding:InvalidRequest
+binding missing grant -> binding:InvalidRequest
+binding missing executor -> binding:InvalidRequest
+binding missing uth mapping -> binding:InvalidRequest
+binding missing candidate digest -> binding:InvalidRequest
+missing Order -> missing:Order
+missing Authority -> missing:Authority
+missing Grant -> missing:Grant
+missing Epoch -> missing:Epoch
+missing Invocation -> missing:Invocation
+missing NonceClaim -> missing:NonceClaim
+missing Candidate -> missing:Candidate
+missing Reservation -> missing:Reservation
+user party in the session -> roster
+validator outside the roster -> roster
+repeated validator -> roster
+below the threshold -> roster
+control (no share loaded) -> claimed, then session:NotFound
