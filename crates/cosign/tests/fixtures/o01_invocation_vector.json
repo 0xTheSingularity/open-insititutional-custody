@@ -1,0 +1,18 @@
+{
+  "action_hash": "6897aee50d7dcbfb54aaa19f4504483c8dab62ecbefe0454480ed419afd08bb1",
+  "authenticated_principal": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+  "cap_id": "a541dda0386fb3425bf060ba5f9e6e9fe0c2168b93e94468c631a2f2bba19f1b",
+  "chain_nonce": "4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e",
+  "comment": "O01.04 public test vector (0xTheSingularity/uvm#2300): a 3-of-4 FROST(Ed25519) invocation leaf signed uvm's 120-byte PoP preimage. Test keys only.",
+  "leaf_public_key": "cd8ed272326edac01b0f5ce9adb45da804caf4dab7a7a4b1b3f84242dd140186",
+  "participants": [
+    "val-b",
+    "val-c",
+    "val-d"
+  ],
+  "preimage": "a541dda0386fb3425bf060ba5f9e6e9fe0c2168b93e94468c631a2f2bba19f1b6897aee50d7dcbfb54aaa19f4504483c8dab62ecbefe0454480ed419afd08bb192100000000000004e4e4e4e4e4e4e4e4e4e4e4e4e4e4e4e9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+  "preimage_sha256": "63b055f83ba25c538847c2885b5fb1df84e32993bf59724dc389d47afde18a92",
+  "signature": "352373e471d5abdd6a275e2ef94736e5bd5ca196bfcfa9acf99b4ee1d69e0b13b98f5cba2778e7d49912c769c76f19b262e6e46069cd4ab61799f6590d53a90e",
+  "slot": 4242,
+  "solana_executor_public_key": "95b3a038526d38f599e903e5808bdfd5876f9eba51db48ef460784fc1e6d7de4"
+}
