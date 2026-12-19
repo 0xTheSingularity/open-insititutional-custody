@@ -4739,6 +4739,7 @@ dependencies = [
  "oic-one-time-state-ledger",
  "rand 0.8.8",
  "serde_json",
+ "sha2 0.10.9",
  "sha3 0.10.9",
  "tempfile",
 ]
