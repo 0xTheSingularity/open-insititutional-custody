@@ -281,6 +281,34 @@ pub trait OneTimeStateLedger: Send + Sync {
     fn claim_native_nonce(&self, _slot: &NativeNonceSlot, _operation: &OperationFamilyId) -> OicResult<()> {
         Err(OicError::unsupported("this ledger keeps no native nonce records"))
     }
+
+    /// Bind a native replay slot to one operation and one candidate digest,
+    /// durably, before a share for it leaves this party (Release 0 profile).
+    ///
+    /// Outcomes: the first claim of the slot and the operation binds them,
+    /// `Ok`; the identical claim again is `Ok` with no write; another
+    /// operation at the slot, the operation at another slot, another digest
+    /// at the same slot, or a slot already claimed without a digest through
+    /// [`Self::claim_native_nonce`] is [`ErrorCode::ResourceConflict`].
+    /// The default returns [`ErrorCode::UnsupportedCapability`].
+    /// `oic_one_time_state_ledger::{InMemoryLedger, FileLedger}` implement it.
+    fn claim_bound_nonce(&self, _claim: &BoundNonceClaim) -> OicResult<()> {
+        Err(OicError::unsupported("this ledger keeps no digest-bound nonce claims"))
+    }
+
+    /// The digest-bound claim recorded for `slot`, if any. Recovery reads it
+    /// after a restart instead of claiming again.
+    fn bound_nonce(&self, _slot: &NativeNonceSlot) -> OicResult<Option<BoundNonceRecord>> {
+        Err(OicError::unsupported("this ledger keeps no digest-bound nonce claims"))
+    }
+
+    /// Record the signature a session completed with for `claim`, durably,
+    /// before the result is delivered. The same signature again is `Ok`;
+    /// another signature, or a claim this ledger does not hold, is refused
+    /// ([`ErrorCode::ResourceConflict`] / [`ErrorCode::NotFound`]).
+    fn record_bound_signature(&self, _claim: &BoundNonceClaim, _signature: &SignatureBytes) -> OicResult<()> {
+        Err(OicError::unsupported("this ledger keeps no digest-bound nonce claims"))
+    }
 }
 
 /// Ceremony output contains Class S sealed shares, not just its public descriptor.
