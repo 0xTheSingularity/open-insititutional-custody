@@ -52,6 +52,7 @@ use std::fmt;
 pub mod cggmp24;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
+pub mod spot;
 
 /// Where the reserved operation sends value.
 #[derive(Clone, Debug, PartialEq, Eq)]
