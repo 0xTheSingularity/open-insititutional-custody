@@ -19,6 +19,7 @@ oic-adapter-api = { workspace = true }
 # O03: spot.rs hashes candidate bytes with oic-canonical-encoding.
 oic-canonical-encoding = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
 oic-crypto-provider-cggmp24-secp256k1 = { workspace = true, optional = true }
 

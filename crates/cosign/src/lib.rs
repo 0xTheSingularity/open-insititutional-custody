@@ -51,6 +51,7 @@ use std::fmt;
 #[cfg(feature = "cggmp24")]
 pub mod cggmp24;
 pub mod executor;
+pub mod finalized;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
 /// Release 0 (O02): validator-executor signing for a finalized, authenticated reservation.
