@@ -1,0 +1,1188 @@
+//! O02 (0xTheSingularity/uvm#2135): validator-executor signing for a
+//! finalized, authenticated ETO reservation. Synthetic keys and values only;
+//! not audited; never use with real funds.
+//!
+//! Heights reuse ETO's synthetic fixture: reservation 90, durable 100, head
+//! 104, expiry 200; EVM chain 11155111, nonce 5, amount 1000000, fee
+//! ceiling 10^16. Digests, roots, addresses and signatures are recomputed
+//! here with `sha2`, `sha3` and `k256`, not with the code under test.
+//!
+//! Regenerate the archived fixture and transcripts with
+//! `UPDATE_O02_FIXTURES=1 cargo test --locked -p oic-cosign --test o02_release0`.
+//!
+//! Verify: `cargo test --locked -p oic-cosign --test o02_release0`
+mod common;
+
+use common::*;
+use k256::elliptic_curve::sec1::ToEncodedPoint;
+use oic_adapter_api::{ChainAdapter, ChainProfile};
+use oic_adapter_evm::evidence::*;
+use oic_adapter_evm::{network_binding, transfer_call, EvmAdapter, EvmFeeModel, VERSION_TYPE2};
+use oic_cosign::release0::*;
+use oic_cosign::*;
+use oic_crypto_provider::*;
+use oic_crypto_provider_cggmp24_secp256k1::{run_dkg, Cggmp24Secp256k1Provider, Primes};
+use oic_domain_types::*;
+use oic_one_time_state_ledger::{FileLedger, InMemoryLedger};
+use rand::rngs::StdRng;
+use rand::SeedableRng;
+use sha2::Sha256;
+use sha3::{Digest, Keccak256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+const EVM: SchemeId = SchemeId::EcdsaSecp256k1Keccak256Prehashed;
+const NETWORK: &str = "evm-11155111";
+const CHAIN_ID: u64 = 11_155_111;
+const NONCE: u64 = 5;
+const FEE_CEILING: u128 = 10u128.pow(16);
+const DEST: [u8; 20] = [0xde; 20];
+const OWNER: &str = "0x8ba1f109551bd432803012645ac136ddd64dba72";
+const CUT_HEIGHT: u64 = 100;
+/// Fixed test-only secp256k1 secrets. They guard nothing.
+const EXECUTOR_SECRET: [u8; 32] = [0x11; 32];
+const ORDER_SECRET: [u8; 32] = [0x22; 32];
+const OTHER_SECRET: [u8; 32] = [0x33; 32];
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/o02")
+}
+
+fn root() -> RootId {
+    RootId::from_canonical_address(OWNER).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn compressed(secret: [u8; 32]) -> Vec<u8> {
+    k256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap().verifying_key().to_encoded_point(true).as_bytes().to_vec()
+}
+
+/// The EVM address of a compressed secp256k1 key, recomputed here.
+fn evm_address(key: &[u8]) -> [u8; 20] {
+    let pk = k256::PublicKey::from_sec1_bytes(key).unwrap();
+    Keccak256::digest(&pk.to_encoded_point(false).as_bytes()[1..])[12..].try_into().unwrap()
+}
+
+/// `SHA256(u32be(len(domain)) || domain || bytes)`, with `sha2`.
+fn independent_digest(domain: &str, bytes: &[u8]) -> Hash32 {
+    let mut h = Sha256::new();
+    h.update((domain.len() as u32).to_be_bytes());
+    h.update(domain.as_bytes());
+    h.update(bytes);
+    Hash32(h.finalize().into())
+}
+
+/// An executor key descriptor over `public_key`, with validators v1..v3 at threshold 2.
+fn executor_key(public_key: Vec<u8>, epoch: u64) -> KeyDescriptor {
+    KeyDescriptor {
+        key_id: KeyId::unchecked("key-evm-executor"),
+        key_epoch: Epoch(epoch),
+        scheme: EVM,
+        public_key: PublicKey { scheme: EVM, bytes: Bytes(public_key) },
+        backend_id: "cggmp24-secp256k1".into(),
+        backend_commit: "test".into(),
+        participants: vec![pid("v1"), pid("v2"), pid("v3")],
+        threshold: 2,
+        institution_id: InstitutionId::unchecked("inst"),
+        environment_id: EnvironmentId::unchecked("dev"),
+        networks: vec![NetworkId::unchecked(NETWORK)],
+        recovery_profile: "dkg".into(),
+    }
+}
+
+/// Chain evidence a builder and verifier see.
+struct Chain {
+    nonce: u64,
+    base_fee: u128,
+    dest: [u8; 20],
+    /// Amount the gas estimate in the evidence is for.
+    amount: u128,
+}
+
+const REFERENCE: Chain = Chain { nonce: NONCE, base_fee: 10_000_000_000, dest: DEST, amount: AMOUNT };
+
+fn registry(key: &KeyDescriptor, chain: &Chain) -> Registry {
+    let profile = ChainProfile {
+        evidence_sources: Vec::new(),
+        chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
+        adapter_id: AdapterId::unchecked("evm"),
+        network_id: NetworkId::unchecked(NETWORK),
+        network_binding: network_binding(CHAIN_ID, [0x25; 32], EvmFeeModel::L1).unwrap(),
+        display_name: "Sepolia".into(),
+        accepted_versions: vec![VERSION_TYPE2.into()],
+        finality_commitment: "finalized".into(),
+        finality_depth: 2,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    };
+    let sender = evm_address(key.public_key.bytes.as_slice());
+    let mut items = BTreeMap::new();
+    items.insert(nonce_key(&sender), Bytes(chain.nonce.to_be_bytes().to_vec()));
+    items.insert(KEY_BASE_FEE.to_string(), Bytes(chain.base_fee.to_be_bytes().to_vec()));
+    items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
+    items.insert(KEY_CHAIN_ID.to_string(), Bytes(CHAIN_ID.to_be_bytes().to_vec()));
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(vec![0x25; 32]));
+    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
+    items.insert(allowances_key(&sender), Bytes(oic_canonical_encoding::canonical_bytes(&inventory).unwrap()));
+    let call = transfer_call(&AssetKind::Native, &chain.dest, chain.amount).unwrap();
+    let estimate = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(oic_canonical_encoding::canonical_bytes(&estimate).unwrap()));
+    Registry {
+        wallet: wallet(&profile, key, sender.to_vec(), format!("0x{}", hex(&sender))),
+        destination: destination(&profile, chain.dest.to_vec(), format!("0x{}", hex(&chain.dest))),
+        evidence: evidence(&profile, items),
+        asset: Asset {
+            asset_id: AssetId::unchecked("sepolia-eth"),
+            network_id: profile.network_id.clone(),
+            asset: AssetKind::Native,
+            decimals: 18,
+            symbol: "ETH".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        },
+        profile,
+        key: key.clone(),
+    }
+}
+
+fn build(r: &Registry, op: &str, amount: u128) -> Candidate {
+    EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, op, amount, FEE_CEILING)).unwrap()
+}
+
+/// Sign `digest` as a prehash with a test secret: `r || s || recid`.
+fn sign_prehash(secret: [u8; 32], digest: &Hash32) -> SignatureBytes {
+    let (sig, recid) = k256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap().sign_prehash_recoverable(&digest.0).unwrap();
+    let mut bytes = sig.to_bytes().to_vec();
+    bytes.push(recid.to_byte());
+    SignatureBytes { scheme: EVM, bytes: Bytes(bytes) }
+}
+
+const ORDER: &[u8] = b"oic-r0 synthetic order: transfer 1000000 wei on 11155111 to 0xdede..de, operation op-a";
+
+fn slot_of(r: &Registry, nonce: u64) -> NativeNonceSlot {
+    NativeNonceSlot { network: NetworkId::unchecked(NETWORK), account: format!("0x{}", hex(r.wallet.address.as_slice())), nonce }
+}
+
+fn binding(r: &Registry, candidate: &Candidate) -> ReservationBinding {
+    ReservationBinding {
+        uih_root: Hash32([0x01; 32]),
+        wallet: root(),
+        wallet_revision: 3,
+        mandate: Hash32([0x02; 32]),
+        signed_order_digest: order_digest(ORDER),
+        operation: op("op-a"),
+        predecessor_effect: Hash32::ZERO,
+        grant: Hash32([0x03; 32]),
+        executor: r.wallet.address.clone(),
+        executor_epoch: r.key.key_epoch.0,
+        uth_mapping: Hash32([0x04; 32]),
+        nonce_slot: slot_of(r, NONCE),
+        candidate_digest: candidate_digest(candidate),
+    }
+}
+
+/// The complete records of the reference cut for `candidate`.
+fn records(r: &Registry, candidate: &Candidate) -> Records {
+    let b = binding(r, candidate);
+    let commitment = b.commitment().unwrap();
+    Records {
+        order: SignedOrder { wallet: root(), order: Bytes(ORDER.to_vec()), signature: sign_prehash(ORDER_SECRET, &order_digest(ORDER)) },
+        authority: AuthorityRevision {
+            wallet: root(),
+            revision: 3,
+            order_key: PublicKey { scheme: EVM, bytes: Bytes(compressed(ORDER_SECRET)) },
+            mandate: b.mandate,
+            revoked: false,
+        },
+        grant: Grant { wallet: root(), grant: b.grant, executor: b.executor.clone(), status: GrantStatus::Open },
+        epoch: ExecutorEpoch { executor: b.executor.clone(), epoch: b.executor_epoch },
+        invocation: InvocationProof { wallet: root(), mandate: b.mandate, binding: commitment, slot: RESERVED_AT, payer: Bytes(vec![0x0a; 20]) },
+        nonce_claim: NonceSlotClaim { wallet: root(), slot: b.nonce_slot.clone(), operation: b.operation.clone() },
+        candidate: CandidateCommitment { wallet: root(), operation: b.operation.clone(), digest: b.candidate_digest },
+        reservation: ReservationRecord {
+            binding: Bytes(b.encode().unwrap()),
+            network: NetworkId::unchecked(NETWORK),
+            asset: AssetKind::Native,
+            recipient: Bytes(DEST.to_vec()),
+            amount: Amount(AMOUNT),
+            fee_ceiling: Amount(FEE_CEILING),
+            height: RESERVED_AT,
+            expiry_height: EXPIRY,
+            open: true,
+        },
+    }
+}
+
+/// The cut a validator trusts for `bundle`: its own read of the same state.
+fn cut_for(bundle: &AuthorizationBundle) -> FinalizedCut {
+    FinalizedCut { height: bundle.height, state_root: bundle.state_root, durable: HEIGHTS.durable, head: HEIGHTS.head }
+}
+
+fn order_verifier() -> Cggmp24Secp256k1Provider {
+    Cggmp24Secp256k1Provider::for_scheme(EVM, pid("verifier"), [0x5a; 32], Box::new(StdRng::seed_from_u64(1))).unwrap()
+}
+
+/// Write `contents` to the archived fixture `name`, or compare with it.
+fn archive(name: &str, contents: &str) {
+    let path = fixtures().join(name);
+    if std::env::var_os("UPDATE_O02_FIXTURES").is_some() {
+        std::fs::create_dir_all(fixtures()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+    }
+    let archived = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}; regenerate with UPDATE_O02_FIXTURES=1", path.display()));
+    assert_eq!(archived, contents, "{name} differs from the archived copy");
+}
+
+// ---------------------------------------------------------------------------
+// O02.01 (uvm#2337): the versioned binding
+// ---------------------------------------------------------------------------
+
+/// One edit to a binding, named in a test table.
+type Edit = Box<dyn Fn(&mut ReservationBinding)>;
+
+fn reference_binding() -> ReservationBinding {
+    let key = executor_key(compressed(EXECUTOR_SECRET), 1);
+    let r = registry(&key, &REFERENCE);
+    binding(&r, &build(&r, "op-a", AMOUNT))
+}
+
+/// The v1 layout written out by hand from the table in the type docs.
+fn hand_encoded(b: &ReservationBinding) -> Vec<u8> {
+    let mut out = vec![1u8];
+    let var = |out: &mut Vec<u8>, x: &[u8]| {
+        out.extend_from_slice(&(x.len() as u16).to_be_bytes());
+        out.extend_from_slice(x);
+    };
+    out.extend_from_slice(&b.uih_root.0);
+    out.extend_from_slice(&b.wallet.0 .0);
+    out.extend_from_slice(&b.wallet_revision.to_be_bytes());
+    out.extend_from_slice(&b.mandate.0);
+    out.extend_from_slice(&b.signed_order_digest.0);
+    var(&mut out, b.operation.as_str().as_bytes());
+    out.extend_from_slice(&b.predecessor_effect.0);
+    out.extend_from_slice(&b.grant.0);
+    var(&mut out, b.executor.as_slice());
+    out.extend_from_slice(&b.executor_epoch.to_be_bytes());
+    out.extend_from_slice(&b.uth_mapping.0);
+    var(&mut out, b.nonce_slot.network.as_str().as_bytes());
+    var(&mut out, b.nonce_slot.account.as_bytes());
+    out.extend_from_slice(&b.nonce_slot.nonce.to_be_bytes());
+    out.extend_from_slice(&b.candidate_digest.0);
+    out
+}
+
+#[test]
+fn o02_01_binding_round_trips_its_golden_vector() {
+    let b = reference_binding();
+    let golden = hand_encoded(&b);
+    assert_eq!(b.encode().unwrap(), golden, "byte-identical to the hand-written layout");
+    assert_eq!(ReservationBinding::decode(&golden).unwrap(), b);
+    let commitment = independent_digest(BINDING_DOMAIN, &golden);
+    assert_eq!(b.commitment().unwrap(), commitment);
+    archive("binding-v1.txt", &format!("encoding {}\ncommitment {}\n", hex(&golden), commitment.to_hex()));
+}
+
+#[test]
+fn o02_01_every_field_changes_the_commitment() {
+    let base = reference_binding();
+    let h = |x: u8| Hash32([x; 32]);
+    let mutations: Vec<(&str, Edit)> = vec![
+        ("uih_root", Box::new(move |b| b.uih_root = h(0x91))),
+        ("wallet", Box::new(move |b| b.wallet = RootId(h(0x92)))),
+        ("wallet_revision", Box::new(|b| b.wallet_revision += 1)),
+        ("mandate", Box::new(move |b| b.mandate = h(0x93))),
+        ("signed_order_digest", Box::new(move |b| b.signed_order_digest = h(0x94))),
+        ("operation", Box::new(|b| b.operation = op("op-b"))),
+        ("predecessor_effect", Box::new(move |b| b.predecessor_effect = h(0x95))),
+        ("grant", Box::new(move |b| b.grant = h(0x96))),
+        ("executor", Box::new(|b| b.executor.0[0] ^= 1)),
+        ("executor_epoch", Box::new(|b| b.executor_epoch += 1)),
+        ("uth_mapping", Box::new(move |b| b.uth_mapping = h(0x97))),
+        ("nonce_slot.network", Box::new(|b| b.nonce_slot.network = NetworkId::unchecked("evm-1"))),
+        ("nonce_slot.account", Box::new(|b| b.nonce_slot.account.push('0'))),
+        ("nonce_slot.nonce", Box::new(|b| b.nonce_slot.nonce += 1)),
+        ("candidate_digest", Box::new(move |b| b.candidate_digest = h(0x98))),
+    ];
+    let mut seen = std::collections::BTreeSet::from([base.commitment().unwrap()]);
+    for (field, mutate) in &mutations {
+        let mut b = base.clone();
+        mutate(&mut b);
+        let bytes = b.encode().unwrap();
+        assert_eq!(bytes, hand_encoded(&b), "{field}");
+        assert_eq!(ReservationBinding::decode(&bytes).unwrap(), b, "{field} round-trips");
+        assert!(seen.insert(b.commitment().unwrap()), "{field} changes the commitment");
+    }
+    assert_eq!(seen.len(), mutations.len() + 1);
+}
+
+#[test]
+fn o02_01_malformed_unsupported_and_incomplete_bindings_are_refused() {
+    let b = reference_binding();
+    let good = b.encode().unwrap();
+    for len in 0..good.len() {
+        assert_eq!(ReservationBinding::decode(&good[..len]).unwrap_err().code, ErrorCode::InvalidRequest, "truncated to {len}");
+    }
+    let mut long = good.clone();
+    long.push(0);
+    assert_eq!(ReservationBinding::decode(&long).unwrap_err().code, ErrorCode::InvalidRequest, "trailing byte");
+    for version in [0u8, 2, 0xff] {
+        let mut v = good.clone();
+        v[0] = version;
+        assert_eq!(ReservationBinding::decode(&v).unwrap_err().code, ErrorCode::UnsupportedCapability, "version {version}");
+    }
+    let zeroed: Vec<(&str, Edit)> = vec![
+        ("uih_root", Box::new(|b| b.uih_root = Hash32::ZERO)),
+        ("wallet", Box::new(|b| b.wallet = RootId(Hash32::ZERO))),
+        ("mandate", Box::new(|b| b.mandate = Hash32::ZERO)),
+        ("signed_order_digest", Box::new(|b| b.signed_order_digest = Hash32::ZERO)),
+        ("grant", Box::new(|b| b.grant = Hash32::ZERO)),
+        ("uth_mapping", Box::new(|b| b.uth_mapping = Hash32::ZERO)),
+        ("candidate_digest", Box::new(|b| b.candidate_digest = Hash32::ZERO)),
+        ("executor", Box::new(|b| b.executor = Bytes(vec![]))),
+        ("operation", Box::new(|b| b.operation = op("has space"))),
+    ];
+    for (field, mutate) in zeroed {
+        let mut x = b.clone();
+        mutate(&mut x);
+        assert_eq!(ReservationBinding::decode(&x.encode().unwrap()).unwrap_err().code, ErrorCode::InvalidRequest, "{field}");
+    }
+    // A zero predecessor means none and is accepted.
+    assert_eq!(b.predecessor_effect, Hash32::ZERO);
+}
+
+// ---------------------------------------------------------------------------
+// O02.04 (uvm#2340): a lost invocation acknowledgment
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingInvocation {
+    wallet: RootId,
+    operation: OperationFamilyId,
+    commitment: Hash32,
+    target_slot: u64,
+}
+
+#[test]
+fn o02_04_lost_acknowledgments_wait_recover_or_reinvoke_once() {
+    let expected = reference_binding().commitment().unwrap();
+    let pending = PendingInvocation { wallet: root(), operation: op("op-a"), commitment: expected, target_slot: 90 };
+    let cases = [
+        ("evidence unavailable", ReservationLookup::Unavailable),
+        ("absence known only through 89", ReservationLookup::Absent { through: 89 }),
+        ("absence confirmed through 90", ReservationLookup::Absent { through: 90 }),
+        ("lost successful response", ReservationLookup::Present { through: 100, commitment: expected }),
+        ("another binding committed", ReservationLookup::Present { through: 100, commitment: Hash32([0x77; 32]) }),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("pending.json");
+    std::fs::write(&state, serde_json::to_vec(&pending).unwrap()).unwrap();
+    let mut traces = Vec::new();
+    for run in ["before restart", "after restart"] {
+        // A restart keeps only the persisted pending invocation.
+        let p: PendingInvocation = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+        let (mut fresh, mut recovered, mut debits) = (0, 0, 0);
+        for (name, lookup) in &cases {
+            let decision = recover_reservation(p.target_slot, &p.commitment, lookup);
+            match decision {
+                ReservationRecovery::FreshInvocation => {
+                    fresh += 1;
+                    debits += 1;
+                }
+                ReservationRecovery::Recover => recovered += 1,
+                ReservationRecovery::Wait | ReservationRecovery::Conflict => {}
+            }
+            traces.push(format!("{run} | target {} | {name} | {lookup:?} -> {decision:?}", p.target_slot));
+        }
+        assert_eq!((fresh, recovered, debits), (1, 1, 1), "{run}: one fresh invocation, one recovery, one budget");
+    }
+    assert_eq!(recover_reservation(90, &expected, &ReservationLookup::Absent { through: 89 }), ReservationRecovery::Wait);
+    assert_eq!(recover_reservation(90, &expected, &ReservationLookup::Absent { through: 90 }), ReservationRecovery::FreshInvocation);
+    assert_eq!(recover_reservation(90, &expected, &ReservationLookup::Present { through: 90, commitment: expected }), ReservationRecovery::Recover);
+    archive("recovery-trace.txt", &(traces.join("\n") + "\n"));
+}
+
+// ---------------------------------------------------------------------------
+// O02.05 (uvm#2341): authenticated finalized fixtures
+// ---------------------------------------------------------------------------
+
+fn reference_registry() -> Registry {
+    registry(&executor_key(compressed(EXECUTOR_SECRET), 1), &REFERENCE)
+}
+
+fn reference_bundle(r: &Registry) -> (Candidate, AuthorizationBundle) {
+    let candidate = build(r, "op-a", AMOUNT);
+    let bundle = AuthorizationBundle::seal(CUT_HEIGHT, records(r, &candidate)).unwrap();
+    (candidate, bundle)
+}
+
+/// The state root recomputed with `sha2` from the archived layout.
+fn independent_root(height: u64, records: &Records) -> (Vec<Hash32>, Hash32) {
+    let cbor = |v: &dyn erased::Encode| v.cbor();
+    let digests: Vec<Hash32> = [
+        cbor(&records.order),
+        cbor(&records.authority),
+        cbor(&records.grant),
+        cbor(&records.epoch),
+        cbor(&records.invocation),
+        cbor(&records.nonce_claim),
+        cbor(&records.candidate),
+        cbor(&records.reservation),
+    ]
+    .iter()
+    .map(|b| independent_digest(RECORD_DOMAIN, b))
+    .collect();
+    let mut body = height.to_be_bytes().to_vec();
+    for (i, d) in digests.iter().enumerate() {
+        body.push(i as u8 + 1);
+        body.extend_from_slice(&d.0);
+    }
+    (digests.clone(), independent_digest(CUT_DOMAIN, &body))
+}
+
+mod erased {
+    pub trait Encode {
+        fn cbor(&self) -> Vec<u8>;
+    }
+    impl<T: serde::Serialize> Encode for T {
+        fn cbor(&self) -> Vec<u8> {
+            oic_canonical_encoding::canonical_bytes(self).unwrap()
+        }
+    }
+}
+
+fn records_of(b: &AuthorizationBundle) -> Records {
+    Records {
+        order: b.order.clone().unwrap().record,
+        authority: b.authority.clone().unwrap().record,
+        grant: b.grant.clone().unwrap().record,
+        epoch: b.epoch.clone().unwrap().record,
+        invocation: b.invocation.clone().unwrap().record,
+        nonce_claim: b.nonce_claim.clone().unwrap().record,
+        candidate: b.candidate.clone().unwrap().record,
+        reservation: b.reservation.clone().unwrap().record,
+    }
+}
+
+#[test]
+fn o02_05_the_archived_fixture_verifies_independently() {
+    let r = reference_registry();
+    let (_, bundle) = reference_bundle(&r);
+    let json = serde_json::to_string_pretty(&bundle).unwrap() + "\n";
+    archive("finalized-cut.json", &json);
+    let loaded: AuthorizationBundle = serde_json::from_str(&std::fs::read_to_string(fixtures().join("finalized-cut.json")).unwrap()).unwrap();
+    assert_eq!(loaded, bundle);
+    let (digests, root) = independent_root(loaded.height, &records_of(&loaded));
+    assert_eq!(root, loaded.state_root, "the root recomputes outside the code under test");
+    let mut hashes = format!("fixture-sha256 {}\nheight {}\nstate_root {}\n", hex(&Sha256::digest(json.as_bytes())), loaded.height, root.to_hex());
+    for (kind, d) in RecordKind::ALL.iter().zip(&digests) {
+        hashes.push_str(&format!("record {kind:?} {}\n", d.to_hex()));
+    }
+    archive("finalized-cut.hashes", &hashes);
+    let auth = verify(&loaded, &cut_for(&loaded), &order_verifier()).unwrap();
+    assert_eq!(auth.reservation.expectation.reservation_height, RESERVED_AT);
+    assert_eq!(auth.reservation.heights, HEIGHTS);
+}
+
+#[test]
+fn o02_05_incomplete_altered_mixed_and_unfinalized_bundles_are_never_accepted() {
+    let r = reference_registry();
+    let (_, bundle) = reference_bundle(&r);
+    let cut = cut_for(&bundle);
+    let verifier = order_verifier();
+    // Records of another state: the same wallet, another operation.
+    let mut other_records = records(&r, &build(&r, "op-b", AMOUNT));
+    other_records.order.order = Bytes(b"another order".to_vec());
+    other_records.authority.revision = 4;
+    other_records.grant.grant = Hash32([0x3b; 32]);
+    other_records.epoch.epoch = 2;
+    rebind(&mut other_records, |b| b.operation = op("op-b"));
+    other_records.nonce_claim.operation = op("op-b");
+    other_records.candidate.operation = op("op-b");
+    other_records.invocation.binding = ReservationBinding::decode(other_records.reservation.binding.as_slice()).unwrap().commitment().unwrap();
+    let base_records = records_of(&bundle);
+    let (ours, theirs) = (base_records.digests().unwrap(), other_records.digests().unwrap());
+    for (kind, (a, b)) in RecordKind::ALL.iter().zip(ours.iter().zip(&theirs)) {
+        assert_ne!(a, b, "the other state's {kind:?} record differs");
+    }
+    let other = AuthorizationBundle::seal(CUT_HEIGHT + 1, other_records).unwrap();
+    let mut results: Vec<(String, String)> = Vec::new();
+    let mut check = |name: String, b: &AuthorizationBundle, c: &FinalizedCut| {
+        let outcome = verify(b, c, &verifier);
+        assert!(outcome.is_err(), "{name} was accepted");
+        results.push((name, outcome.unwrap_err().code()));
+    };
+    macro_rules! each_kind {
+        ($($field:ident: $kind:ident),*) => {$(
+            let mut b = bundle.clone();
+            b.$field = None;
+            check(format!("remove {:?}", RecordKind::$kind), &b, &cut);
+            let mut b = bundle.clone();
+            b.$field = other.$field.clone();
+            check(format!("substitute {:?} from another state", RecordKind::$kind), &b, &cut);
+            let mut b = bundle.clone();
+            let mut s = other.$field.clone().unwrap();
+            s.height = bundle.height;
+            s.state_root = bundle.state_root;
+            b.$field = Some(s);
+            check(format!("substitute {:?} restamped to this cut", RecordKind::$kind), &b, &cut);
+        )*};
+    }
+    each_kind!(order: Order, authority: Authority, grant: Grant, epoch: Epoch, invocation: Invocation, nonce_claim: NonceClaim, candidate: Candidate, reservation: Reservation);
+    let mut b = bundle.clone();
+    b.reservation.as_mut().unwrap().record.amount = Amount(AMOUNT + 1);
+    check("alter the reservation amount".into(), &b, &cut);
+    let mut b = bundle.clone();
+    b.grant.as_mut().unwrap().height = CUT_HEIGHT - 1;
+    check("one record stamped at another height".into(), &b, &cut);
+    let older = AuthorizationBundle::seal(CUT_HEIGHT - 1, records_of(&bundle)).unwrap();
+    check("whole bundle from another height".into(), &older, &cut);
+    let untrusted = FinalizedCut { state_root: Hash32([0x66; 32]), ..cut };
+    check("trusted root differs".into(), &bundle, &untrusted);
+    let ahead = AuthorizationBundle::seal(HEIGHTS.durable + 1, records_of(&bundle)).unwrap();
+    check("cut above the durable height".into(), &ahead, &cut_for(&ahead));
+    let mut late = records_of(&bundle);
+    late.reservation.height = CUT_HEIGHT + 1;
+    late.invocation.slot = CUT_HEIGHT + 1;
+    let late = AuthorizationBundle::seal(CUT_HEIGHT, late).unwrap();
+    check("reservation above the cut".into(), &late, &cut_for(&late));
+    assert_eq!(results.len(), 8 * 3 + 6);
+    for (name, code) in &results {
+        let expected = if name.starts_with("remove") {
+            "missing"
+        } else if name.contains("restamped") || name.starts_with("alter") || name.starts_with("whole") || name.starts_with("trusted") {
+            "unauthenticated"
+        } else if name.contains("another state") || name.starts_with("one record") {
+            "mixed-snapshot"
+        } else {
+            "not-final"
+        };
+        assert!(code.starts_with(expected), "{name}: {code}");
+    }
+    archive("finalized-cut-results.txt", &results.iter().map(|(n, c)| format!("{n} -> {c}\n")).collect::<String>());
+}
+
+// ---------------------------------------------------------------------------
+// O02.06 (uvm#2342): authorization before mutation
+// ---------------------------------------------------------------------------
+
+/// A ledger that counts every write call (refused or not) and can fail the
+/// digest-bound claim, standing in for a persistence failure.
+struct Ledger<L: OneTimeStateLedger = InMemoryLedger> {
+    inner: L,
+    writes: std::sync::atomic::AtomicUsize,
+    fail_claim: bool,
+}
+
+impl Ledger<InMemoryLedger> {
+    fn new() -> Self {
+        Ledger::over(InMemoryLedger::new())
+    }
+}
+
+impl<L: OneTimeStateLedger> Ledger<L> {
+    fn over(inner: L) -> Self {
+        Ledger { inner, writes: Default::default(), fail_claim: false }
+    }
+    fn failing(inner: L) -> Self {
+        Ledger { fail_claim: true, ..Ledger::over(inner) }
+    }
+    fn writes(&self) -> usize {
+        self.writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn wrote(&self) {
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl<L: OneTimeStateLedger> OneTimeStateLedger for Ledger<L> {
+    fn allocate(&self, key_id: &KeyId, key_epoch: Epoch, generation: Epoch, session_id: &SigningSessionId) -> OicResult<OneTimeStateRecord> {
+        self.wrote();
+        self.inner.allocate(key_id, key_epoch, generation, session_id)
+    }
+    fn consume(&self, record_id: &str, message_hash: Hash32) -> OicResult<()> {
+        self.wrote();
+        self.inner.consume(record_id, message_hash)
+    }
+    fn get(&self, record_id: &str) -> OicResult<Option<OneTimeStateRecord>> {
+        self.inner.get(record_id)
+    }
+    fn tombstone_generations_before(&self, key_id: &KeyId, generation: Epoch) -> OicResult<u64> {
+        self.wrote();
+        self.inner.tombstone_generations_before(key_id, generation)
+    }
+    fn claim_native_nonce(&self, slot: &NativeNonceSlot, operation: &OperationFamilyId) -> OicResult<()> {
+        self.wrote();
+        self.inner.claim_native_nonce(slot, operation)
+    }
+    fn claim_bound_nonce(&self, claim: &BoundNonceClaim) -> OicResult<()> {
+        self.wrote();
+        if self.fail_claim {
+            return Err(OicError::new(ErrorCode::AuthorityUnavailable, "injected claim persistence failure"));
+        }
+        self.inner.claim_bound_nonce(claim)
+    }
+    fn bound_nonce(&self, slot: &NativeNonceSlot) -> OicResult<Option<BoundNonceRecord>> {
+        self.inner.bound_nonce(slot)
+    }
+    fn record_bound_signature(&self, claim: &BoundNonceClaim, signature: &SignatureBytes) -> OicResult<()> {
+        self.wrote();
+        self.inner.record_bound_signature(claim, signature)
+    }
+}
+
+fn request<'a>(bundle: &'a AuthorizationBundle, candidate: &'a Candidate, participants: &[&str]) -> ExecutorRequest<'a> {
+    ExecutorRequest {
+        session_id: SigningSessionId::unchecked("o02-session"),
+        bundle,
+        candidate,
+        participants: participants.iter().map(|p| pid(p)).collect(),
+    }
+}
+
+fn rebind(records: &mut Records, f: impl FnOnce(&mut ReservationBinding)) {
+    let mut b = ReservationBinding::decode(records.reservation.binding.as_slice()).unwrap();
+    f(&mut b);
+    records.reservation.binding = Bytes(b.encode().unwrap());
+}
+
+#[test]
+fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
+    let r = reference_registry();
+    let candidate = build(&r, "op-a", AMOUNT);
+    let base = records(&r, &candidate);
+    let verifier = order_verifier();
+    // A validator with no loaded share: a session can never start, so a
+    // share is impossible here; the positive control shows the claim comes
+    // before the session.
+    let provider = Cggmp24Secp256k1Provider::for_scheme(EVM, pid("v1"), [0x61; 32], Box::new(StdRng::seed_from_u64(50))).unwrap();
+    let h = |x: u8| Hash32([x; 32]);
+    let stranger = RootId(h(0x5e));
+    type Mutation = Box<dyn Fn(&mut Records)>;
+    let cases: Vec<(&str, Mutation)> = vec![
+        ("expiry exactly at the head height", Box::new(|x| x.reservation.expiry_height = HEIGHTS.head)),
+        ("expired before the head", Box::new(|x| x.reservation.expiry_height = HEIGHTS.head - 1)),
+        ("revoked ancestry", Box::new(|x| x.authority.revoked = true)),
+        ("stale wallet revision", Box::new(|x| x.authority.revision = 4)),
+        ("wrong executor epoch", Box::new(|x| x.epoch.epoch = 2)),
+        ("mismatched nonce slot", Box::new(|x| x.nonce_claim.slot.nonce = NONCE + 1)),
+        ("grant revoked", Box::new(|x| x.grant.status = GrantStatus::Revoked)),
+        ("grant settled", Box::new(|x| x.grant.status = GrantStatus::Settled)),
+        ("reservation settled", Box::new(|x| x.reservation.open = false)),
+        ("reservation not final", Box::new(|x| x.reservation.height = CUT_HEIGHT + 1)),
+        ("mandate differs", Box::new(move |x| x.authority.mandate = h(0x42))),
+        ("order bytes differ", Box::new(|x| x.order.order = Bytes(b"another order".to_vec()))),
+        ("order signed by another key", Box::new(|x| x.order.signature = sign_prehash(OTHER_SECRET, &order_digest(ORDER)))),
+        ("order signature missing", Box::new(|x| x.order.signature.bytes = Bytes(vec![]))),
+        ("grant of another wallet", Box::new(move |x| x.grant.wallet = stranger)),
+        ("grant names another executor", Box::new(|x| x.grant.executor = Bytes(vec![0xee; 20]))),
+        ("epoch of another executor", Box::new(|x| x.epoch.executor = Bytes(vec![0xee; 20]))),
+        ("invocation for another binding", Box::new(move |x| x.invocation.binding = h(0x43))),
+        ("invocation at another slot", Box::new(|x| x.invocation.slot = RESERVED_AT + 1)),
+        ("candidate commitment differs", Box::new(move |x| x.candidate.digest = h(0x44))),
+        ("binding version 2", Box::new(|x| x.reservation.binding.0[0] = 2)),
+        ("binding truncated", Box::new(|x| _ = x.reservation.binding.0.pop())),
+        ("binding missing uih_root", Box::new(|x| rebind(x, |b| b.uih_root = Hash32::ZERO))),
+        ("binding missing mandate", Box::new(|x| rebind(x, |b| b.mandate = Hash32::ZERO))),
+        ("binding missing order digest", Box::new(|x| rebind(x, |b| b.signed_order_digest = Hash32::ZERO))),
+        ("binding missing grant", Box::new(|x| rebind(x, |b| b.grant = Hash32::ZERO))),
+        ("binding missing executor", Box::new(|x| rebind(x, |b| b.executor = Bytes(vec![])))),
+        ("binding missing uth mapping", Box::new(|x| rebind(x, |b| b.uth_mapping = Hash32::ZERO))),
+        ("binding missing candidate digest", Box::new(|x| rebind(x, |b| b.candidate_digest = Hash32::ZERO))),
+    ];
+    let mut transcript = Vec::new();
+    for (name, mutate) in &cases {
+        let mut x = base.clone();
+        mutate(&mut x);
+        let bundle = AuthorizationBundle::seal(CUT_HEIGHT, x).unwrap();
+        let ledger = Ledger::new();
+        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
+        assert!(refusal.before_ledger(), "{name}: {refusal:?}");
+        assert_eq!((ledger.writes(), ledger.inner.sequence()), (0, 0), "{name}: zero ledger writes");
+        transcript.push(format!("{name} -> {}", refusal.code()));
+    }
+    for kind in RecordKind::ALL {
+        let mut bundle = AuthorizationBundle::seal(CUT_HEIGHT, base.clone()).unwrap();
+        match kind {
+            RecordKind::Order => bundle.order = None,
+            RecordKind::Authority => bundle.authority = None,
+            RecordKind::Grant => bundle.grant = None,
+            RecordKind::Epoch => bundle.epoch = None,
+            RecordKind::Invocation => bundle.invocation = None,
+            RecordKind::NonceClaim => bundle.nonce_claim = None,
+            RecordKind::Candidate => bundle.candidate = None,
+            RecordKind::Reservation => bundle.reservation = None,
+        }
+        let ledger = Ledger::new();
+        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
+        assert_eq!(refusal, Refusal::Missing(kind));
+        assert_eq!(ledger.writes(), 0);
+        transcript.push(format!("missing {kind:?} -> {}", refusal.code()));
+    }
+    // Roster: a user party, an outsider, a repeat, or too few validators.
+    let bundle = AuthorizationBundle::seal(CUT_HEIGHT, base.clone()).unwrap();
+    for (name, parts) in [
+        ("user party in the session", vec!["v1", "sw-user:00"]),
+        ("validator outside the roster", vec!["v1", "v9"]),
+        ("repeated validator", vec!["v1", "v1"]),
+        ("below the threshold", vec!["v1"]),
+    ] {
+        let ledger = Ledger::new();
+        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let refusal = v.open(&request(&bundle, &candidate, &parts), &cut_for(&bundle), &r.ctx()).unwrap_err();
+        assert!(matches!(refusal, Refusal::Roster(_)), "{name}: {refusal:?}");
+        assert_eq!(ledger.writes(), 0);
+        transcript.push(format!("{name} -> {}", refusal.code()));
+    }
+    // Positive control: every check passes and the claim is the first write.
+    let ledger = Ledger::new();
+    let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+    let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
+    assert!(matches!(refusal, Refusal::Session(_)), "only the share-less backend refuses: {refusal:?}");
+    assert_eq!((ledger.writes(), ledger.inner.sequence()), (1, 1));
+    assert!(ledger.inner.bound_nonce(&slot_of(&r, NONCE)).unwrap().is_some());
+    transcript.push(format!("control (no share loaded) -> claimed, then {}", refusal.code()));
+    archive("refusals.txt", &(transcript.join("\n") + "\n"));
+}
+
+// ---------------------------------------------------------------------------
+// O02.07 (uvm#2343): the exact EVM signing payload
+// ---------------------------------------------------------------------------
+
+#[test]
+fn o02_07_the_reference_transfer_yields_the_independently_computed_payload() {
+    let r = reference_registry();
+    let (candidate, bundle) = reference_bundle(&r);
+    let auth = verify(&bundle, &cut_for(&bundle), &order_verifier()).unwrap();
+    let checked = check_executor_candidate(&EvmAdapter, &candidate, &r.ctx(), &auth).unwrap();
+    let unsigned = candidate.native_unsigned_bytes.as_slice();
+    let keccak = Keccak256::digest(unsigned);
+    assert_eq!(checked.payload.message_or_digest.as_slice(), keccak.as_slice(), "payload is keccak256 of the unsigned type-2 bytes");
+    assert_eq!(checked.payload.required_key_id, r.key.key_id);
+    let digest = independent_digest(CANDIDATE_DOMAIN, unsigned);
+    assert_eq!(checked.claim, BoundNonceClaim { slot: slot_of(&r, NONCE), operation: op("op-a"), candidate_digest: digest });
+    assert_eq!(unsigned[0], 0x02, "EIP-1559 type byte");
+    let decoded = EvmAdapter.decode_candidate(&candidate, &r.ctx()).unwrap();
+    assert_eq!((decoded.amount(), decoded.recipient().as_slice()), (Amount(AMOUNT), &DEST[..]));
+    assert!(decoded.max_native_fee() <= Amount(FEE_CEILING));
+    archive(
+        "evm-reference.txt",
+        &format!(
+            "chain_id {CHAIN_ID}\nnonce {NONCE}\namount {AMOUNT}\nfee_ceiling {FEE_CEILING}\nmax_fee {}\nexecutor 0x{}\nunsigned {}\nkeccak256 {}\ncandidate_digest {}\n",
+            decoded.max_native_fee().0,
+            hex(r.wallet.address.as_slice()),
+            hex(unsigned),
+            hex(&keccak),
+            digest.to_hex()
+        ),
+    );
+}
+
+#[test]
+fn o02_07_any_changed_field_or_digest_only_input_is_refused_before_claiming() {
+    let r = reference_registry();
+    let (reference, bundle) = reference_bundle(&r);
+    let cut = cut_for(&bundle);
+    let verifier = order_verifier();
+    let provider = Cggmp24Secp256k1Provider::for_scheme(EVM, pid("v1"), [0x61; 32], Box::new(StdRng::seed_from_u64(50))).unwrap();
+    let other = |chain: Chain| {
+        let amount = chain.amount;
+        let built = registry(&r.key, &chain);
+        // The builder's own fee limit is lifted so it builds what the reservation forbids.
+        EvmAdapter.build_candidate(&built.build_ctx("cand-1", 1, "op-a", amount, u128::MAX / 2)).unwrap()
+    };
+    let mut digest_only = reference.clone();
+    digest_only.native_unsigned_bytes = Bytes(vec![]);
+    let mut flipped = reference.clone();
+    let last = flipped.native_unsigned_bytes.0.len() - 1;
+    flipped.native_unsigned_bytes.0[last] ^= 1;
+    let fee_bump = EvmAdapter.build_fee_replacement(&r.build_ctx("cand-2", 2, "op-a", AMOUNT, FEE_CEILING), &reference).unwrap();
+    let candidates: Vec<(&str, Candidate)> = vec![
+        ("digest only, no native bytes", digest_only),
+        ("one byte flipped", flipped),
+        ("amount + 1", other(Chain { amount: AMOUNT + 1, ..REFERENCE })),
+        ("recipient", other(Chain { dest: [0xdf; 20], ..REFERENCE })),
+        ("account nonce 6", other(Chain { nonce: NONCE + 1, ..REFERENCE })),
+        ("fee above the ceiling", other(Chain { base_fee: 10u128.pow(13), ..REFERENCE })),
+        ("another operation id", build(&r, "op-b", AMOUNT)),
+        ("fee bump within the ceiling", fee_bump),
+    ];
+    let mut transcript = Vec::new();
+    let mut open = |name: &str, candidate: &Candidate, bundle: &AuthorizationBundle| {
+        let ledger = Ledger::new();
+        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let refusal = v.open(&request(bundle, candidate, &["v1", "v2"]), &cut_for(bundle), &r.ctx()).unwrap_err();
+        assert!(refusal.before_ledger(), "{name}: {refusal:?}");
+        assert_eq!(ledger.writes(), 0, "{name}: zero claims");
+        transcript.push(format!("{name} -> {}", refusal.code()));
+        refusal
+    };
+    for (name, candidate) in &candidates {
+        let refusal = open(name, candidate, &bundle);
+        if *name == "fee bump within the ceiling" {
+            assert_eq!(refusal, Refusal::CandidateMismatch, "a fee-only change is other bytes");
+        }
+        if *name == "amount + 1" {
+            assert_eq!(refusal, Refusal::Candidate(CosignAbort::Differs(Field::Amount)));
+        }
+    }
+    // The authorization side changes while the bytes stay the reference.
+    let reserved = |f: &dyn Fn(&mut Records)| {
+        let mut x = records(&r, &reference);
+        f(&mut x);
+        AuthorizationBundle::seal(CUT_HEIGHT, x).unwrap()
+    };
+    let authorized: Vec<(&str, AuthorizationBundle)> = vec![
+        ("reserved asset is an ERC-20", reserved(&|x| x.reservation.asset = AssetKind::Erc20 { contract: Bytes(vec![0xc0; 20]) })),
+        ("reserved recipient differs", reserved(&|x| x.reservation.recipient = Bytes(vec![0xdf; 20]))),
+        ("reserved amount differs", reserved(&|x| x.reservation.amount = Amount(AMOUNT - 1))),
+        ("reserved fee ceiling below the fee", reserved(&|x| x.reservation.fee_ceiling = Amount(1))),
+        ("reserved chain differs", reserved(&|x| {
+            x.reservation.network = NetworkId::unchecked("evm-1");
+            x.nonce_claim.slot.network = NetworkId::unchecked("evm-1");
+            rebind(x, |b| b.nonce_slot.network = NetworkId::unchecked("evm-1"));
+            x.invocation.binding = ReservationBinding::decode(x.reservation.binding.as_slice()).unwrap().commitment().unwrap();
+        })),
+        ("reserved nonce 6", reserved(&|x| {
+            x.nonce_claim.slot.nonce = NONCE + 1;
+            rebind(x, |b| b.nonce_slot.nonce = NONCE + 1);
+            x.invocation.binding = ReservationBinding::decode(x.reservation.binding.as_slice()).unwrap().commitment().unwrap();
+        })),
+    ];
+    for (name, b) in &authorized {
+        open(name, &reference, b);
+    }
+    // The reference itself passes every check.
+    let auth = verify(&bundle, &cut, &verifier).unwrap();
+    check_executor_candidate(&EvmAdapter, &reference, &r.ctx(), &auth).unwrap();
+    archive("evm-refusals.txt", &(transcript.join("\n") + "\n"));
+}
+
+// ---------------------------------------------------------------------------
+// O02.09 (uvm#2345): validator-only signing over a 3-of-4 executor key
+// ---------------------------------------------------------------------------
+
+const VALIDATORS: [&str; 4] = ["va", "vb", "vc", "vd"];
+
+fn sealing(i: usize) -> [u8; 32] {
+    [0x71 + i as u8; 32]
+}
+
+/// A 3-of-4 cggmp24 executor key, generated once per test binary.
+fn executor_dkg() -> &'static DistributedKeyResult {
+    static DKG: OnceLock<DistributedKeyResult> = OnceLock::new();
+    DKG.get_or_init(|| {
+        let ps: Vec<_> = (0..4).map(|i| validator_instance(i, 900)).collect();
+        let refs: Vec<&Cggmp24Secp256k1Provider> = ps.iter().collect();
+        let mut primes: Vec<Primes> = serde_json::from_str(include_str!("../../crypto-provider-cggmp24-secp256k1/tests/fixtures/primes-user-128.json")).unwrap();
+        primes.truncate(4);
+        run_dkg(
+            &refs,
+            &KeygenCeremony {
+                key_id: KeyId::unchecked("key-evm-executor"),
+                key_epoch: Epoch(1),
+                institution_id: InstitutionId::unchecked("inst"),
+                environment_id: EnvironmentId::unchecked("dev"),
+                participants: VALIDATORS.iter().map(|n| pid(n)).collect(),
+                threshold: 3,
+                networks: vec![NetworkId::unchecked(NETWORK)],
+                recovery_profile: "dkg".into(),
+            },
+            primes,
+        )
+        .unwrap()
+    })
+}
+
+fn validator_instance(i: usize, seed: u64) -> Cggmp24Secp256k1Provider {
+    let p = Cggmp24Secp256k1Provider::for_scheme(EVM, pid(VALIDATORS[i]), sealing(i), Box::new(StdRng::seed_from_u64(seed + i as u64))).unwrap();
+    p.set_identity_key([0x81 + i as u8; 32]);
+    for (j, n) in VALIDATORS.iter().enumerate().filter(|(j, _)| *j != i) {
+        let peer = ed25519_dalek::SigningKey::from_bytes(&[0x81 + j as u8; 32]).verifying_key().to_bytes();
+        p.set_peer_identity(&pid(n), peer).unwrap();
+    }
+    p
+}
+
+/// Fresh validator processes: new instances that load their sealed share,
+/// as after a restart. Session state from before is gone.
+fn fresh_validators(seed: u64) -> Vec<Cggmp24Secp256k1Provider> {
+    let dkg = executor_dkg();
+    (0..4)
+        .map(|i| {
+            let p = validator_instance(i, seed);
+            p.load_share(&dkg.descriptor, &pid(VALIDATORS[i]), &dkg.sealed_shares[i].1).unwrap();
+            p
+        })
+        .collect()
+}
+
+/// Where a coordinator run stops, to model a crash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stop {
+    /// Runs to the end and delivers.
+    Never,
+    /// Crashes after its own claim, before any validator opens.
+    AfterClaim,
+    /// Crashes after every share left, before aggregating.
+    AfterShares,
+    /// Crashes after recording the signature, before delivering it.
+    AfterSignature,
+}
+
+#[derive(Debug, Default)]
+struct Trace {
+    opened: Vec<String>,
+    refused: Vec<(String, String)>,
+    shares: Vec<String>,
+    signature: Option<SignatureBytes>,
+    delivered: bool,
+}
+
+/// One validator-only session over `chosen` (indices into `vs`), driven
+/// by a coordinator that holds no key and never calls a client. `ledgers`
+/// are the validators' ledgers; `coordinator` records the claim before the
+/// session and the signature before delivery.
+#[allow(clippy::too_many_arguments)]
+fn run_executor(
+    vs: &[Cggmp24Secp256k1Provider],
+    ledgers: &[&dyn OneTimeStateLedger],
+    coordinator: &dyn OneTimeStateLedger,
+    chosen: &[usize],
+    session: &str,
+    bundle: &AuthorizationBundle,
+    candidate: &Candidate,
+    ctx: &oic_adapter_api::VerifyContext<'_>,
+    stop: Stop,
+) -> Trace {
+    let verifier = order_verifier();
+    let cut = cut_for(bundle);
+    let mut trace = Trace::default();
+    let (checked, resume) = recover_session(&EvmAdapter, &verifier, coordinator, bundle, &cut, candidate, ctx).unwrap();
+    if let Resume::Completed(sig) = resume {
+        trace.signature = Some(sig);
+        trace.delivered = true;
+        return trace;
+    }
+    coordinator.claim_bound_nonce(&checked.claim).unwrap();
+    if stop == Stop::AfterClaim {
+        return trace;
+    }
+    let validators: Vec<ExecutorValidator<'_>> = chosen.iter().map(|&i| ExecutorValidator::new(&vs[i], &verifier, &EvmAdapter, ledgers[i], Epoch(1))).collect();
+    let participants: Vec<&str> = chosen.iter().map(|&i| VALIDATORS[i]).collect();
+    let req = ExecutorRequest {
+        session_id: SigningSessionId::unchecked(session),
+        bundle,
+        candidate,
+        participants: participants.iter().map(|p| pid(p)).collect(),
+    };
+    let mut queue = std::collections::VecDeque::new();
+    let mut shares: Vec<(ParticipantId, Bytes)> = Vec::new();
+    let mut opened = Vec::new();
+    for (k, v) in validators.iter().enumerate() {
+        match v.open(&req, &cut, ctx) {
+            Ok(ProtocolStep::Send(m)) => queue.extend(m),
+            Ok(step) => panic!("unexpected first step {step:?}"),
+            Err(refusal) => {
+                trace.refused.push((participants[k].to_string(), refusal.code()));
+                for &o in &opened {
+                    let v: &ExecutorValidator<'_> = &validators[o];
+                    v.abort(&req.session_id);
+                }
+                return trace;
+            }
+        }
+        opened.push(k);
+        trace.opened.push(participants[k].to_string());
+    }
+    while let Some(m) = queue.pop_front() {
+        for (k, v) in validators.iter().enumerate().filter(|(k, _)| pid(participants[*k]) != m.from && m.to.as_ref().is_none_or(|to| *to == pid(participants[*k]))) {
+            match v.advance(&req.session_id, &m, HEIGHTS).unwrap() {
+                ProtocolStep::Send(out) => queue.extend(out),
+                ProtocolStep::Share(b) => {
+                    trace.shares.push(participants[k].to_string());
+                    shares.push((pid(participants[k]), b));
+                }
+                ProtocolStep::Waiting => {}
+                step => panic!("unexpected step {step:?}"),
+            }
+        }
+    }
+    assert_eq!(shares.len(), chosen.len(), "every chosen validator released one share");
+    if stop == Stop::AfterShares {
+        return trace;
+    }
+    let signature = vs[chosen[0]].aggregate(&req.session_id, &shares).unwrap();
+    coordinator.record_bound_signature(&checked.claim, &signature).unwrap();
+    trace.signature = Some(signature);
+    trace.delivered = stop == Stop::Never;
+    trace
+}
+
+/// Recover the EVM sender of `signature` over keccak256(`unsigned`) with k256.
+fn recovered_sender(unsigned: &[u8], signature: &SignatureBytes) -> [u8; 20] {
+    let digest = Keccak256::digest(unsigned);
+    let b = signature.bytes.as_slice();
+    let sig = k256::ecdsa::Signature::from_slice(&b[..64]).unwrap();
+    let key = k256::ecdsa::VerifyingKey::recover_from_prehash(&digest, &sig, k256::ecdsa::RecoveryId::from_byte(b[64]).unwrap()).unwrap();
+    evm_address(key.to_encoded_point(true).as_bytes())
+}
+
+fn subsets(k: usize) -> Vec<Vec<usize>> {
+    (0u32..16).filter(|m| m.count_ones() as usize == k).map(|m| (0..4).filter(|i| m & (1 << i) != 0).collect()).collect()
+}
+
+#[test]
+fn o02_09_every_three_validators_sign_and_fewer_never_do() {
+    let dkg = executor_dkg();
+    let r = registry(&dkg.descriptor, &REFERENCE);
+    let executor = r.wallet.address.clone();
+    let (candidate, bundle) = reference_bundle(&r);
+    let mut log = Vec::new();
+    let mut signatures = 0;
+    for (n, set) in subsets(3).iter().enumerate() {
+        // Each quorum is a clean run: its own ledgers, as one co-sign.
+        let vs = fresh_validators(1000 + 10 * n as u64);
+        let ledgers: Vec<Ledger> = (0..4).map(|_| Ledger::new()).collect();
+        let refs: Vec<&dyn OneTimeStateLedger> = ledgers.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+        let t = run_executor(&vs, &refs, &InMemoryLedger::new(), set, &format!("q-{n}"), &bundle, &candidate, &r.ctx(), Stop::Never);
+        let sig = t.signature.expect("a quorum signs");
+        let sender = recovered_sender(candidate.native_unsigned_bytes.as_slice(), &sig);
+        assert_eq!(&sender[..], executor.as_slice(), "{set:?}: the executor address signed");
+        for &i in set.iter() {
+            assert!(ledgers[i].inner.bound_nonce(&slot_of(&r, NONCE)).unwrap().is_some(), "{set:?}: claim before share");
+        }
+        signatures += 1;
+        log.push(format!("{:?} -> signed, shares {:?}, recovered 0x{}", t.opened, t.shares, hex(&sender)));
+    }
+    assert_eq!(signatures, 4);
+    for k in [1, 2] {
+        for set in subsets(k) {
+            let vs = fresh_validators(2000);
+            let ledgers: Vec<Ledger> = (0..4).map(|_| Ledger::new()).collect();
+            let refs: Vec<&dyn OneTimeStateLedger> = ledgers.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+            let t = run_executor(&vs, &refs, &InMemoryLedger::new(), &set, "below", &bundle, &candidate, &r.ctx(), Stop::Never);
+            assert_eq!((t.signature.as_ref(), t.shares.len()), (None, 0), "{set:?}");
+            assert!(ledgers.iter().all(|l| l.writes() == 0), "{set:?}: refused before any claim");
+            let names: Vec<&str> = set.iter().map(|&i| VALIDATORS[i]).collect();
+            log.push(format!("{names:?} -> refused {:?}", t.refused));
+        }
+    }
+    // A claim failure at one participant: it emits nothing, nobody signs.
+    let vs = fresh_validators(3000);
+    let ledgers: Vec<Ledger> = (0..4).map(|i| if i == 1 { Ledger::failing(InMemoryLedger::new()) } else { Ledger::new() }).collect();
+    let refs: Vec<&dyn OneTimeStateLedger> = ledgers.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+    let t = run_executor(&vs, &refs, &InMemoryLedger::new(), &[0, 1, 2], "claim-fails", &bundle, &candidate, &r.ctx(), Stop::Never);
+    assert_eq!(t.refused, vec![("vb".to_string(), "claim:AuthorityUnavailable".to_string())]);
+    assert_eq!((t.shares.len(), t.signature), (0, None), "no share and no signature");
+    assert_eq!(ledgers[1].inner.sequence(), 0, "vb recorded nothing and started no session");
+    log.push(format!("claim failure at vb -> opened {:?}, refused {:?}, shares {:?}", t.opened, t.refused, t.shares));
+    log.push("client callbacks: 0 (the coordinator holds no client link)".into());
+    archive("quorum-trace.txt", &(log.join("\n") + "\n"));
+}
+
+// ---------------------------------------------------------------------------
+// O02.10 (uvm#2346): recovery at every boundary
+// ---------------------------------------------------------------------------
+
+struct Disk {
+    dir: tempfile::TempDir,
+}
+
+impl Disk {
+    fn new() -> Self {
+        Disk { dir: tempfile::tempdir().unwrap() }
+    }
+    /// Open every ledger again, as a restarted process does.
+    fn open(&self) -> (Vec<FileLedger>, FileLedger) {
+        let v = (0..4).map(|i| FileLedger::open(self.dir.path().join(format!("v{i}")), None).unwrap()).collect();
+        (v, FileLedger::open(self.dir.path().join("coordinator"), None).unwrap())
+    }
+}
+
+#[test]
+fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
+    let dkg = executor_dkg();
+    let r = registry(&dkg.descriptor, &REFERENCE);
+    let (candidate, bundle) = reference_bundle(&r);
+    let unsigned = candidate.native_unsigned_bytes.as_slice();
+    let digest = independent_digest(CANDIDATE_DOMAIN, unsigned);
+    let fee_bump = EvmAdapter.build_fee_replacement(&r.build_ctx("cand-2", 2, "op-a", AMOUNT, FEE_CEILING), &candidate).unwrap();
+    let slot = slot_of(&r, NONCE);
+    let quorum = [0usize, 1, 2];
+    let mut log = Vec::new();
+    for (case, stop) in [Stop::AfterClaim, Stop::AfterShares, Stop::AfterSignature, Stop::Never].into_iter().enumerate() {
+        let disk = Disk::new();
+        // Before the claim: nothing durable; recovery starts fresh.
+        {
+            let (_, coordinator) = disk.open();
+            let (_, resume) = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &bundle, &cut_for(&bundle), &candidate, &r.ctx()).unwrap();
+            assert_eq!(resume, Resume::Fresh, "{stop:?}: nothing claimed before the first run");
+        }
+        let first = {
+            let (v, coordinator) = disk.open();
+            let refs: Vec<&dyn OneTimeStateLedger> = v.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+            run_executor(&fresh_validators(4000 + case as u64 * 100), &refs, &coordinator, &quorum, &format!("c{case}-1"), &bundle, &candidate, &r.ctx(), stop)
+        };
+        let mut signed = first.signature.iter().cloned().collect::<Vec<_>>();
+        for reopen in 1..=2 {
+            let (v, coordinator) = disk.open();
+            // The claim survived: same operation, same bytes; never freed.
+            let held = coordinator.bound_nonce(&slot).unwrap().expect("claim survives");
+            assert_eq!((held.claim.operation.clone(), held.claim.candidate_digest), (op("op-a"), digest), "{stop:?}");
+            // Changed bytes at the claimed nonce (a fee bump) are refused everywhere.
+            let bump = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &bundle, &cut_for(&bundle), &fee_bump, &r.ctx()).unwrap_err();
+            assert!(bump.before_ledger(), "{stop:?}: the bump fails the reservation's candidate digest first: {bump:?}");
+            let mut rebound = records(&r, &fee_bump);
+            rebound.reservation.expiry_height = EXPIRY;
+            let rebound = AuthorizationBundle::seal(CUT_HEIGHT, rebound).unwrap();
+            let conflict = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &rebound, &cut_for(&rebound), &fee_bump, &r.ctx()).unwrap_err();
+            assert_eq!(conflict.code(), "claim:ResourceConflict", "{stop:?}: even under a reservation for the bump");
+            for (i, l) in v.iter().enumerate().filter(|(i, _)| quorum.contains(i) && stop != Stop::AfterClaim) {
+                let err = l.claim_bound_nonce(&BoundNonceClaim { slot: slot.clone(), operation: op("op-a"), candidate_digest: candidate_digest(&fee_bump) }).unwrap_err();
+                assert_eq!(err.code, ErrorCode::ResourceConflict, "validator {i}");
+            }
+            // A revoked authority stops recovery before anything else, even with a claim.
+            let mut revoked = records_of(&bundle);
+            revoked.authority.revoked = true;
+            let revoked = AuthorizationBundle::seal(CUT_HEIGHT, revoked).unwrap();
+            assert_eq!(
+                recover_session(&EvmAdapter, &order_verifier(), &coordinator, &revoked, &cut_for(&revoked), &candidate, &r.ctx()).unwrap_err(),
+                Refusal::Revoked
+            );
+            let refs: Vec<&dyn OneTimeStateLedger> = v.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+            let before: Vec<u64> = v.iter().map(|l| l.sequence()).chain([coordinator.sequence()]).collect();
+            let again = run_executor(&fresh_validators(5000 + case as u64 * 100 + reopen), &refs, &coordinator, &quorum, &format!("c{case}-r{reopen}"), &bundle, &candidate, &r.ctx(), Stop::Never);
+            let sig = again.signature.clone().expect("recovery completes");
+            assert_eq!(&recovered_sender(unsigned, &sig)[..], r.wallet.address.as_slice());
+            if matches!(stop, Stop::AfterSignature | Stop::Never) || reopen == 2 {
+                assert!(again.shares.is_empty(), "{stop:?} reopen {reopen}: a completed signature is returned, not signed again");
+                assert_eq!(Some(&sig), signed.first(), "{stop:?}: the recorded signature");
+            } else {
+                signed.push(sig.clone());
+            }
+            let after: Vec<u64> = v.iter().map(|l| l.sequence()).chain([coordinator.sequence()]).collect();
+            log.push(format!(
+                "{stop:?} reopen {reopen}: shares {:?}, ledger sequences {before:?} -> {after:?}, signature 0x{}",
+                again.shares,
+                hex(&sig.bytes.as_slice()[..8])
+            ));
+        }
+        // Every signature ever produced is over the one authorized transaction.
+        assert!(signed.iter().all(|s| recovered_sender(unsigned, s)[..] == *r.wallet.address.as_slice()));
+        let (v, coordinator) = disk.open();
+        let held = coordinator.bound_nonce(&slot).unwrap().unwrap();
+        assert_eq!(held.signature.as_ref(), signed.first(), "{stop:?}: one recorded signature");
+        for (i, l) in v.iter().enumerate() {
+            let expect = quorum.contains(&i);
+            assert_eq!(l.bound_nonce(&slot).unwrap().is_some(), expect, "{stop:?}: validator {i} claim");
+        }
+        log.push(format!("{stop:?}: signatures produced {}, recorded 1, candidate_digest {}", signed.len(), digest.to_hex()));
+    }
+    archive("recovery-boundaries.txt", &(log.join("\n") + "\n"));
+}

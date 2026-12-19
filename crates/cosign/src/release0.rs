@@ -1,0 +1,990 @@
+//! Release 0 (O02, 0xTheSingularity/uvm#2135): a validator executor signs an
+//! EVM transfer only for a finalized ETO reservation whose complete
+//! authorization it verified first. **Not audited; never use with real funds.**
+//!
+//! The pieces, in the order a validator uses them:
+//!
+//! 1. [`ReservationBinding`] (O02.01) is the versioned commitment ETO stores
+//!    with a reservation: identity root, wallet revision, mandate, signed
+//!    order, operation, predecessor effect, grant, executor and its epoch,
+//!    UTH mapping, native nonce slot and exact candidate digest.
+//! 2. [`AuthorizationBundle`] (O02.05) carries the eight records of one
+//!    finalized cut (order, authority, grant, epoch, invocation, nonce-slot
+//!    claim, candidate commitment, reservation). [`verify`] (O02.06) checks
+//!    them against a [`FinalizedCut`] the validator read from its own
+//!    finality source, then checks the binding against every record. Every
+//!    failure is a typed [`Refusal`] and nothing is written.
+//! 3. [`check_executor_candidate`] (O02.07) decodes the native bytes with
+//!    the pinned adapter, compares every authorized field, recomputes the
+//!    candidate digest and derives the signing payload locally.
+//! 4. [`ExecutorValidator::open`] (O02.09) runs 2 and 3, checks the roster,
+//!    records the digest-bound nonce claim in its ledger (O02.08), and only
+//!    then starts the backend session for the executor key. No user party
+//!    and no client round take part.
+//! 5. [`recover_session`] (O02.10) revalidates after a restart and reads the
+//!    ledger: a completed signature is returned, never signed again.
+//!    [`recover_reservation`] (O02.04) decides between waiting, recovering a
+//!    reservation and a fresh invocation after a lost acknowledgment.
+//!
+//! Every format here is a proposal: Protocol and OIC must approve the
+//! binding layout, the digests and the order signature before production
+//! (decisions recorded on the named constants).
+//!
+//! Verify: `cargo test --locked -p oic-cosign --test o02_release0`
+
+use crate::{reserved_intent, CosignAbort, CosignExpectation, CosignTarget, EtoHeights, Field, FinalizedReservation};
+use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
+use oic_canonical_encoding::{canonical_bytes, sha256};
+use oic_crypto_provider::*;
+use oic_domain_types::*;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Version byte of the only [`ReservationBinding`] layout this code reads.
+/// Proposal; Protocol and OIC approve it (decision O02-B).
+pub const BINDING_VERSION: u8 = 1;
+/// Domain of [`ReservationBinding::commitment`].
+pub const BINDING_DOMAIN: &str = "OIC/R0/RESERVATION-BINDING/v1";
+/// Domain of [`order_digest`]. The order is signed as this 32-byte
+/// prehash with the wallet's order key (decision O02-C, F01.02).
+pub const ORDER_DOMAIN: &str = "OIC/R0/ORDER/v1";
+/// Domain of [`candidate_digest`]: SHA-256 over the exact unsigned native
+/// bytes, the same on every chain (decision O02-D).
+pub const CANDIDATE_DOMAIN: &str = "OIC/R0/CANDIDATE/v1";
+/// Domain of a record digest inside a finalized cut.
+pub const RECORD_DOMAIN: &str = "OIC/R0/CUT-RECORD/v1";
+/// Domain of a finalized cut's state root.
+pub const CUT_DOMAIN: &str = "OIC/R0/FINALIZED-CUT/v1";
+
+fn domain_sha256(domain: &str, parts: &[&[u8]]) -> Hash32 {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(domain.len() as u32).to_be_bytes());
+    buf.extend_from_slice(domain.as_bytes());
+    for p in parts {
+        buf.extend_from_slice(p);
+    }
+    sha256(&buf)
+}
+
+/// `SHA256(u32be(len(ORDER_DOMAIN)) || ORDER_DOMAIN || order)`.
+pub fn order_digest(order: &[u8]) -> Hash32 {
+    domain_sha256(ORDER_DOMAIN, &[order])
+}
+
+/// `SHA256(u32be(len(CANDIDATE_DOMAIN)) || CANDIDATE_DOMAIN || native_unsigned_bytes)`.
+pub fn candidate_digest(candidate: &Candidate) -> Hash32 {
+    domain_sha256(CANDIDATE_DOMAIN, &[candidate.native_unsigned_bytes.as_slice()])
+}
+
+// ---------------------------------------------------------------------------
+// O02.01: the versioned reservation binding
+// ---------------------------------------------------------------------------
+
+/// What one reservation authorizes, as ETO commits it (O02.01,
+/// 0xTheSingularity/uvm#2337).
+///
+/// Encoding v1 ([`Self::encode`]), big-endian, `str` = `u16be(len) || utf8`,
+/// `bytes` = `u16be(len) || bytes`:
+///
+/// | # | Field | Encoding |
+/// |---|---|---|
+/// | 0 | version | `u8` = 1 |
+/// | 1 | `uih_root` | 32 |
+/// | 2 | `wallet` | 32 |
+/// | 3 | `wallet_revision` | `u64` |
+/// | 4 | `mandate` | 32 |
+/// | 5 | `signed_order_digest` | 32 |
+/// | 6 | `operation` | `str` |
+/// | 7 | `predecessor_effect` | 32 (zero: none) |
+/// | 8 | `grant` | 32 |
+/// | 9 | `executor` | `bytes` |
+/// | 10 | `executor_epoch` | `u64` |
+/// | 11 | `uth_mapping` | 32 |
+/// | 12 | `nonce_slot.network` | `str` |
+/// | 13 | `nonce_slot.account` | `str` |
+/// | 14 | `nonce_slot.nonce` | `u64` |
+/// | 15 | `candidate_digest` | 32 |
+///
+/// [`Self::decode`] refuses another version, a short or long record, an
+/// invalid identifier and an incomplete commitment (a zero hash anywhere but
+/// `predecessor_effect`, or an empty executor).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationBinding {
+    pub uih_root: Hash32,
+    pub wallet: RootId,
+    pub wallet_revision: u64,
+    pub mandate: Hash32,
+    pub signed_order_digest: Hash32,
+    pub operation: OperationFamilyId,
+    pub predecessor_effect: Hash32,
+    pub grant: Hash32,
+    pub executor: Bytes,
+    pub executor_epoch: u64,
+    pub uth_mapping: Hash32,
+    pub nonce_slot: NativeNonceSlot,
+    pub candidate_digest: Hash32,
+}
+
+impl ReservationBinding {
+    /// The v1 bytes. Fails only for a field longer than `u16::MAX` bytes,
+    /// which [`Self::decode`] could not read back.
+    pub fn encode(&self) -> OicResult<Vec<u8>> {
+        let mut out = vec![BINDING_VERSION];
+        let var = |out: &mut Vec<u8>, b: &[u8]| -> OicResult<()> {
+            let len = u16::try_from(b.len()).map_err(|_| OicError::invalid_request("binding field longer than 65535 bytes"))?;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(b);
+            Ok(())
+        };
+        out.extend_from_slice(&self.uih_root.0);
+        out.extend_from_slice(&self.wallet.0 .0);
+        out.extend_from_slice(&self.wallet_revision.to_be_bytes());
+        out.extend_from_slice(&self.mandate.0);
+        out.extend_from_slice(&self.signed_order_digest.0);
+        var(&mut out, self.operation.as_str().as_bytes())?;
+        out.extend_from_slice(&self.predecessor_effect.0);
+        out.extend_from_slice(&self.grant.0);
+        var(&mut out, self.executor.as_slice())?;
+        out.extend_from_slice(&self.executor_epoch.to_be_bytes());
+        out.extend_from_slice(&self.uth_mapping.0);
+        var(&mut out, self.nonce_slot.network.as_str().as_bytes())?;
+        var(&mut out, self.nonce_slot.account.as_bytes())?;
+        out.extend_from_slice(&self.nonce_slot.nonce.to_be_bytes());
+        out.extend_from_slice(&self.candidate_digest.0);
+        Ok(out)
+    }
+
+    /// Read v1 bytes. `UnsupportedCapability` for another version,
+    /// `InvalidRequest` for anything malformed or incomplete.
+    pub fn decode(bytes: &[u8]) -> OicResult<ReservationBinding> {
+        let mut r = Reader(bytes);
+        let version = r.take(1)?[0];
+        if version != BINDING_VERSION {
+            return Err(OicError::unsupported(format!("reservation binding version {version} is not supported")));
+        }
+        let id = |s: String, what: &str| OicError::invalid_request(format!("reservation binding {what} {s:?} is not a valid identifier"));
+        let binding = ReservationBinding {
+            uih_root: r.hash()?,
+            wallet: RootId(r.hash()?),
+            wallet_revision: r.u64()?,
+            mandate: r.hash()?,
+            signed_order_digest: r.hash()?,
+            operation: {
+                let s = r.str()?;
+                OperationFamilyId::new(s.clone()).ok_or_else(|| id(s, "operation"))?
+            },
+            predecessor_effect: r.hash()?,
+            grant: r.hash()?,
+            executor: Bytes(r.var()?.to_vec()),
+            executor_epoch: r.u64()?,
+            uth_mapping: r.hash()?,
+            nonce_slot: NativeNonceSlot {
+                network: {
+                    let s = r.str()?;
+                    NetworkId::new(s.clone()).ok_or_else(|| id(s, "network"))?
+                },
+                account: r.str()?,
+                nonce: r.u64()?,
+            },
+            candidate_digest: r.hash()?,
+        };
+        if !r.0.is_empty() {
+            return Err(OicError::invalid_request("reservation binding has trailing bytes"));
+        }
+        binding.complete()?;
+        Ok(binding)
+    }
+
+    fn complete(&self) -> OicResult<()> {
+        let zero = [
+            ("uih_root", self.uih_root),
+            ("wallet", self.wallet.0),
+            ("mandate", self.mandate),
+            ("signed_order_digest", self.signed_order_digest),
+            ("grant", self.grant),
+            ("uth_mapping", self.uth_mapping),
+            ("candidate_digest", self.candidate_digest),
+        ]
+        .into_iter()
+        .find(|(_, h)| *h == Hash32::ZERO);
+        if let Some((field, _)) = zero {
+            return Err(OicError::invalid_request(format!("reservation binding is incomplete: {field} is zero")));
+        }
+        if self.executor.as_slice().is_empty() || self.nonce_slot.account.is_empty() {
+            return Err(OicError::invalid_request("reservation binding is incomplete: no executor account"));
+        }
+        Ok(())
+    }
+
+    /// `SHA256(u32be(len(BINDING_DOMAIN)) || BINDING_DOMAIN || encode())`.
+    pub fn commitment(&self) -> OicResult<Hash32> {
+        Ok(domain_sha256(BINDING_DOMAIN, &[&self.encode()?]))
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> OicResult<&'a [u8]> {
+        if self.0.len() < n {
+            return Err(OicError::invalid_request("reservation binding is truncated"));
+        }
+        let (head, rest) = self.0.split_at(n);
+        self.0 = rest;
+        Ok(head)
+    }
+    fn hash(&mut self) -> OicResult<Hash32> {
+        Ok(Hash32(self.take(32)?.try_into().map_err(|_| OicError::internal("split"))?))
+    }
+    fn u64(&mut self) -> OicResult<u64> {
+        Ok(u64::from_be_bytes(self.take(8)?.try_into().map_err(|_| OicError::internal("split"))?))
+    }
+    fn var(&mut self) -> OicResult<&'a [u8]> {
+        let len = u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| OicError::internal("split"))?);
+        self.take(usize::from(len))
+    }
+    fn str(&mut self) -> OicResult<String> {
+        String::from_utf8(self.var()?.to_vec()).map_err(|_| OicError::invalid_request("reservation binding string is not UTF-8"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O02.05: the records of one finalized cut
+// ---------------------------------------------------------------------------
+
+/// The order the wallet owner signed once, offline afterwards.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedOrder {
+    pub wallet: RootId,
+    /// Canonical order bytes (F01.02 format).
+    pub order: Bytes,
+    /// The order key's signature over [`order_digest`]`(order)`.
+    pub signature: SignatureBytes,
+}
+
+/// The wallet's authority at one revision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorityRevision {
+    pub wallet: RootId,
+    pub revision: u64,
+    /// Key that signs orders at this revision.
+    pub order_key: PublicKey,
+    pub mandate: Hash32,
+    /// Set when this revision or an ancestor was revoked.
+    pub revoked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GrantStatus {
+    Open,
+    Revoked,
+    Settled,
+}
+
+/// The invocation grant naming the executor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub wallet: RootId,
+    pub grant: Hash32,
+    pub executor: Bytes,
+    pub status: GrantStatus,
+}
+
+/// The executor's current epoch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorEpoch {
+    pub executor: Bytes,
+    pub epoch: u64,
+}
+
+/// The validator invocation that admitted the reservation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvocationProof {
+    pub wallet: RootId,
+    pub mandate: Hash32,
+    /// [`ReservationBinding::commitment`] the invocation authorized.
+    pub binding: Hash32,
+    /// Consensus slot the invocation landed in: the reservation's height.
+    pub slot: u64,
+    pub payer: Bytes,
+}
+
+/// ETO's nonce-slot record for the operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NonceSlotClaim {
+    pub wallet: RootId,
+    pub slot: NativeNonceSlot,
+    pub operation: OperationFamilyId,
+}
+
+/// ETO's candidate commitment for the operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateCommitment {
+    pub wallet: RootId,
+    pub operation: OperationFamilyId,
+    pub digest: Hash32,
+}
+
+/// The reservation and its encoded binding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReservationRecord {
+    /// [`ReservationBinding::encode`] output.
+    pub binding: Bytes,
+    pub network: NetworkId,
+    pub asset: AssetKind,
+    pub recipient: Bytes,
+    pub amount: Amount,
+    pub fee_ceiling: Amount,
+    /// Height of the block that committed the reservation.
+    pub height: u64,
+    /// Validators refuse at this head height and later.
+    pub expiry_height: u64,
+    /// `false` once settled.
+    pub open: bool,
+}
+
+/// The eight record kinds of a cut, in state-root order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum RecordKind {
+    Order,
+    Authority,
+    Grant,
+    Epoch,
+    Invocation,
+    NonceClaim,
+    Candidate,
+    Reservation,
+}
+
+impl RecordKind {
+    pub const ALL: [RecordKind; 8] = [
+        RecordKind::Order,
+        RecordKind::Authority,
+        RecordKind::Grant,
+        RecordKind::Epoch,
+        RecordKind::Invocation,
+        RecordKind::NonceClaim,
+        RecordKind::Candidate,
+        RecordKind::Reservation,
+    ];
+    /// The byte that tags this kind in the state root.
+    pub fn tag(self) -> u8 {
+        self as u8 + 1
+    }
+}
+
+/// A record with the cut it was read from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamped<T> {
+    pub height: u64,
+    pub state_root: Hash32,
+    pub record: T,
+}
+
+/// A complete set of records, before sealing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Records {
+    pub order: SignedOrder,
+    pub authority: AuthorityRevision,
+    pub grant: Grant,
+    pub epoch: ExecutorEpoch,
+    pub invocation: InvocationProof,
+    pub nonce_claim: NonceSlotClaim,
+    pub candidate: CandidateCommitment,
+    pub reservation: ReservationRecord,
+}
+
+/// The records of one finalized cut, as a requester presents them. A
+/// missing record is `None`.
+///
+/// The state root is
+/// `SHA256(u32be(len(CUT_DOMAIN)) || CUT_DOMAIN || u64be(height) || (tag || record_digest)*8)`
+/// over [`RecordKind::ALL`], where `record_digest` is
+/// `SHA256(u32be(len(RECORD_DOMAIN)) || RECORD_DOMAIN || canonical CBOR of the record)`.
+/// It stands in for ETO's authenticated state commitment until O05 wires
+/// the production proof.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthorizationBundle {
+    pub height: u64,
+    pub state_root: Hash32,
+    pub order: Option<Stamped<SignedOrder>>,
+    pub authority: Option<Stamped<AuthorityRevision>>,
+    pub grant: Option<Stamped<Grant>>,
+    pub epoch: Option<Stamped<ExecutorEpoch>>,
+    pub invocation: Option<Stamped<InvocationProof>>,
+    pub nonce_claim: Option<Stamped<NonceSlotClaim>>,
+    pub candidate: Option<Stamped<CandidateCommitment>>,
+    pub reservation: Option<Stamped<ReservationRecord>>,
+}
+
+/// The digest of one record inside a cut.
+pub fn record_digest<T: Serialize>(record: &T) -> OicResult<Hash32> {
+    Ok(domain_sha256(RECORD_DOMAIN, &[&canonical_bytes(record)?]))
+}
+
+/// The state root of a cut at `height` holding records with these digests,
+/// in [`RecordKind::ALL`] order.
+pub fn cut_root(height: u64, digests: &[Hash32; 8]) -> Hash32 {
+    let mut parts: Vec<u8> = height.to_be_bytes().to_vec();
+    for (kind, d) in RecordKind::ALL.iter().zip(digests) {
+        parts.push(kind.tag());
+        parts.extend_from_slice(&d.0);
+    }
+    domain_sha256(CUT_DOMAIN, &[&parts])
+}
+
+impl Records {
+    /// Digests in [`RecordKind::ALL`] order.
+    pub fn digests(&self) -> OicResult<[Hash32; 8]> {
+        Ok([
+            record_digest(&self.order)?,
+            record_digest(&self.authority)?,
+            record_digest(&self.grant)?,
+            record_digest(&self.epoch)?,
+            record_digest(&self.invocation)?,
+            record_digest(&self.nonce_claim)?,
+            record_digest(&self.candidate)?,
+            record_digest(&self.reservation)?,
+        ])
+    }
+}
+
+impl AuthorizationBundle {
+    /// Seal `records` as the cut at `height` (what a finalized ETO state
+    /// read yields; fixtures and tests build bundles with it).
+    pub fn seal(height: u64, records: Records) -> OicResult<AuthorizationBundle> {
+        let state_root = cut_root(height, &records.digests()?);
+        fn st<T>(height: u64, state_root: Hash32, record: T) -> Option<Stamped<T>> {
+            Some(Stamped { height, state_root, record })
+        }
+        Ok(AuthorizationBundle {
+            height,
+            state_root,
+            order: st(height, state_root, records.order),
+            authority: st(height, state_root, records.authority),
+            grant: st(height, state_root, records.grant),
+            epoch: st(height, state_root, records.epoch),
+            invocation: st(height, state_root, records.invocation),
+            nonce_claim: st(height, state_root, records.nonce_claim),
+            candidate: st(height, state_root, records.candidate),
+            reservation: st(height, state_root, records.reservation),
+        })
+    }
+
+    /// The complete records, after checking each is present and stamped
+    /// with this bundle's cut.
+    fn records(&self) -> Result<Records, Refusal> {
+        fn need<T: Clone>(b: &AuthorizationBundle, kind: RecordKind, s: &Option<Stamped<T>>) -> Result<T, Refusal> {
+            let s = s.as_ref().ok_or(Refusal::Missing(kind))?;
+            if s.height != b.height || s.state_root != b.state_root {
+                return Err(Refusal::MixedSnapshot(kind));
+            }
+            Ok(s.record.clone())
+        }
+        Ok(Records {
+            order: need(self, RecordKind::Order, &self.order)?,
+            authority: need(self, RecordKind::Authority, &self.authority)?,
+            grant: need(self, RecordKind::Grant, &self.grant)?,
+            epoch: need(self, RecordKind::Epoch, &self.epoch)?,
+            invocation: need(self, RecordKind::Invocation, &self.invocation)?,
+            nonce_claim: need(self, RecordKind::NonceClaim, &self.nonce_claim)?,
+            candidate: need(self, RecordKind::Candidate, &self.candidate)?,
+            reservation: need(self, RecordKind::Reservation, &self.reservation)?,
+        })
+    }
+}
+
+/// The cut a validator trusts, read from its own finality source (never
+/// from the requester), with ETO's heights from the same read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizedCut {
+    pub height: u64,
+    pub state_root: Hash32,
+    pub durable: u64,
+    pub head: u64,
+}
+
+impl FinalizedCut {
+    pub fn heights(&self) -> EtoHeights {
+        EtoHeights { durable: self.durable, head: self.head }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O02.06: authorization before mutation
+// ---------------------------------------------------------------------------
+
+/// Why a Release 0 co-sign stopped. Every variant except [`Refusal::Claim`]
+/// and [`Refusal::Session`] is decided before any ledger write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Missing(RecordKind),
+    /// The record is stamped with another height or state root.
+    MixedSnapshot(RecordKind),
+    /// The records do not recompute the trusted state root, or the bundle
+    /// names another cut.
+    Unauthenticated,
+    NotFinal { height: u64, durable_height: u64 },
+    Expired { expiry_height: u64, head_height: u64 },
+    /// The reservation's binding is undecodable, unsupported or incomplete.
+    Binding(OicError),
+    /// A record belongs to another wallet.
+    WrongOwner(RecordKind),
+    OrderMismatch,
+    BadOrderSignature,
+    StaleRevision { bound: u64, current: u64 },
+    Revoked,
+    MandateMismatch,
+    GrantMismatch,
+    GrantNotOpen(GrantStatus),
+    ExecutorMismatch,
+    WrongEpoch { bound: u64, current: u64 },
+    InvocationMismatch,
+    SlotMismatch,
+    CandidateMismatch,
+    ReservationNotOpen,
+    /// The session's participants are not an enrolled quorum of the executor key.
+    Roster(String),
+    /// The candidate failed a field or adapter check.
+    Candidate(CosignAbort),
+    /// The ledger refused or failed the digest-bound claim.
+    Claim(OicError),
+    /// The backend refused or failed the session.
+    Session(OicError),
+}
+
+impl Refusal {
+    /// A stable code for refusal transcripts.
+    pub fn code(&self) -> String {
+        match self {
+            Refusal::Missing(k) => format!("missing:{k:?}"),
+            Refusal::MixedSnapshot(k) => format!("mixed-snapshot:{k:?}"),
+            Refusal::Unauthenticated => "unauthenticated".into(),
+            Refusal::NotFinal { .. } => "not-final".into(),
+            Refusal::Expired { .. } => "expired".into(),
+            Refusal::Binding(e) => format!("binding:{:?}", e.code),
+            Refusal::WrongOwner(k) => format!("wrong-owner:{k:?}"),
+            Refusal::OrderMismatch => "order-mismatch".into(),
+            Refusal::BadOrderSignature => "bad-order-signature".into(),
+            Refusal::StaleRevision { .. } => "stale-revision".into(),
+            Refusal::Revoked => "revoked".into(),
+            Refusal::MandateMismatch => "mandate-mismatch".into(),
+            Refusal::GrantMismatch => "grant-mismatch".into(),
+            Refusal::GrantNotOpen(s) => format!("grant-not-open:{s:?}"),
+            Refusal::ExecutorMismatch => "executor-mismatch".into(),
+            Refusal::WrongEpoch { .. } => "wrong-epoch".into(),
+            Refusal::InvocationMismatch => "invocation-mismatch".into(),
+            Refusal::SlotMismatch => "slot-mismatch".into(),
+            Refusal::CandidateMismatch => "candidate-mismatch".into(),
+            Refusal::ReservationNotOpen => "reservation-not-open".into(),
+            Refusal::Roster(_) => "roster".into(),
+            Refusal::Candidate(CosignAbort::Differs(f)) => format!("differs:{f:?}"),
+            Refusal::Candidate(_) => "candidate".into(),
+            Refusal::Claim(e) => format!("claim:{:?}", e.code),
+            Refusal::Session(e) => format!("session:{:?}", e.code),
+        }
+    }
+
+    /// Whether this was decided before the party wrote to its ledger.
+    pub fn before_ledger(&self) -> bool {
+        !matches!(self, Refusal::Claim(_) | Refusal::Session(_))
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "release 0 co-sign refused: {}", self.code())
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// A reservation whose complete authorization checked out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Authorization {
+    pub binding: ReservationBinding,
+    pub commitment: Hash32,
+    /// The reservation in the form [`crate::check_candidate`] uses.
+    pub reservation: FinalizedReservation,
+}
+
+/// Check `bundle` against the cut the validator trusts, then the binding
+/// against every record. `orders` verifies the order signature under the
+/// order key's scheme. Writes nothing.
+///
+/// Order: presence and one cut; authentication against `cut`; finality and
+/// expiry (`head >= expiry` refuses, so expiry exactly at the head height
+/// is refused); binding decode; ownership; authority (revoked, revision,
+/// mandate); order digest and signature; grant; executor epoch;
+/// invocation; nonce-slot claim; candidate commitment.
+pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut, orders: &dyn CryptoProvider) -> Result<Authorization, Refusal> {
+    let r = bundle.records()?;
+    if bundle.height != cut.height || bundle.state_root != cut.state_root {
+        return Err(Refusal::Unauthenticated);
+    }
+    let digests = r.digests().map_err(|_| Refusal::Unauthenticated)?;
+    if cut_root(bundle.height, &digests) != cut.state_root {
+        return Err(Refusal::Unauthenticated);
+    }
+    if cut.height > cut.durable {
+        return Err(Refusal::NotFinal { height: cut.height, durable_height: cut.durable });
+    }
+    let res = &r.reservation;
+    if res.height > cut.height {
+        return Err(Refusal::NotFinal { height: res.height, durable_height: cut.durable });
+    }
+    if cut.head >= res.expiry_height {
+        return Err(Refusal::Expired { expiry_height: res.expiry_height, head_height: cut.head });
+    }
+    if !res.open {
+        return Err(Refusal::ReservationNotOpen);
+    }
+    let b = ReservationBinding::decode(res.binding.as_slice()).map_err(Refusal::Binding)?;
+    let commitment = b.commitment().map_err(Refusal::Binding)?;
+    for (kind, owner) in [
+        (RecordKind::Order, r.order.wallet),
+        (RecordKind::Authority, r.authority.wallet),
+        (RecordKind::Grant, r.grant.wallet),
+        (RecordKind::Invocation, r.invocation.wallet),
+        (RecordKind::NonceClaim, r.nonce_claim.wallet),
+        (RecordKind::Candidate, r.candidate.wallet),
+    ] {
+        if owner != b.wallet {
+            return Err(Refusal::WrongOwner(kind));
+        }
+    }
+    let a = &r.authority;
+    if a.revoked {
+        return Err(Refusal::Revoked);
+    }
+    if a.revision != b.wallet_revision {
+        return Err(Refusal::StaleRevision { bound: b.wallet_revision, current: a.revision });
+    }
+    if a.mandate != b.mandate {
+        return Err(Refusal::MandateMismatch);
+    }
+    let digest = order_digest(r.order.order.as_slice());
+    if digest != b.signed_order_digest {
+        return Err(Refusal::OrderMismatch);
+    }
+    let payload = NativeSigningPayload {
+        payload_index: 0,
+        scheme_id: a.order_key.scheme,
+        message_or_digest: Bytes(digest.0.to_vec()),
+        required_key_id: KeyId::unchecked("oic-r0-order"),
+        native_signing_context: ORDER_DOMAIN.into(),
+    };
+    if r.order.signature.scheme != a.order_key.scheme || orders.verify_result(&a.order_key, &payload, &r.order.signature).is_err() {
+        return Err(Refusal::BadOrderSignature);
+    }
+    if r.grant.grant != b.grant || r.grant.executor != b.executor {
+        return Err(Refusal::GrantMismatch);
+    }
+    if r.grant.status != GrantStatus::Open {
+        return Err(Refusal::GrantNotOpen(r.grant.status));
+    }
+    if r.epoch.executor != b.executor {
+        return Err(Refusal::ExecutorMismatch);
+    }
+    if r.epoch.epoch != b.executor_epoch {
+        return Err(Refusal::WrongEpoch { bound: b.executor_epoch, current: r.epoch.epoch });
+    }
+    let inv = &r.invocation;
+    if inv.mandate != b.mandate || inv.binding != commitment || inv.slot != res.height {
+        return Err(Refusal::InvocationMismatch);
+    }
+    if r.nonce_claim.slot != b.nonce_slot || r.nonce_claim.operation != b.operation || res.network != b.nonce_slot.network {
+        return Err(Refusal::SlotMismatch);
+    }
+    if r.candidate.operation != b.operation || r.candidate.digest != b.candidate_digest {
+        return Err(Refusal::CandidateMismatch);
+    }
+    let reservation = FinalizedReservation {
+        expectation: CosignExpectation {
+            wallet: b.wallet,
+            operation: b.operation.clone(),
+            network: res.network.clone(),
+            asset: res.asset.clone(),
+            target: CosignTarget::Recipient(res.recipient.clone()),
+            amount: res.amount,
+            fee_ceiling: res.fee_ceiling,
+            nonce_slot: b.nonce_slot.clone(),
+            expiry_height: res.expiry_height,
+            reservation_height: res.height,
+        },
+        heights: cut.heights(),
+    };
+    Ok(Authorization { binding: b, commitment, reservation })
+}
+
+// ---------------------------------------------------------------------------
+// O02.07: the exact EVM (or any adapter's) signing payload
+// ---------------------------------------------------------------------------
+
+/// What a checked candidate lets the executor key sign.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorCandidate {
+    /// The one payload for the executor key, derived by the adapter.
+    pub payload: NativeSigningPayload,
+    /// The claim to record before the first share.
+    pub claim: BoundNonceClaim,
+}
+
+/// Check `candidate` against an [`Authorization`] for the executor key in
+/// `ctx` (O02.07, 0xTheSingularity/uvm#2343).
+///
+/// In order: the wallet in `ctx` is the bound executor and its key epoch is
+/// the bound epoch; the operation; the adapter decodes the native bytes
+/// (a candidate without bytes, only a digest, is refused here); network,
+/// asset, recipient, amount and worst-case fee; the adapter verifies the
+/// bytes against the exact reserved intent and re-derives the payload; the
+/// nonce slot the bytes spend; and last the candidate digest. Writes nothing.
+pub fn check_executor_candidate(
+    adapter: &dyn ChainAdapter,
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+    auth: &Authorization,
+) -> Result<ExecutorCandidate, Refusal> {
+    let b = &auth.binding;
+    let e = &auth.reservation.expectation;
+    let differs = |f: Field| Refusal::Candidate(CosignAbort::Differs(f));
+    if ctx.wallet.address != b.executor {
+        return Err(Refusal::ExecutorMismatch);
+    }
+    if ctx.key.key_epoch.0 != b.executor_epoch {
+        return Err(Refusal::WrongEpoch { bound: b.executor_epoch, current: ctx.key.key_epoch.0 });
+    }
+    if candidate.operation_family_id != b.operation {
+        return Err(differs(Field::Operation));
+    }
+    let decoded = adapter.decode_candidate(candidate, ctx).map_err(|err| Refusal::Candidate(CosignAbort::Adapter(err)))?;
+    if decoded.network_id() != &e.network {
+        return Err(differs(Field::Network));
+    }
+    if decoded.asset() != &e.asset {
+        return Err(differs(Field::Asset));
+    }
+    match &e.target {
+        CosignTarget::Recipient(r) if !decoded.is_cancellation() && decoded.recipient() == r => {}
+        _ => return Err(differs(Field::Target)),
+    }
+    if decoded.amount() != e.amount {
+        return Err(differs(Field::Amount));
+    }
+    if decoded.max_native_fee() > e.fee_ceiling {
+        return Err(differs(Field::FeeCeiling));
+    }
+    let intent = reserved_intent(candidate, ctx, e);
+    let verified = adapter
+        .verify_candidate(candidate, &AuthorizationTarget::Intent(&intent), ctx)
+        .map_err(|err| Refusal::Candidate(CosignAbort::Adapter(err)))?;
+    let payload = match verified.signing_payloads.iter().filter(|p| p.required_key_id == ctx.key.key_id).collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        _ => return Err(Refusal::Candidate(CosignAbort::Adapter(OicError::unsupported("the executor signs exactly one payload")))),
+    };
+    let slot = NativeNonceSlot::from_resources(&verified.claims.resources).map_err(|err| Refusal::Candidate(CosignAbort::Adapter(err)))?;
+    if slot != b.nonce_slot {
+        return Err(differs(Field::NonceSlot));
+    }
+    let digest = candidate_digest(candidate);
+    if digest != b.candidate_digest {
+        return Err(Refusal::CandidateMismatch);
+    }
+    Ok(ExecutorCandidate { payload, claim: BoundNonceClaim { slot, operation: b.operation.clone(), candidate_digest: digest } })
+}
+
+// ---------------------------------------------------------------------------
+// O02.09: the validator executor
+// ---------------------------------------------------------------------------
+
+/// What a coordinator asks one validator to sign for the executor.
+#[derive(Clone, Debug)]
+pub struct ExecutorRequest<'a> {
+    pub session_id: SigningSessionId,
+    pub bundle: &'a AuthorizationBundle,
+    pub candidate: &'a Candidate,
+    /// The validators taking part, in session order. No user party.
+    pub participants: Vec<ParticipantId>,
+}
+
+/// One validator of the executor key (O02.09, 0xTheSingularity/uvm#2345).
+pub struct ExecutorValidator<'a> {
+    pub provider: &'a dyn CryptoProvider,
+    /// Verifies order signatures (the wallet's order key scheme).
+    pub orders: &'a dyn CryptoProvider,
+    pub adapter: &'a dyn ChainAdapter,
+    pub ledger: &'a dyn OneTimeStateLedger,
+    pub generation: Epoch,
+    /// Each open session's reservation expiry, so `advance` re-checks it.
+    sessions: std::sync::Mutex<BTreeMap<SigningSessionId, u64>>,
+}
+
+impl<'a> ExecutorValidator<'a> {
+    pub fn new(
+        provider: &'a dyn CryptoProvider,
+        orders: &'a dyn CryptoProvider,
+        adapter: &'a dyn ChainAdapter,
+        ledger: &'a dyn OneTimeStateLedger,
+        generation: Epoch,
+    ) -> Self {
+        ExecutorValidator { provider, orders, adapter, ledger, generation, sessions: Default::default() }
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<SigningSessionId, u64>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Verify the bundle against `cut` (this validator's own read), check
+    /// the candidate and the roster, record the digest-bound claim, and only
+    /// then start the backend session for `ctx.key`. Returns its first step.
+    pub fn open(&self, request: &ExecutorRequest<'_>, cut: &FinalizedCut, ctx: &VerifyContext<'_>) -> Result<ProtocolStep, Refusal> {
+        let auth = verify(request.bundle, cut, self.orders)?;
+        let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &auth)?;
+        roster(ctx.key, &request.participants)?;
+        self.ledger.claim_bound_nonce(&checked.claim).map_err(Refusal::Claim)?;
+        let step = self
+            .provider
+            .start_signing_session(&request.session_id, &ctx.key.key_id, &checked.payload, &request.participants, self.ledger, self.generation)
+            .map_err(Refusal::Session)?;
+        self.sessions().insert(request.session_id.clone(), auth.reservation.expectation.expiry_height);
+        session_step(step)
+    }
+
+    /// Feed one peer message. `heights` is this validator's own fresh read:
+    /// once the head reaches the reservation's expiry the session is
+    /// aborted and no share leaves.
+    pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, heights: EtoHeights) -> Result<ProtocolStep, Refusal> {
+        let expiry = *self
+            .sessions()
+            .get(session_id)
+            .ok_or_else(|| Refusal::Session(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id}"))))?;
+        if heights.head >= expiry {
+            self.abort(session_id);
+            return Err(Refusal::Expired { expiry_height: expiry, head_height: heights.head });
+        }
+        let step = session_step(self.provider.advance_protocol(session_id, message, self.ledger).map_err(Refusal::Session)?)?;
+        if matches!(step, ProtocolStep::Share(_) | ProtocolStep::Complete(_)) {
+            self.sessions().remove(session_id);
+        }
+        Ok(step)
+    }
+
+    /// Stop a session that will not finish. The digest-bound claim stays.
+    pub fn abort(&self, session_id: &SigningSessionId) {
+        if self.sessions().remove(session_id).is_some() {
+            let _ = self.provider.abort_session(session_id, "abandoned by the executor driver");
+        }
+    }
+}
+
+/// The participants must be distinct enrolled validators of the executor
+/// key, number at least its threshold, and hold no user party. The backend
+/// refuses a session that does not include its own participant.
+fn roster(key: &KeyDescriptor, participants: &[ParticipantId]) -> Result<(), Refusal> {
+    let distinct: std::collections::BTreeSet<&ParticipantId> = participants.iter().collect();
+    if distinct.len() != participants.len() {
+        return Err(Refusal::Roster("a participant repeats".into()));
+    }
+    if let Some(p) = participants.iter().find(|p| is_user_participant(p) || !key.participants.contains(p)) {
+        return Err(Refusal::Roster(format!("{p} is not an enrolled validator of {}", key.key_id)));
+    }
+    if participants.len() < usize::from(key.threshold) {
+        return Err(Refusal::Roster(format!("{} participants are below the threshold {}", participants.len(), key.threshold)));
+    }
+    Ok(())
+}
+
+fn session_step(step: ProtocolStep) -> Result<ProtocolStep, Refusal> {
+    match step {
+        ProtocolStep::Aborted(reason) => Err(Refusal::Session(OicError::new(ErrorCode::Internal, reason))),
+        step => Ok(step),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// O02.10: recovery after an interruption
+// ---------------------------------------------------------------------------
+
+/// Where a restarted coordinator stands for one checked candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resume {
+    /// No claim at the slot in this ledger: start a session.
+    Fresh,
+    /// Claimed for exactly these bytes, no recorded result: the outcome is
+    /// uncertain. Run a session again for the same bytes only; the nonce is
+    /// never freed.
+    Claimed,
+    /// Completed before the interruption: return this signature, never sign again.
+    Completed(SignatureBytes),
+}
+
+/// Revalidate a request after a restart, then read the coordinator's
+/// ledger (O02.10, 0xTheSingularity/uvm#2346). Authorization is checked
+/// again first, so a revoked or expired reservation stops recovery even
+/// when a claim exists. A claim at the slot for other bytes or another
+/// operation is refused ([`Refusal::Claim`] with `ResourceConflict`).
+pub fn recover_session(
+    adapter: &dyn ChainAdapter,
+    orders: &dyn CryptoProvider,
+    ledger: &dyn OneTimeStateLedger,
+    bundle: &AuthorizationBundle,
+    cut: &FinalizedCut,
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+) -> Result<(ExecutorCandidate, Resume), Refusal> {
+    let auth = verify(bundle, cut, orders)?;
+    let checked = check_executor_candidate(adapter, candidate, ctx, &auth)?;
+    let resume = match ledger.bound_nonce(&checked.claim.slot).map_err(Refusal::Claim)? {
+        None => Resume::Fresh,
+        Some(held) if held.claim != checked.claim => {
+            return Err(Refusal::Claim(OicError::resource_conflict("the slot is bound to another operation or other bytes")))
+        }
+        Some(held) => held.signature.map_or(Resume::Claimed, Resume::Completed),
+    };
+    Ok((checked, resume))
+}
+
+// ---------------------------------------------------------------------------
+// O02.04: a lost invocation acknowledgment
+// ---------------------------------------------------------------------------
+
+/// What authenticated finalized evidence says about one operation's
+/// reservation, read by wallet and stable operation id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReservationLookup {
+    /// No evidence could be read.
+    Unavailable,
+    /// No reservation for the operation in any block through `through`.
+    Absent { through: u64 },
+    /// A reservation with this binding commitment is finalized.
+    Present { through: u64, commitment: Hash32 },
+}
+
+/// The recovery decision for an invocation whose reply never came.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReservationRecovery {
+    /// Evidence is missing or behind the target slot: submit nothing.
+    Wait,
+    /// The original reservation committed: reuse it, no second debit.
+    Recover,
+    /// Absence is proven through the target slot: one fresh invocation for
+    /// the same operation and candidate is permitted at a later slot.
+    FreshInvocation,
+    /// Another binding committed for the operation: stop.
+    Conflict,
+}
+
+/// Decide after a timeout on the invocation that targeted `target_slot`
+/// with binding `expected` (O02.04, 0xTheSingularity/uvm#2340). Stateless:
+/// a restarted driver that kept `(operation, expected, target_slot)` decides
+/// the same way. A duplicate-admission refusal from ETO is answered by
+/// looking the reservation up and calling this, never by another invocation.
+pub fn recover_reservation(target_slot: u64, expected: &Hash32, lookup: &ReservationLookup) -> ReservationRecovery {
+    match *lookup {
+        ReservationLookup::Present { commitment, .. } if commitment == *expected => ReservationRecovery::Recover,
+        ReservationLookup::Present { .. } => ReservationRecovery::Conflict,
+        ReservationLookup::Absent { through } if through >= target_slot => ReservationRecovery::FreshInvocation,
+        ReservationLookup::Absent { .. } | ReservationLookup::Unavailable => ReservationRecovery::Wait,
+    }
+}
