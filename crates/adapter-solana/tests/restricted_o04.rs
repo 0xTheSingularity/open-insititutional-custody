@@ -15,7 +15,7 @@ use oic_adapter_solana::restricted::outcome::*;
 use oic_adapter_solana::restricted::signers::*;
 use oic_adapter_solana::restricted::spot::*;
 use oic_adapter_solana::restricted::token_account::*;
-use oic_adapter_solana::restricted::{anchor_discriminator, Limits};
+use oic_adapter_solana::restricted::{anchor_discriminator, Limits, FIXTURE_LIMITS};
 use oic_adapter_solana::{compile_legacy_message, InstructionSpec};
 use oic_domain_types::*;
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ const HEAD_HASH: [u8; 32] = [0x44; 32];
 const NONCE_A: [u8; 32] = [0x55; 32];
 const NONCE_B: [u8; 32] = [0x56; 32];
 const NONCE_ACCOUNT: Pubkey = [0x33; 32];
-const LIMITS: Limits = Limits { max_compute_units: 400_000, max_priority_fee_lamports: 10_000 };
+const LIMITS: Limits = FIXTURE_LIMITS;
 
 fn kp(seed: u8) -> SigningKey {
     let mut b = [0x22u8; 32];
@@ -667,7 +667,7 @@ fn a_reattested_burn_with_any_changed_field_is_still_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// O04.06: exact spot swap (#2462)
+// O04.06: exact spot swap on every Raydium pool type (#2462, D42)
 // ---------------------------------------------------------------------------
 
 const SWAP_INPUT: u64 = 99_800_000;
@@ -680,23 +680,27 @@ struct SwapFx {
     observation: Pubkey,
 }
 
-fn swap_fx() -> SwapFx {
+/// A WSOL/USDC pool of `kind`: token 0 (AMM v4 coin) is wrapped SOL, token 1
+/// (pc) is USDC. The owner swaps 99,800,000 USDC for at least the floor.
+fn swap_fx(kind: RaydiumPoolKind) -> SwapFx {
     let owner = pk(3);
     let pool: Pubkey = [0xb0; 32];
     let (amm_config, observation) = ([0xb1; 32], [0xb2; 32]);
     let (usdc_vault, sol_vault) = ([0xb3; 32], [0xb4; 32]);
     let input = associated_token_address(&owner, &usdc(), &TOKEN_PROGRAM_ID).unwrap();
     let output = associated_token_address(&owner, &NATIVE_MINT, &TOKEN_PROGRAM_ID).unwrap();
+    let anchored = kind != RaydiumPoolKind::AmmV4;
     let mut e = ev();
     e.items.insert(
-        clmm_pool_key(&pool),
-        canon(&ClmmPoolEvidence {
-            amm_config: Bytes(amm_config.to_vec()),
+        raydium_pool_key(&pool),
+        canon(&RaydiumPoolEvidence {
+            kind,
+            amm_config: anchored.then(|| Bytes(amm_config.to_vec())),
             token_mint_0: Bytes(NATIVE_MINT.to_vec()),
             token_mint_1: Bytes(usdc().to_vec()),
             token_vault_0: Bytes(sol_vault.to_vec()),
             token_vault_1: Bytes(usdc_vault.to_vec()),
-            observation: Bytes(observation.to_vec()),
+            observation: anchored.then(|| Bytes(observation.to_vec())),
             slot: SLOT,
         }),
     );
@@ -704,7 +708,7 @@ fn swap_fx() -> SwapFx {
     e.items.insert(token_account_key(&output), canon(&token_account(NATIVE_MINT, owner, 0)));
     SwapFx {
         exp: SpotSwapExpectation {
-            venue: RAYDIUM_CLMM_SWAP_V2,
+            kind,
             owner,
             pool,
             input_mint: usdc(),
@@ -723,7 +727,7 @@ fn swap_fx() -> SwapFx {
     }
 }
 
-fn swap_data(amount: u64, floor: u64, price_limit: u128, base_input: bool) -> Vec<u8> {
+fn clmm_data(amount: u64, floor: u64, price_limit: u128, base_input: bool) -> Vec<u8> {
     let mut d = anchor_discriminator("swap_v2").to_vec();
     d.extend(amount.to_le_bytes());
     d.extend(floor.to_le_bytes());
@@ -732,17 +736,29 @@ fn swap_data(amount: u64, floor: u64, price_limit: u128, base_input: bool) -> Ve
     d
 }
 
-fn swap_ix(f: &SwapFx, input_vault: Pubkey, data: Vec<u8>) -> InstructionSpec {
+/// Exact-input swap data of `kind`, encoded independently from each program's source.
+fn swap_data(kind: RaydiumPoolKind, amount: u64, floor: u64) -> Vec<u8> {
+    let mut d = match kind {
+        RaydiumPoolKind::Clmm => return clmm_data(amount, floor, 0, true),
+        RaydiumPoolKind::Cpmm => anchor_discriminator("swap_base_input").to_vec(),
+        RaydiumPoolKind::AmmV4 => vec![16],
+    };
+    d.extend(amount.to_le_bytes());
+    d.extend(floor.to_le_bytes());
+    d
+}
+
+/// The swap instruction of `f`'s pool type, with `vault` in place of the input vault.
+fn swap_ix(f: &SwapFx, vault: Pubkey, data: Vec<u8>) -> InstructionSpec {
     let x = &f.exp;
-    spec(
-        RAYDIUM_CLMM_PROGRAM_ID,
-        &[
+    let accounts: Vec<(Pubkey, bool, bool)> = match x.kind {
+        RaydiumPoolKind::Clmm => vec![
             (x.owner, true, true),
             (f.amm_config, false, false),
             (x.pool, false, true),
             (x.input_token_account, false, true),
             (x.output_token_account, false, true),
-            (input_vault, false, true),
+            (x.input_vault, false, true),
             (x.output_vault, false, true),
             (f.observation, false, true),
             (TOKEN_PROGRAM_ID, false, false),
@@ -753,8 +769,36 @@ fn swap_ix(f: &SwapFx, input_vault: Pubkey, data: Vec<u8>) -> InstructionSpec {
             ([0xc1; 32], false, true),
             ([0xc2; 32], false, true),
         ],
-        data,
-    )
+        RaydiumPoolKind::Cpmm => vec![
+            (x.owner, true, false),
+            // GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL, mainnet CPMM authority.
+            (from_base58("GpMZbSM2GgvTKHJirzeGfMFoaZ8UR2X7F4v8vHTvxFbL").unwrap(), false, false),
+            (f.amm_config, false, false),
+            (x.pool, false, true),
+            (x.input_token_account, false, true),
+            (x.output_token_account, false, true),
+            (x.input_vault, false, true),
+            (x.output_vault, false, true),
+            (TOKEN_PROGRAM_ID, false, false),
+            (TOKEN_PROGRAM_ID, false, false),
+            (x.input_mint, false, false),
+            (x.output_mint, false, false),
+            (f.observation, false, true),
+        ],
+        RaydiumPoolKind::AmmV4 => vec![
+            (TOKEN_PROGRAM_ID, false, false),
+            (x.pool, false, true),
+            // 5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1, mainnet AMM v4 authority.
+            (from_base58("5Q544fKrFoe6tsEbD7S8EmxGTJYAKtTVhAW5Q5pge4j1").unwrap(), false, false),
+            (x.output_vault, false, true), // coin vault: wrapped SOL
+            (x.input_vault, false, true),  // pc vault: USDC
+            (x.input_token_account, false, true),
+            (x.output_token_account, false, true),
+            (x.owner, true, false),
+        ],
+    };
+    let accounts: Vec<_> = accounts.into_iter().map(|(k, s, w)| (if k == x.input_vault { vault } else { k }, s, w)).collect();
+    spec(x.kind.program_id(), &accounts, data)
 }
 
 fn owner_policy() -> SignerPolicy {
@@ -767,57 +811,130 @@ fn swap_message(f: &SwapFx, extra: Vec<InstructionSpec>, vault: Pubkey, data: Ve
     compile(pk(3), &specs, HEAD_HASH)
 }
 
+fn good_swap(f: &SwapFx) -> Vec<u8> {
+    swap_message(f, vec![], f.exp.input_vault, swap_data(f.exp.kind, SWAP_INPUT, SWAP_FLOOR))
+}
+
+fn verify_swap(f: &SwapFx, bytes: &[u8]) -> OicResult<VerifiedSwap> {
+    verify_spot_swap(bytes, &f.exp, &owner_policy(), &LIMITS, &f.evidence)
+}
+
 #[test]
-fn the_fixture_swap_of_99_800_000_usdc_passes_with_its_floor() {
-    let f = swap_fx();
-    let bytes = swap_message(&f, vec![], f.exp.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR, 0, true));
-    let v = verify_spot_swap(&bytes, &f.exp, &owner_policy(), &LIMITS, &f.evidence).unwrap();
-    assert_eq!((v.exact_input, v.minimum_output, v.venue_version), (SWAP_INPUT, SWAP_FLOOR, "raydium-clmm/swap_v2"));
-    assert_eq!(v.tick_arrays, [[0xc1; 32], [0xc2; 32]]);
-    // A higher floor than signed is allowed; it only protects the owner more.
-    verify_spot_swap(&swap_message(&f, vec![], f.exp.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR + 1, 0, true)), &f.exp, &owner_policy(), &LIMITS, &f.evidence).unwrap();
+fn every_raydium_pool_type_passes_the_fixture_swap_of_99_800_000_usdc() {
+    let versions = ["raydium-clmm/swap_v2", "raydium-cpmm/swap_base_input", "raydium-amm-v4/swap_base_in_v2"];
+    for (kind, version) in RaydiumPoolKind::ALL.into_iter().zip(versions) {
+        let f = swap_fx(kind);
+        let v = verify_swap(&f, &good_swap(&f)).unwrap_or_else(|e| panic!("{kind:?}: {e:?}"));
+        assert_eq!((v.exact_input, v.minimum_output, v.venue_version), (SWAP_INPUT, SWAP_FLOOR, version));
+        let ticks: &[Pubkey] = if kind == RaydiumPoolKind::Clmm { &[[0xc1; 32], [0xc2; 32]] } else { &[] };
+        assert_eq!(v.tick_arrays, ticks);
+        // A higher floor than signed is allowed; it only protects the owner more.
+        verify_swap(&f, &swap_message(&f, vec![], f.exp.input_vault, swap_data(kind, SWAP_INPUT, SWAP_FLOOR + 1))).unwrap();
+    }
     // Executed deltas: exactly the input left, at least the floor arrived.
+    let f = swap_fx(RaydiumPoolKind::Cpmm);
     assert_eq!(reconcile_swap(&f.exp, SWAP_INPUT, 0, 0, SWAP_FLOOR).unwrap(), SwapDeltas { spent: SWAP_INPUT, received: SWAP_FLOOR });
     assert!(reconcile_swap(&f.exp, SWAP_INPUT + 1, 0, 0, SWAP_FLOOR).is_err());
     assert!(reconcile_swap(&f.exp, SWAP_INPUT, 0, 0, SWAP_FLOOR - 1).is_err());
 }
 
 #[test]
-fn changed_input_floor_vault_extra_instruction_or_unwrap_is_refused() {
-    let f = swap_fx();
-    let ok = |d| swap_data(d, SWAP_FLOOR, 0, true);
-    let x = &f.exp;
-    let transfer = spec(TOKEN_PROGRAM_ID, &[(x.input_token_account, false, true), (usdc(), false, false), ([0x99; 32], false, true), (x.owner, true, false)], transfer_checked_data(1, 6));
-    let unwrap = spec(TOKEN_PROGRAM_ID, &[(x.output_token_account, false, true), (x.owner, false, true), (x.owner, true, false)], vec![9]);
-    let cases = vec![
-        (swap_message(&f, vec![], x.input_vault, ok(SWAP_INPUT + 1)), ErrorCode::UnverifiableTransaction),
-        (swap_message(&f, vec![], x.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR - 1, 0, true)), ErrorCode::UnverifiableTransaction),
-        (swap_message(&f, vec![], x.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR, 1, true)), ErrorCode::UnverifiableTransaction),
-        (swap_message(&f, vec![], x.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR, 0, false)), ErrorCode::UnverifiableTransaction),
-        (swap_message(&f, vec![], [0xb5; 32], ok(SWAP_INPUT)), ErrorCode::UnverifiableTransaction),
-        (swap_message(&f, vec![transfer], x.input_vault, ok(SWAP_INPUT)), ErrorCode::UnsupportedCapability),
-        (swap_message(&f, vec![unwrap], x.input_vault, ok(SWAP_INPUT)), ErrorCode::UnsupportedCapability),
-    ];
-    for (bytes, want) in cases {
-        assert_eq!(code(verify_spot_swap(&bytes, x, &owner_policy(), &LIMITS, &f.evidence)), want);
+fn on_every_pool_type_changed_input_floor_vault_extra_instruction_or_unwrap_is_refused() {
+    for kind in RaydiumPoolKind::ALL {
+        let f = swap_fx(kind);
+        let x = &f.exp;
+        let transfer = spec(TOKEN_PROGRAM_ID, &[(x.input_token_account, false, true), (usdc(), false, false), ([0x99; 32], false, true), (x.owner, true, false)], transfer_checked_data(1, 6));
+        let unwrap = spec(TOKEN_PROGRAM_ID, &[(x.output_token_account, false, true), (x.owner, false, true), (x.owner, true, false)], vec![9]);
+        let ok = || swap_data(kind, SWAP_INPUT, SWAP_FLOOR);
+        let cases = vec![
+            ("input + 1", swap_message(&f, vec![], x.input_vault, swap_data(kind, SWAP_INPUT + 1, SWAP_FLOOR)), ErrorCode::UnverifiableTransaction),
+            ("floor - 1", swap_message(&f, vec![], x.input_vault, swap_data(kind, SWAP_INPUT, SWAP_FLOOR - 1)), ErrorCode::UnverifiableTransaction),
+            ("wrong vault", swap_message(&f, vec![], [0xb5; 32], ok()), ErrorCode::UnverifiableTransaction),
+            ("appended transfer", swap_message(&f, vec![transfer], x.input_vault, ok()), ErrorCode::UnsupportedCapability),
+            ("unwrap", swap_message(&f, vec![unwrap], x.input_vault, ok()), ErrorCode::UnsupportedCapability),
+        ];
+        for (what, bytes, want) in cases {
+            assert_eq!(code(verify_swap(&f, &bytes)), want, "{kind:?}: {what}");
+        }
     }
 }
 
 #[test]
-fn a_stale_quote_or_mixed_root_pool_evidence_is_refused() {
-    let bytes = |f: &SwapFx| swap_message(f, vec![], f.exp.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR, 0, true));
-    let mut f = swap_fx();
-    f.exp.deadline_block_height = 899;
-    assert_eq!(code(verify_spot_swap(&bytes(&f), &f.exp, &owner_policy(), &LIMITS, &f.evidence)), ErrorCode::StaleEvidence);
-    let mut f = swap_fx();
-    let key = clmm_pool_key(&f.exp.pool);
-    let mut pool: ClmmPoolEvidence = oic_canonical_encoding::from_canonical_bytes(f.evidence.items[&key].as_slice()).unwrap();
-    pool.slot = SLOT - 1;
-    f.evidence.items.insert(key, canon(&pool));
-    assert_eq!(code(verify_spot_swap(&bytes(&f), &f.exp, &owner_policy(), &LIMITS, &f.evidence)), ErrorCode::StaleEvidence);
-    let mut f = swap_fx();
-    f.evidence.items.insert(token_account_key(&f.exp.input_token_account), canon(&token_account(usdc(), pk(3), SWAP_INPUT - 1)));
-    assert_eq!(code(verify_spot_swap(&bytes(&f), &f.exp, &owner_policy(), &LIMITS, &f.evidence)), ErrorCode::BudgetExceeded);
+fn on_every_pool_type_a_stale_quote_mixed_root_or_short_input_is_refused() {
+    for kind in RaydiumPoolKind::ALL {
+        let mut f = swap_fx(kind);
+        f.exp.deadline_block_height = 899;
+        assert_eq!(code(verify_swap(&f, &good_swap(&f))), ErrorCode::StaleEvidence, "{kind:?}: deadline");
+        let mut f = swap_fx(kind);
+        let key = raydium_pool_key(&f.exp.pool);
+        let mut pool: RaydiumPoolEvidence = oic_canonical_encoding::from_canonical_bytes(f.evidence.items[&key].as_slice()).unwrap();
+        pool.slot = SLOT - 1;
+        f.evidence.items.insert(key, canon(&pool));
+        assert_eq!(code(verify_swap(&f, &good_swap(&f))), ErrorCode::StaleEvidence, "{kind:?}: mixed root");
+        let mut f = swap_fx(kind);
+        f.evidence.items.insert(token_account_key(&f.exp.input_token_account), canon(&token_account(usdc(), pk(3), SWAP_INPUT - 1)));
+        assert_eq!(code(verify_swap(&f, &good_swap(&f))), ErrorCode::BudgetExceeded, "{kind:?}: short input");
+    }
+}
+
+#[test]
+fn on_every_pool_type_a_writable_escalation_of_a_read_only_account_is_refused() {
+    // CLMM amm_config, CPMM authority, AMM v4 authority.
+    for (kind, pos) in [(RaydiumPoolKind::Clmm, 1), (RaydiumPoolKind::Cpmm, 1), (RaydiumPoolKind::AmmV4, 2)] {
+        let f = swap_fx(kind);
+        let mut ix = swap_ix(&f, f.exp.input_vault, swap_data(kind, SWAP_INPUT, SWAP_FLOOR));
+        ix.accounts[pos].2 = true;
+        let bytes = compile(pk(3), &[cu(300_000), ix], HEAD_HASH);
+        assert_eq!(code(verify_swap(&f, &bytes)), ErrorCode::UnverifiableTransaction, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_pool_of_another_type_or_another_program_is_refused() {
+    for kind in RaydiumPoolKind::ALL {
+        for other in RaydiumPoolKind::ALL.into_iter().filter(|o| *o != kind) {
+            // Evidence says the pool is `other`; the message and expectation say `kind`.
+            let mut f = swap_fx(kind);
+            let key = raydium_pool_key(&f.exp.pool);
+            let mut pool: RaydiumPoolEvidence = oic_canonical_encoding::from_canonical_bytes(f.evidence.items[&key].as_slice()).unwrap();
+            pool.kind = other;
+            f.evidence.items.insert(key, canon(&pool));
+            assert_eq!(code(verify_swap(&f, &good_swap(&f))), ErrorCode::UnverifiableTransaction, "{kind:?} evidence {other:?}");
+            // A well-formed swap of `other` offered against an expectation of `kind`.
+            let f = swap_fx(kind);
+            assert_eq!(code(verify_swap(&f, &good_swap(&swap_fx(other)))), ErrorCode::UnsupportedCapability, "{kind:?} message {other:?}");
+        }
+    }
+}
+
+#[test]
+fn pool_specific_partial_fill_exact_output_and_authority_substitutions_are_refused() {
+    let refuse = |kind, data: Vec<u8>, want| {
+        let f = swap_fx(kind);
+        assert_eq!(code(verify_swap(&f, &swap_message(&f, vec![], f.exp.input_vault, data))), want, "{kind:?}");
+    };
+    // CLMM: a price limit (partial fill) and an exact-output swap.
+    refuse(RaydiumPoolKind::Clmm, clmm_data(SWAP_INPUT, SWAP_FLOOR, 1, true), ErrorCode::UnverifiableTransaction);
+    refuse(RaydiumPoolKind::Clmm, clmm_data(SWAP_INPUT, SWAP_FLOOR, 0, false), ErrorCode::UnverifiableTransaction);
+    // CPMM: swap_base_output.
+    let mut out = anchor_discriminator("swap_base_output").to_vec();
+    out.extend(SWAP_INPUT.to_le_bytes());
+    out.extend(SWAP_FLOOR.to_le_bytes());
+    refuse(RaydiumPoolKind::Cpmm, out, ErrorCode::UnverifiableTransaction);
+    // AMM v4: order-book SwapBaseIn (tag 9), SwapBaseOutV2 (tag 17), trailing data.
+    let tagged = |tag: u8| [vec![tag], SWAP_INPUT.to_le_bytes().to_vec(), SWAP_FLOOR.to_le_bytes().to_vec()].concat();
+    refuse(RaydiumPoolKind::AmmV4, tagged(9), ErrorCode::UnsupportedCapability);
+    refuse(RaydiumPoolKind::AmmV4, tagged(17), ErrorCode::UnverifiableTransaction);
+    refuse(RaydiumPoolKind::AmmV4, [tagged(16), vec![0]].concat(), ErrorCode::UnverifiableTransaction);
+
+    // A substituted vault authority (CPMM, AMM v4) or a Token-2022 input or output program (CPMM).
+    for (kind, pos, key) in [(RaydiumPoolKind::Cpmm, 1, [0x9a; 32]), (RaydiumPoolKind::AmmV4, 2, [0x9a; 32]), (RaydiumPoolKind::Cpmm, 8, TOKEN_2022_PROGRAM_ID), (RaydiumPoolKind::Cpmm, 9, TOKEN_2022_PROGRAM_ID)] {
+        let f = swap_fx(kind);
+        let mut ix = swap_ix(&f, f.exp.input_vault, swap_data(kind, SWAP_INPUT, SWAP_FLOOR));
+        ix.accounts[pos].0 = key;
+        let bytes = compile(pk(3), &[cu(300_000), ix], HEAD_HASH);
+        assert_eq!(code(verify_swap(&f, &bytes)), ErrorCode::UnverifiableTransaction, "{kind:?} position {pos}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,11 +1201,3 @@ fn contradictory_failure_evidence_is_refused() {
     assert!(reconcile_nonce_attempt(&attempt, &failed, &balances(1_000_000, 500), &balances(995_000, 499)).is_err());
 }
 
-#[test]
-fn a_writable_escalation_of_a_read_only_swap_account_is_refused() {
-    let f = swap_fx();
-    let mut ix = swap_ix(&f, f.exp.input_vault, swap_data(SWAP_INPUT, SWAP_FLOOR, 0, true));
-    ix.accounts[1].2 = true; // amm_config made writable
-    let bytes = compile(pk(3), &[cu(300_000), ix], HEAD_HASH);
-    assert_eq!(code(verify_spot_swap(&bytes, &f.exp, &owner_policy(), &LIMITS, &f.evidence)), ErrorCode::UnverifiableTransaction);
-}

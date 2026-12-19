@@ -177,7 +177,7 @@ SDK's `Message::new` output.
 
 `src/restricted/` holds offline verifiers for release 0's order actions
 (0xTheSingularity/uvm#2147): reserved durable nonce and signer roles, token
-account creation, CCTP v2 receive, spot swap, source lock with payout or
+account creation, CCTP v2 receive, Raydium spot swap (CLMM, CPMM, AMM v4), source lock with payout or
 refund, and failed-nonce outcome. The module docs list each check; the venue,
 CCTP and lock interfaces need OIC maintainer approval before use. Run
 `cargo test -p oic-adapter-solana --test restricted_o04`.

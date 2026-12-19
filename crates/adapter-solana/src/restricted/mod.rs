@@ -15,13 +15,13 @@
 //! | [`signers`] | O04.01 to O04.03 | reserved durable nonce, exact signer roles, privileges, packet and compute limits, one signature per role |
 //! | [`token_account`] | O04.04 | one authorized associated token account creation and its rent |
 //! | [`cctp`] | O04.05 | a CCTP v2 `receive_message` against the attested burn, destination and relay payer |
-//! | [`spot`] | O04.06 | one exact-input venue swap against pool, vaults, mints and the output floor |
+//! | [`spot`] | O04.06 | one exact-input swap on a Raydium CLMM, CPMM or AMM v4 pool against pool, vaults, mints and the output floor |
 //! | [`lock`] | O04.07, O04.08 | one exclusive source lock per principal and one payout or refund per claim |
 //! | [`outcome`] | O04.10 | rooted evidence of a durable-nonce attempt: filled, failed with the nonce consumed, or unknown |
 //!
 //! Every verifier is pure: no I/O and no clock. Chain state arrives as
 //! [`EvidenceBundle`] items, as in the crate root. Legacy and v0 messages
-//! are accepted; a v0 message's lookup tables are resolved from evidence
+//! are accepted (decision D44); a v0 message's lookup tables are resolved from evidence
 //! ([`crate::resolve_accounts`]) and every resolved account is checked by
 //! position like a static one. Signers and programs are always static.
 //!
@@ -47,9 +47,8 @@ use sha2::{Digest, Sha256};
 
 pub use signers::{NonceReservation, SignerPlan, SignerPolicy, SignerRole};
 
-/// Compute and fee limits an approved restricted profile allows. Compute
-/// budgets stay pending K03's measurements; until then each profile passes
-/// its own fixture values.
+/// Compute and fee limits an approved restricted profile allows. Start
+/// from [`FIXTURE_LIMITS`] until K03's measurements replace it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// Highest `SetComputeUnitLimit` accepted. The message must set one.
@@ -57,6 +56,10 @@ pub struct Limits {
     /// Highest priority fee in lamports: `ceil(limit * price / 1e6)`.
     pub max_priority_fee_lamports: u64,
 }
+
+/// Approved default caps (decisions D12, D43): 400,000 compute units and a
+/// 10,000-lamport priority fee, until R03 and K03 measurements replace them.
+pub const FIXTURE_LIMITS: Limits = Limits { max_compute_units: 400_000, max_priority_fee_lamports: 10_000 };
 
 /// What a restricted message spends besides its effect.
 #[derive(Clone, Debug, PartialEq, Eq)]
