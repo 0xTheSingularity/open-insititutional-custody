@@ -2,22 +2,26 @@
 //! 0xTheSingularity/uvm#2451-#2454, #2456; decisions D47, D75).
 //!
 //! K02's funded order account (uvm `contracts/evm/src/OrderAccount.sol` at
-//! `a9eff9757`, provisional) takes one of three typed calls per order, each
-//! with a desk-signed EIP-712 mandate:
+//! `4a5332209`, provisional) takes one of three typed calls per order. Each
+//! carries the owner-signed EIP-712 [`ExecutorOrder`] (D97), the same type
+//! OIC's `oic_cosign::release0::ExecutorOrder` signs, and the mandate the
+//! order's `mandate` field names by its EIP-712 digest:
 //!
 //! ```text
-//! executeSwap(Mandate m, bytes signature, uint256 fee, bytes call)    0x166693d4
-//! executeBurn(BurnMandate m, bytes signature)                         0xbe7466a9
-//! executeDeposit(DepositMandate m, bytes signature, bytes data)       0xdea3d6c6
+//! executeSwap(ExecutorOrder o, Mandate m, bytes sig, uint256 fee, bytes call)   0x389404b2
+//! executeBurn(ExecutorOrder o, BurnMandate m, bytes sig)                        0x438420c0
+//! executeDeposit(ExecutorOrder o, DepositMandate m, bytes sig, bytes data)      0x2cf00e62
 //! ```
 //!
-//! Every mandate is a static tuple encoded inline. For a swap the executor
+//! `sig` is the owner's signature over [`ExecutorOrder::digest`]; the
+//! mandate itself is no longer signed. The order is dynamic (behind an
+//! offset); every mandate is a static tuple encoded inline after it. For a swap the executor
 //! supplies the venue call, which must equal [`venue_call`] byte for byte
 //! for one of four venue kinds ([`KIND_SWAP_ROUTER`] to [`KIND_AERODROME`]).
 //! For a burn and a deposit the account builds the `depositForBurn` and
 //! `depositTransaction` calls itself ([`burn_call`], [`deposit_call`]).
-//! This module decodes each call strictly, rebuilds the mandate digests and
-//! recovers their signer. [`crate::spot::verify_spot_action`] and
+//! This module decodes each call strictly, rebuilds the order and mandate
+//! digests and recovers the order's signer. [`crate::spot::verify_spot_action`] and
 //! [`crate::spot::fallback::verify_k02_deposit`] compare the decoded fields
 //! with the reservation.
 
@@ -29,12 +33,23 @@ use crate::address::{keccak256, Address};
 use crate::tx::RawSignature;
 use oic_domain_types::{OicError, OicResult};
 
-/// `executeSwap(Mandate,bytes,uint256,bytes)`.
-pub const SELECTOR_EXECUTE_SWAP: [u8; 4] = [0x16, 0x66, 0x93, 0xd4];
-/// `executeBurn(BurnMandate,bytes)`.
-pub const SELECTOR_EXECUTE_BURN: [u8; 4] = [0xbe, 0x74, 0x66, 0xa9];
-/// `executeDeposit(DepositMandate,bytes,bytes)`.
-pub const SELECTOR_EXECUTE_DEPOSIT: [u8; 4] = [0xde, 0xa3, 0xd6, 0xc6];
+/// `executeSwap(ExecutorOrder,Mandate,bytes,uint256,bytes)`.
+pub const SELECTOR_EXECUTE_SWAP: [u8; 4] = [0x38, 0x94, 0x04, 0xb2];
+/// `executeBurn(ExecutorOrder,BurnMandate,bytes)`.
+pub const SELECTOR_EXECUTE_BURN: [u8; 4] = [0x43, 0x84, 0x20, 0xc0];
+/// `executeDeposit(ExecutorOrder,DepositMandate,bytes,bytes)`.
+pub const SELECTOR_EXECUTE_DEPOSIT: [u8; 4] = [0x2c, 0xf0, 0x0e, 0x62];
+/// The EIP-712 type string of `OrderAccount.ExecutorOrder`, with its
+/// referenced type appended (equals `oic_cosign::release0::ORDER_TYPE`).
+pub const EXECUTOR_ORDER_TYPE: &str = "ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+/// The EIP-712 type string of `OrderAccount.ExecutorAction`.
+pub const EXECUTOR_ACTION_TYPE: &str = "ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+/// EIP-712 domain name of the order; the domain has no chain id or
+/// verifying contract, because one order spans every chain.
+pub const ORDER_DOMAIN_NAME: &str = "UVM Executor Order";
+/// EIP-712 domain version of the order.
+pub const ORDER_DOMAIN_VERSION: &str = "0-provisional";
+const ORDER_DOMAIN_TYPE: &str = "EIP712Domain(string name,string version)";
 /// The EIP-712 type string of `OrderAccount.Mandate`.
 pub const MANDATE_TYPE: &str = "Mandate(uint256 network,address account,uint64 grantId,bytes32 entitlement,bytes32 branch,uint64 orderNonce,uint8 venueKind,bytes32 mappingDigest,address router,address spender,address pool,address tokenIn,address tokenOut,uint24 fee,address recipient,uint256 maxIn,uint256 maxFee,address feeRecipient,uint256 minOut,uint256 netMinOut,uint256 maxOutsideCost,uint64 deadline)";
 /// The EIP-712 type string of `OrderAccount.BurnMandate`.
@@ -86,6 +101,122 @@ pub fn family_kind(family: RouterFamily) -> Option<u8> {
         RouterFamily::AerodromeRouter => Some(KIND_AERODROME),
         RouterFamily::UniswapV2Router02 => None,
     }
+}
+
+/// One action of an [`ExecutorOrder`], as `OrderAccount.ExecutorAction`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorAction {
+    /// `role`: 0 invocation, 1 EVM, 2 Solana.
+    pub role: u8,
+    /// `executor`: the executor's enrollment digest.
+    pub executor: [u8; 32],
+    /// `payloadDigest`.
+    pub payload_digest: [u8; 32],
+    /// `nonceSlot`: the hashed native nonce slot, zero for none.
+    pub nonce_slot: [u8; 32],
+}
+
+impl ExecutorAction {
+    fn tokens(&self) -> Tok {
+        Tok::Tuple(vec![Tok::Word(u(u64::from(self.role))), Tok::Word(self.executor), Tok::Word(self.payload_digest), Tok::Word(self.nonce_slot)])
+    }
+
+    /// `keccak256(abi.encode(EXECUTOR_ACTION_TYPEHASH, a))`.
+    pub fn struct_hash(&self) -> [u8; 32] {
+        struct_hash(EXECUTOR_ACTION_TYPE, &[u(u64::from(self.role)), self.executor, self.payload_digest, self.nonce_slot])
+    }
+}
+
+/// The one order the owner signs (D97), as `OrderAccount.ExecutorOrder`.
+/// The account checks the owner's signature over [`Self::digest`] and that
+/// `mandate` is the executed mandate's digest; it does not read the rest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorOrder {
+    /// `operation`.
+    pub operation: String,
+    /// `wallet`.
+    pub wallet: [u8; 32],
+    /// `walletRevision`.
+    pub wallet_revision: u64,
+    /// `mandate`: the EIP-712 digest of the executed mandate.
+    pub mandate: [u8; 32],
+    /// `uihRoot`: the order id.
+    pub uih_root: [u8; 32],
+    /// `grantId`.
+    pub grant_id: String,
+    /// `actionExpiryHeight`.
+    pub action_expiry_height: u64,
+    /// `actions`.
+    pub actions: Vec<ExecutorAction>,
+}
+
+impl ExecutorOrder {
+    fn tokens(&self) -> Tok {
+        Tok::Tuple(vec![
+            Tok::Bytes(self.operation.as_bytes().to_vec()),
+            Tok::Word(self.wallet),
+            Tok::Word(u(self.wallet_revision)),
+            Tok::Word(self.mandate),
+            Tok::Word(self.uih_root),
+            Tok::Bytes(self.grant_id.as_bytes().to_vec()),
+            Tok::Word(u(self.action_expiry_height)),
+            Tok::Array(self.actions.iter().map(ExecutorAction::tokens).collect()),
+        ])
+    }
+
+    /// The order behind head word 0 of `a`.
+    fn read(a: &Args<'_>) -> OicResult<Self> {
+        let o = a.tail(0)?;
+        let text = |i: usize, what: &str| -> OicResult<String> { String::from_utf8(o.bytes(i)?.to_vec()).map_err(|_| OicError::unverifiable(format!("order {what} is not UTF-8"))) };
+        let (n, items) = o.array(7)?;
+        let actions = (0..n)
+            .map(|i| -> OicResult<ExecutorAction> {
+                Ok(ExecutorAction { role: u8::try_from(items.uint_bits(4 * i, 8)?).expect("8 bits"), executor: *items.word(4 * i + 1)?, payload_digest: *items.word(4 * i + 2)?, nonce_slot: *items.word(4 * i + 3)? })
+            })
+            .collect::<OicResult<_>>()?;
+        Ok(ExecutorOrder {
+            operation: text(0, "operation")?,
+            wallet: *o.word(1)?,
+            wallet_revision: o.uint_bits(2, 64)?,
+            mandate: *o.word(3)?,
+            uih_root: *o.word(4)?,
+            grant_id: text(5, "grantId")?,
+            action_expiry_height: o.uint_bits(6, 64)?,
+            actions,
+        })
+    }
+
+    /// EIP-712 `hashStruct(ExecutorOrder)`.
+    pub fn struct_hash(&self) -> [u8; 32] {
+        let actions: Vec<u8> = self.actions.iter().flat_map(ExecutorAction::struct_hash).collect();
+        struct_hash(
+            EXECUTOR_ORDER_TYPE,
+            &[
+                keccak256(self.operation.as_bytes()),
+                self.wallet,
+                u(self.wallet_revision),
+                self.mandate,
+                self.uih_root,
+                keccak256(self.grant_id.as_bytes()),
+                u(self.action_expiry_height),
+                keccak256(&actions),
+            ],
+        )
+    }
+
+    /// `OrderAccount.orderDigest`: the digest the owner signs.
+    pub fn digest(&self) -> [u8; 32] {
+        let mut pre = vec![0x19, 0x01];
+        pre.extend(order_domain_separator());
+        pre.extend(self.struct_hash());
+        keccak256(&pre)
+    }
+}
+
+/// `OrderAccount.EXECUTOR_ORDER_DOMAIN`.
+pub fn order_domain_separator() -> [u8; 32] {
+    let words = [keccak256(ORDER_DOMAIN_TYPE.as_bytes()), keccak256(ORDER_DOMAIN_NAME.as_bytes()), keccak256(ORDER_DOMAIN_VERSION.as_bytes())];
+    keccak256(&words.concat())
 }
 
 /// The fields every mandate shares; the account checks them in
@@ -218,7 +349,7 @@ impl Mandate {
         struct_hash(MANDATE_TYPE, &self.words())
     }
 
-    /// The EIP-712 digest the desk key signs.
+    /// The EIP-712 digest an [`ExecutorOrder`] names in `mandate`.
     pub fn digest(&self) -> [u8; 32] {
         typed_digest(self.network, &self.account, self.struct_hash())
     }
@@ -323,7 +454,7 @@ impl BurnMandate {
         struct_hash(BURN_MANDATE_TYPE, &self.words())
     }
 
-    /// The EIP-712 digest the desk key signs.
+    /// The EIP-712 digest an [`ExecutorOrder`] names in `mandate`.
     pub fn digest(&self) -> [u8; 32] {
         typed_digest(self.network, &self.account, self.struct_hash())
     }
@@ -408,7 +539,7 @@ impl DepositMandate {
         struct_hash(DEPOSIT_MANDATE_TYPE, &self.words())
     }
 
-    /// The EIP-712 digest the desk key signs.
+    /// The EIP-712 digest an [`ExecutorOrder`] names in `mandate`.
     pub fn digest(&self) -> [u8; 32] {
         typed_digest(self.network, &self.account, self.struct_hash())
     }
@@ -477,9 +608,11 @@ pub fn portal_route_id(portal: &Address, to: &Address) -> [u8; 32] {
 /// A decoded `executeSwap` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecuteSwap {
-    /// The signed mandate.
+    /// The owner-signed order.
+    pub order: ExecutorOrder,
+    /// The mandate the order names.
     pub mandate: Mandate,
-    /// The desk signature: 65 bytes `r || s || v`.
+    /// The owner's signature over the order: 65 bytes `r || s || v`.
     pub signature: Vec<u8>,
     /// The quote fee in `tokenIn` base units.
     pub fee: u128,
@@ -490,18 +623,22 @@ pub struct ExecuteSwap {
 /// A decoded `executeBurn` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecuteBurn {
-    /// The signed mandate.
+    /// The owner-signed order.
+    pub order: ExecutorOrder,
+    /// The mandate the order names.
     pub mandate: BurnMandate,
-    /// The desk signature.
+    /// The owner's signature over the order.
     pub signature: Vec<u8>,
 }
 
 /// A decoded `executeDeposit` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecuteDeposit {
-    /// The signed mandate.
+    /// The owner-signed order.
+    pub order: ExecutorOrder,
+    /// The mandate the order names.
     pub mandate: DepositMandate,
-    /// The desk signature.
+    /// The owner's signature over the order.
     pub signature: Vec<u8>,
     /// The L2 calldata, which must hash to `dataHash`.
     pub data: Vec<u8>,
@@ -509,22 +646,19 @@ pub struct ExecuteDeposit {
 
 /// Canonical calldata of `call`.
 pub fn encode_execute_swap(call: &ExecuteSwap) -> Vec<u8> {
-    let mut tokens: Vec<Tok> = call.mandate.words().into_iter().map(Tok::Word).collect();
-    tokens.extend([Tok::Bytes(call.signature.clone()), Tok::Word(word_u128(call.fee)), Tok::Bytes(call.venue_call.clone())]);
+    let tokens = [call.order.tokens(), Tok::Tuple(call.mandate.words().into_iter().map(Tok::Word).collect()), Tok::Bytes(call.signature.clone()), Tok::Word(word_u128(call.fee)), Tok::Bytes(call.venue_call.clone())];
     Enc::call(SELECTOR_EXECUTE_SWAP, &tokens)
 }
 
 /// Canonical calldata of `call`.
 pub fn encode_execute_burn(call: &ExecuteBurn) -> Vec<u8> {
-    let mut tokens: Vec<Tok> = call.mandate.words().into_iter().map(Tok::Word).collect();
-    tokens.push(Tok::Bytes(call.signature.clone()));
+    let tokens = [call.order.tokens(), Tok::Tuple(call.mandate.words().into_iter().map(Tok::Word).collect()), Tok::Bytes(call.signature.clone())];
     Enc::call(SELECTOR_EXECUTE_BURN, &tokens)
 }
 
 /// Canonical calldata of `call`.
 pub fn encode_execute_deposit(call: &ExecuteDeposit) -> Vec<u8> {
-    let mut tokens: Vec<Tok> = call.mandate.words().into_iter().map(Tok::Word).collect();
-    tokens.extend([Tok::Bytes(call.signature.clone()), Tok::Bytes(call.data.clone())]);
+    let tokens = [call.order.tokens(), Tok::Tuple(call.mandate.words().into_iter().map(Tok::Word).collect()), Tok::Bytes(call.signature.clone()), Tok::Bytes(call.data.clone())];
     Enc::call(SELECTOR_EXECUTE_DEPOSIT, &tokens)
 }
 
@@ -536,11 +670,24 @@ fn expect_selector<'a>(data: &'a [u8], want: [u8; 4], what: &str) -> OicResult<A
     Ok(Args(args))
 }
 
-/// Decode `executeSwap` strictly: selector, every field in range, and byte
-/// for byte the canonical encoding (no appended data).
+/// The inline mandate: head words from 1, after the order's offset.
+fn mandate_view<'a>(a: &Args<'a>) -> OicResult<Args<'a>> {
+    a.0.get(32..).map(Args).ok_or_else(|| OicError::unverifiable("ABI data is shorter than its head"))
+}
+
+/// Decode `executeSwap` strictly: selector, every field in range, the
+/// order's strings UTF-8 and at most `abi::MAX_ARRAY` actions, and byte for
+/// byte the canonical encoding (no appended data, dirty padding or
+/// non-standard offset), as the account's `_requireCanonical`.
 pub fn decode_execute_swap(data: &[u8]) -> OicResult<ExecuteSwap> {
     let a = expect_selector(data, SELECTOR_EXECUTE_SWAP, "executeSwap")?;
-    let call = ExecuteSwap { mandate: Mandate::read(&a)?, signature: a.bytes(MANDATE_WORDS)?.to_vec(), fee: a.uint(MANDATE_WORDS + 1)?, venue_call: a.bytes(MANDATE_WORDS + 2)?.to_vec() };
+    let call = ExecuteSwap {
+        order: ExecutorOrder::read(&a)?,
+        mandate: Mandate::read(&mandate_view(&a)?)?,
+        signature: a.bytes(1 + MANDATE_WORDS)?.to_vec(),
+        fee: a.uint(2 + MANDATE_WORDS)?,
+        venue_call: a.bytes(3 + MANDATE_WORDS)?.to_vec(),
+    };
     require_canonical(data, &encode_execute_swap(&call), "K02 executeSwap")?;
     Ok(call)
 }
@@ -548,7 +695,7 @@ pub fn decode_execute_swap(data: &[u8]) -> OicResult<ExecuteSwap> {
 /// Decode `executeBurn` strictly.
 pub fn decode_execute_burn(data: &[u8]) -> OicResult<ExecuteBurn> {
     let a = expect_selector(data, SELECTOR_EXECUTE_BURN, "executeBurn")?;
-    let call = ExecuteBurn { mandate: BurnMandate::read(&a)?, signature: a.bytes(BURN_WORDS)?.to_vec() };
+    let call = ExecuteBurn { order: ExecutorOrder::read(&a)?, mandate: BurnMandate::read(&mandate_view(&a)?)?, signature: a.bytes(1 + BURN_WORDS)?.to_vec() };
     require_canonical(data, &encode_execute_burn(&call), "K02 executeBurn")?;
     Ok(call)
 }
@@ -556,7 +703,12 @@ pub fn decode_execute_burn(data: &[u8]) -> OicResult<ExecuteBurn> {
 /// Decode `executeDeposit` strictly.
 pub fn decode_execute_deposit(data: &[u8]) -> OicResult<ExecuteDeposit> {
     let a = expect_selector(data, SELECTOR_EXECUTE_DEPOSIT, "executeDeposit")?;
-    let call = ExecuteDeposit { mandate: DepositMandate::read(&a)?, signature: a.bytes(DEPOSIT_WORDS)?.to_vec(), data: a.bytes(DEPOSIT_WORDS + 1)?.to_vec() };
+    let call = ExecuteDeposit {
+        order: ExecutorOrder::read(&a)?,
+        mandate: DepositMandate::read(&mandate_view(&a)?)?,
+        signature: a.bytes(1 + DEPOSIT_WORDS)?.to_vec(),
+        data: a.bytes(2 + DEPOSIT_WORDS)?.to_vec(),
+    };
     require_canonical(data, &encode_execute_deposit(&call), "K02 executeDeposit")?;
     Ok(call)
 }
@@ -575,11 +727,11 @@ pub fn decode_header(data: &[u8]) -> OicResult<MandateHeader> {
 /// v5 `ECDSA.tryRecover(bytes32, bytes)` reads it.
 pub fn parse_signature(sig: &[u8]) -> OicResult<RawSignature> {
     if sig.len() != 65 {
-        return Err(OicError::invalid_signature(format!("mandate signature is {} bytes; the account accepts only 65", sig.len())));
+        return Err(OicError::invalid_signature(format!("order signature is {} bytes; the account accepts only 65", sig.len())));
     }
     let y_parity = match sig[64] {
         v @ (27 | 28) => v - 27,
-        v => return Err(OicError::invalid_signature(format!("mandate signature v is {v}; the account accepts only 27 or 28"))),
+        v => return Err(OicError::invalid_signature(format!("order signature v is {v}; the account accepts only 27 or 28"))),
     };
     Ok(RawSignature { y_parity, r: sig[..32].try_into().expect("32 bytes"), s: sig[32..64].try_into().expect("32 bytes") })
 }
@@ -594,7 +746,14 @@ pub fn recover_signer(digest: &[u8; 32], signature: &[u8]) -> OicResult<Address>
     crate::recover_address(digest, &parse_signature(signature)?)
 }
 
-/// Recover a swap mandate's signer.
+/// Recover the signer of an order (`OrderAccount.checkOrder`).
+pub fn recover_order_signer(o: &ExecutorOrder, signature: &[u8]) -> OicResult<Address> {
+    recover_signer(&o.digest(), signature)
+}
+
+/// Recover the signer of a signature over a swap mandate's digest directly.
+/// Since D97 the account checks [`recover_order_signer`] instead; this
+/// reads K02's pre-D97 mandate vector signatures.
 pub fn recover_mandate_signer(m: &Mandate, signature: &[u8]) -> OicResult<Address> {
     recover_signer(&m.digest(), signature)
 }

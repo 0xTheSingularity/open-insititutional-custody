@@ -217,6 +217,9 @@ pub fn verify_portal_deposit(l1_action: &K02Action, venue: &VenueDeployment, pla
 /// The mandate references a K02 deposit commits to beside the plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepositRefs {
+    /// EIP-712 digest of the owner-signed `ExecutorOrder` the reservation
+    /// authorizes for the deposit (D97).
+    pub order_digest: [u8; 32],
     /// Grant the deposit mandate was signed under.
     pub grant_id: u64,
     /// Its X02 branch.
@@ -237,8 +240,9 @@ pub struct DepositRefs {
 /// reservation, another portal or L2 target, any value, another gas
 /// limit, data other than the authorized payload or not hashing to
 /// `dataHash`, and a payload that is not a K02 call for the direct lane on
-/// the Base account (`UnverifiableTransaction`); a signature other than the
-/// L1 desk owner's (`InvalidSignature`).
+/// the Base account, an order that names another mandate or is not the
+/// reserved order (`UnverifiableTransaction`); an order signature other
+/// than the L1 owner's (`InvalidSignature`).
 pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_account: &super::profile::OrderAccountDeployment, plan: &FallbackPlan, refs: &DepositRefs) -> OicResult<super::order_account::ExecuteDeposit> {
     use super::order_account as oa;
     plan.validate()?;
@@ -266,7 +270,8 @@ pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_ac
         record,
         plan.lane(Lane::OperationDeposit).reservation_id.0,
         plan.deadline,
-        (refs.grant_id, refs.branch, refs.order_nonce),
+        super::MandateRefs { order_digest: refs.order_digest, grant_id: refs.grant_id, branch: refs.branch, order_nonce: refs.order_nonce },
+        &call.order,
         &m.digest(),
         &call.signature,
     )?;
