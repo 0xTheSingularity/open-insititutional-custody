@@ -1,0 +1,302 @@
+//! # Executor-only co-signing (uvm O05, decision D83)
+//!
+//! **Not audited; never use with real funds.**
+//!
+//! [`crate::CosignValidator`] signs with a super wallet *user* key: the
+//! user party takes part in every session. Under the Release-0 validator
+//! policy (D83: four validators, threshold three, no user party) the
+//! validators sign with the committee's executor key alone, after one
+//! finalized authorization. [`ExecutorValidator`] is that signer.
+//! [`SigningPolicy`] is the switch: its default is
+//! [`SigningPolicy::Validator3of4`] (Naman's D83 ruling).
+//! [`SigningPolicy::UserAssisted2of3`] keeps `CosignValidator`, the path in
+//! which the user's own share takes part, so users keep ultimate ownership
+//! and a user-held recovery path keeps working.
+//!
+//! Every session is held to a [`Binding`]:
+//!
+//! * [`check_executor_candidate`] runs before the ledger: the cut verifies
+//!   and is open, the binding describes the reservation, the candidate's
+//!   exact bytes are the committed ones, the verify context's key is the
+//!   committee's executor at the binding's key epoch, and the pinned
+//!   adapter's decoded fields match the reservation, as in
+//!   [`crate::check_candidate`] without its user-key steps.
+//! * [`ExecutorValidator::open`] then admits the participants with
+//!   [`Committee::admit`] (this validator among them), claims
+//!   `(nonce slot, operation)` in the ledger and starts the provider's own
+//!   threshold session on the executor key.
+//! * [`ExecutorValidator::advance`] takes a fresh binding with every
+//!   message: [`OpenBinding::recheck`] and the reservation's expiry must
+//!   pass, or the session is aborted. A message must come from an admitted
+//!   party ([`Admitted::check_peer`]) or be a package from
+//!   [`EXECUTOR_RELAY`] addressed to one ([`Admitted::check_relayed`]).
+//!
+//! Verify: `cargo test --locked -p oic-cosign --test o05_executor`
+
+use crate::finalized::{candidate_commitment, Admitted, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
+use crate::{CosignAbort, CosignTarget, FinalizedReservation, Field, ReservationSource};
+use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
+use oic_crypto_provider::*;
+use oic_domain_types::*;
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+/// Which co-signer a validator runs (decision D83).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SigningPolicy {
+    /// Four validators sign with the committee's executor key at threshold
+    /// three, with no user party: [`ExecutorValidator`]. The default.
+    #[default]
+    Validator3of4,
+    /// Three validators at threshold two plus the user's own share:
+    /// [`crate::CosignValidator`], the user-held path.
+    UserAssisted2of3,
+}
+
+impl SigningPolicy {
+    /// Committee members and threshold the policy requires.
+    pub fn shape(self) -> (usize, usize) {
+        match self {
+            SigningPolicy::Validator3of4 => (4, 3),
+            SigningPolicy::UserAssisted2of3 => (3, 2),
+        }
+    }
+
+    /// Whether the policy signs with the executor key alone.
+    pub fn executor_only(self) -> bool {
+        self == SigningPolicy::Validator3of4
+    }
+
+    /// A [`Committee`] of exactly the policy's shape.
+    pub fn committee(self, members: Vec<ParticipantId>, threshold: usize, key_epoch: Epoch, executor: KeyId) -> Result<Committee, CommitteeRefusal> {
+        if (members.len(), threshold) != self.shape() {
+            return Err(CommitteeRefusal::Invalid("committee shape differs from the signing policy"));
+        }
+        Committee::new(members, threshold, key_epoch, executor)
+    }
+}
+
+/// Sender id of relayed packages (FROST round 2), as `frost::RELAY_PARTICIPANT`.
+pub const EXECUTOR_RELAY: &str = "sw-cosign-relay";
+
+/// What a matching candidate lets the executor sign, derived from its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutorCandidate {
+    /// The one payload for the executor key.
+    pub payload: NativeSigningPayload,
+    /// The native replay slot the transaction spends.
+    pub nonce_slot: NativeNonceSlot,
+}
+
+/// The pre-ledger checks of an executor co-sign, in order. Writes nothing.
+pub fn check_executor_candidate(
+    adapter: &dyn ChainAdapter,
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+    reservation: &FinalizedReservation,
+    binding: &Binding,
+    verifier: &dyn CutVerifier,
+    committee: &Committee,
+) -> Result<ExecutorCandidate, BindingRefusal> {
+    verifier.verify(binding).map_err(BindingRefusal::Unverified)?;
+    binding.check_open()?;
+    binding.check_reservation(reservation)?;
+    if candidate_commitment(candidate) != binding.candidate_commitment {
+        return Err(BindingRefusal::CandidateCommitment);
+    }
+    if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
+        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongExecutor));
+    }
+    if ctx.key.key_epoch != binding.key_epoch {
+        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongEpoch { binding: binding.key_epoch, committee: ctx.key.key_epoch }));
+    }
+    let differs = |field| BindingRefusal::Cosign(CosignAbort::Differs(field));
+    let adapter_refused = |e| BindingRefusal::Cosign(CosignAbort::Adapter(e));
+    let e = &reservation.expectation;
+    let h = reservation.heights;
+    if e.reservation_height > h.durable {
+        return Err(BindingRefusal::Cosign(CosignAbort::NotFinal { reservation_height: e.reservation_height, durable_height: h.durable }));
+    }
+    if h.head >= e.expiry_height {
+        return Err(BindingRefusal::Cosign(CosignAbort::Expired { expiry_height: e.expiry_height, head_height: h.head }));
+    }
+    if candidate.operation_family_id != e.operation {
+        return Err(differs(Field::Operation));
+    }
+    let decoded = adapter.decode_candidate(candidate, ctx).map_err(adapter_refused)?;
+    if decoded.network_id() != &e.network || e.nonce_slot.network != e.network {
+        return Err(differs(Field::Network));
+    }
+    if decoded.asset() != &e.asset {
+        return Err(differs(Field::Asset));
+    }
+    match &e.target {
+        CosignTarget::Recipient(r) if !decoded.is_cancellation() && decoded.recipient() == r => {}
+        _ => return Err(differs(Field::Target)),
+    }
+    if decoded.amount() != e.amount {
+        return Err(differs(Field::Amount));
+    }
+    if decoded.max_native_fee() > e.fee_ceiling {
+        return Err(differs(Field::FeeCeiling));
+    }
+    let intent = crate::reserved_intent(candidate, ctx, e);
+    let verified = adapter.verify_candidate(candidate, &AuthorizationTarget::Intent(&intent), ctx).map_err(adapter_refused)?;
+    let payload = match verified.signing_payloads.iter().filter(|p| p.required_key_id == ctx.key.key_id).collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        _ => return Err(adapter_refused(OicError::unsupported("an executor co-sign signs exactly one payload for the executor key"))),
+    };
+    let nonce_slot = NativeNonceSlot::from_resources(&verified.claims.resources).map_err(adapter_refused)?;
+    if nonce_slot != e.nonce_slot || nonce_slot != binding.nonce_slot {
+        return Err(differs(Field::NonceSlot));
+    }
+    Ok(ExecutorCandidate { payload, nonce_slot })
+}
+
+/// What the relay asks one validator to open.
+#[derive(Clone, Debug)]
+pub struct ExecutorRequest<'a> {
+    pub session_id: SigningSessionId,
+    pub candidate: &'a Candidate,
+    /// The validators of the session, in session order. No user party.
+    pub participants: Vec<ParticipantId>,
+    /// The node's binding of the reservation.
+    pub binding: Binding,
+}
+
+struct Session {
+    binding: OpenBinding,
+    admitted: Admitted,
+}
+
+/// The validator side of an executor-only co-sign.
+pub struct ExecutorValidator<'a> {
+    /// This validator's participant id in the committee.
+    pub participant: ParticipantId,
+    pub provider: &'a dyn CryptoProvider,
+    pub adapter: &'a dyn ChainAdapter,
+    pub ledger: &'a dyn OneTimeStateLedger,
+    pub reservations: &'a dyn ReservationSource,
+    pub verifier: &'a dyn CutVerifier,
+    pub committee: Committee,
+    /// This signer instance's generation.
+    pub generation: Epoch,
+    sessions: Mutex<BTreeMap<SigningSessionId, Session>>,
+}
+
+impl<'a> ExecutorValidator<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        participant: ParticipantId,
+        provider: &'a dyn CryptoProvider,
+        adapter: &'a dyn ChainAdapter,
+        ledger: &'a dyn OneTimeStateLedger,
+        reservations: &'a dyn ReservationSource,
+        verifier: &'a dyn CutVerifier,
+        committee: Committee,
+        generation: Epoch,
+    ) -> Self {
+        ExecutorValidator { participant, provider, adapter, ledger, reservations, verifier, committee, generation, sessions: Default::default() }
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, BTreeMap<SigningSessionId, Session>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Sessions open on this validator.
+    pub fn open_sessions(&self) -> usize {
+        self.sessions().len()
+    }
+
+    /// Open a session: every check before the ledger, then the slot claim,
+    /// then the provider's threshold session on the executor key.
+    pub fn open(&self, request: &ExecutorRequest<'_>, ctx: &VerifyContext<'_>) -> Result<ProtocolStep, BindingRefusal> {
+        let b = &request.binding;
+        if self.sessions().contains_key(&request.session_id) {
+            return Err(BindingRefusal::Cosign(CosignAbort::Session(OicError::invalid_request(format!("session {} is already open", request.session_id)))));
+        }
+        let reservation = self
+            .reservations
+            .finalized(&b.wallet, &b.operation)
+            .map_err(|e| BindingRefusal::Cosign(CosignAbort::Source(e)))?
+            .ok_or(BindingRefusal::Cosign(CosignAbort::NoReservation))?;
+        let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &reservation, b, self.verifier, &self.committee)?;
+        let seats: Vec<Seat> = request.participants.iter().map(|p| Seat { participant: p.clone(), key_epoch: b.key_epoch }).collect();
+        let admitted = self.committee.admit(b, &seats).map_err(BindingRefusal::Committee)?;
+        if !admitted.participants.contains(&self.participant) {
+            return Err(BindingRefusal::Committee(CommitteeRefusal::Unknown(self.participant.clone())));
+        }
+        let open = OpenBinding::open(b.clone(), self.verifier)?;
+        self.ledger.claim_native_nonce(&checked.nonce_slot, &b.operation).map_err(|e| {
+            BindingRefusal::Cosign(match e.code {
+                ErrorCode::ResourceConflict => CosignAbort::SlotClaimed(e),
+                _ => CosignAbort::Ledger(e),
+            })
+        })?;
+        let step = self
+            .provider
+            .start_signing_session(&request.session_id, &b.executor, &checked.payload, &admitted.participants, self.ledger, self.generation)
+            .map_err(|e| BindingRefusal::Cosign(CosignAbort::Session(e)))?;
+        if let ProtocolStep::Aborted(reason) = step {
+            let _ = self.provider.abort_session(&request.session_id, "aborted at open");
+            return Err(BindingRefusal::Cosign(CosignAbort::Aborted(reason)));
+        }
+        self.sessions().insert(request.session_id.clone(), Session { binding: open, admitted });
+        Ok(step)
+    }
+
+    /// Feed one message, with the round's fresh binding. A binding the
+    /// session cannot accept, or a reservation that is gone or expired,
+    /// aborts the session; a message from outside the admitted subset is
+    /// refused and leaves the session open.
+    pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, fresh: &Binding) -> Result<ProtocolStep, BindingRefusal> {
+        let mut sessions = self.sessions();
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| BindingRefusal::Cosign(CosignAbort::Session(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id}")))))?;
+        let relayed = message.from.as_str() == EXECUTOR_RELAY;
+        let peer = if relayed { session.admitted.check_relayed(message) } else { session.admitted.check_peer(message) };
+        peer.map_err(BindingRefusal::Committee)?;
+        let (wallet, operation) = (session.binding.binding().wallet, session.binding.binding().operation.clone());
+        let live = match session.binding.recheck(fresh, self.verifier) {
+            Err(refusal) => Err(refusal),
+            Ok(()) => match self.reservations.finalized(&wallet, &operation) {
+                Err(e) => Err(BindingRefusal::Cosign(CosignAbort::Source(e))),
+                Ok(None) => Err(BindingRefusal::Cosign(CosignAbort::NoReservation)),
+                Ok(Some(r)) if r.heights.head >= r.expectation.expiry_height => {
+                    Err(BindingRefusal::Cosign(CosignAbort::Expired { expiry_height: r.expectation.expiry_height, head_height: r.heights.head }))
+                }
+                Ok(Some(_)) => Ok(()),
+            },
+        };
+        if let Err(refusal) = live {
+            sessions.remove(session_id);
+            drop(sessions);
+            let _ = self.provider.abort_session(session_id, "binding or reservation no longer valid");
+            return Err(refusal);
+        }
+        drop(sessions);
+        let step = match self.provider.advance_protocol(session_id, message, self.ledger) {
+            Ok(step) => step,
+            Err(e) => return Err(BindingRefusal::Cosign(CosignAbort::Session(e))),
+        };
+        match step {
+            ProtocolStep::Aborted(reason) => {
+                self.sessions().remove(session_id);
+                Err(BindingRefusal::Cosign(CosignAbort::Aborted(reason)))
+            }
+            step @ (ProtocolStep::Share(_) | ProtocolStep::Complete(_)) => {
+                self.sessions().remove(session_id);
+                Ok(step)
+            }
+            step => Ok(step),
+        }
+    }
+
+    /// Stop a session that will not finish. The nonce claim stays.
+    pub fn abort(&self, session_id: &SigningSessionId) {
+        if self.sessions().remove(session_id).is_some() {
+            let _ = self.provider.abort_session(session_id, "abandoned by the executor relay");
+        }
+    }
+}

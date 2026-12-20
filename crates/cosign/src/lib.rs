@@ -50,6 +50,7 @@ use std::fmt;
 
 #[cfg(feature = "cggmp24")]
 pub mod cggmp24;
+pub mod executor;
 pub mod finalized;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
@@ -281,7 +282,7 @@ pub fn check_candidate(
 /// registered wallet, asset and destination of `ctx`, the reserved amount,
 /// and the fee ceiling as the fee limit. The adapter refuses `ctx` objects
 /// that do not match the decoded bytes.
-fn reserved_intent(candidate: &Candidate, ctx: &VerifyContext<'_>, e: &CosignExpectation) -> Intent {
+pub(crate) fn reserved_intent(candidate: &Candidate, ctx: &VerifyContext<'_>, e: &CosignExpectation) -> Intent {
     Intent {
         schema_version: 1,
         intent_id: candidate.intent_id.clone(),
