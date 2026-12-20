@@ -357,11 +357,12 @@ pub(crate) struct MandateRefs {
 /// make, in the account's order: network, account, grant and deadline
 /// against the reservation; the owner's signature over the order (D97);
 /// the order's `mandate` equal to `mandate_digest` (`MandateMismatch`).
-/// Then, beyond the account: the order has exactly one EVM action and its
-/// `payloadDigest` is `mandate_digest` too (D100: the executed mandate's
-/// EIP-712 digest, not the outer transaction's payload digest); the order
-/// is the one the reservation authorizes; and entitlement, branch and
-/// order nonce match.
+/// Then, as the account does since K02 `53ebf9776`: the order has at least
+/// one action (`NoActions`) and every action's `payloadDigest` is
+/// `mandate_digest` (`PayloadMismatch(i)`; D100: the executed mandate's
+/// EIP-712 digest, not the outer transaction's payload digest). Beyond the
+/// account: the order is the one the reservation authorizes, and
+/// entitlement, branch and order nonce match.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_mandate_authority(
     h: &order_account::MandateHeader,
@@ -386,16 +387,15 @@ pub(crate) fn check_mandate_authority(
     if order.mandate != *mandate_digest {
         return Err(OicError::unverifiable(format!("order names mandate 0x{}, not the executed 0x{} (K02 MandateMismatch)", hex::encode(order.mandate), hex::encode(mandate_digest))));
     }
-    match order.actions.iter().filter(|a| a.role == order_account::ROLE_EVM).collect::<Vec<_>>().as_slice() {
-        [one] if one.payload_digest == *mandate_digest => {}
-        [one] => {
-            return Err(OicError::unverifiable(format!(
-                "order's EVM action payloadDigest 0x{} is not the executed mandate digest 0x{} (D100)",
-                hex::encode(one.payload_digest),
-                hex::encode(mandate_digest)
-            )))
-        }
-        many => return Err(OicError::unverifiable(format!("order has {} EVM actions; exactly one must name the executed mandate (D100)", many.len()))),
+    if order.actions.is_empty() {
+        return Err(OicError::unverifiable("order has no actions (K02 NoActions, D100)"));
+    }
+    if let Some((i, a)) = order.actions.iter().enumerate().find(|(_, a)| a.payload_digest != *mandate_digest) {
+        return Err(OicError::unverifiable(format!(
+            "order action {i} payloadDigest 0x{} is not the executed mandate digest 0x{} (K02 PayloadMismatch({i}), D100)",
+            hex::encode(a.payload_digest),
+            hex::encode(mandate_digest)
+        )));
     }
     if order.digest() != refs.order_digest {
         return Err(OicError::unverifiable(format!("order 0x{} is not the reserved signed order 0x{}", hex::encode(order.digest()), hex::encode(refs.order_digest))));

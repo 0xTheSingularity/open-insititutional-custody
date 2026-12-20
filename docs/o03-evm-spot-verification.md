@@ -31,7 +31,7 @@ scripts/o03-k02-order-account-check.sh   # K02's real OrderAccount, fetched from
 
 ## The K02 call the adapter expects
 
-`SpotPolicy::k02_abi` selects the funded-contract ABI. The default, `K02Abi::OrderAccountExecuteSwap`, is K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `4a5332209` on `r0/pkg-evm-order-account`, provisional). The executor calls one of three typed functions. Each takes the owner-signed EIP-712 `ExecutorOrder` first (D97), then the mandate as a static tuple, then the owner's signature over the order:
+`SpotPolicy::k02_abi` selects the funded-contract ABI. The default, `K02Abi::OrderAccountExecuteSwap`, is K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `53ebf9776` on `r0/pkg-evm-order-account`, provisional). The executor calls one of three typed functions. Each takes the owner-signed EIP-712 `ExecutorOrder` first (D97), then the mandate as a static tuple, then the owner's signature over the order:
 
 | Call | Selector | Mandate | What the account calls |
 | --- | --- | --- | --- |
@@ -54,13 +54,13 @@ Swaps use four venue kinds (D47):
 
 * The mandate's network, account, grant id, deadline, entitlement (the reservation id, D85), branch and order nonce equal the chain, the profile's funded contract and the reservation.
 * The order's digest recovers the profile's enrolled owner from a 65-byte, low-s signature with `v` of 27 or 28, and the order's `mandate` equals the mandate's EIP-712 digest (domain `UVM OrderAccount`, `0-provisional`, chain id, account). A signature over the mandate digest alone, the pre-D97 form, is refused.
-* The order has exactly one EVM action (role 1), and its `payloadDigest` is the executed mandate's digest too (D100), not the outer transaction's payload digest. Actions for other roles are not read.
+* The order has at least one action, and every action's `payloadDigest` is the executed mandate's digest (D100), not the outer transaction's payload digest. K02 `53ebf9776` reverts `NoActions` and `PayloadMismatch(i)` for the same cases.
 * The order's digest equals the signed order digest the reservation authorizes (`OrderAccountTerms::order_digest`, `DepositRefs::order_digest`). The account cannot check this, because it does not know the reservation.
 * A swap's route uses the profile's router family as its venue kind and the profile's router as router and spender. It hashes, with its mapping digest (D86), to one of the account's constructor venues, and its pool is the derived pool with code: CREATE2 for kinds 0 to 2, the Aerodrome clone for kind 3.
 * The recipient is the account or its enrolled destination. `maxIn` equals the reserved input, and `minOut`, `netMinOut` and `maxOutsideCost` equal the reserved floors.
 * The venue call equals `venueCall(m, floor, amountIn)` for the reserved input, with `amountOutMinimum = max(minOut, netMinOut + maxOutsideCost)` exactly (D63). A Universal Router call with `payerIsUser = true` is refused by name.
 * The outer fee equals the reserved fee, is at most `maxFee`, and goes to the signed fee recipient.
-* A burn's route (messenger, token, domain, mint recipient, destination caller) is a constructor burn route. The `depositForBurn` the account builds passes the existing CCTP checks: the authenticated Solana token account, the pinned relay (D14), the fee ceiling and the finality threshold.
+* A burn's route (messenger, token, domain, mint recipient, destination caller) is a constructor burn route. The `depositForBurn` the account builds passes the existing CCTP checks: the authenticated Solana token account, a zero destination caller by default, so anyone may mint to the fixed recipient (D113 (c)), or the relay an order pins, the fee ceiling and the finality threshold.
 * The account has no outstanding allowance.
 
 `fallback::verify_k02_deposit` checks the L1 `executeDeposit` against the fallback plan in the same way: the deposit lane's reservation, an enrolled portal route to the Base account, zero value, the planned gas limit, data equal to the authorized payload and hashing to `dataHash`, and a payload that is the direct lane's K02 call on the Base account. It also requires the Base account's `l1Counterpart` to be the L1 funded account, so the aliased caller is admitted there (D76).
@@ -97,8 +97,8 @@ Profile and manifest rows are SHA-256 digests; mandate and ExecutorOrder rows ar
 | OrderAccount candidate digest, Ethereum | `21f217ef1ab87fbcdf4ecc76d34cea8596ef4b26ddb30e01b6df44196b8c9722` |
 | OrderAccount candidate digest, Base | `b9780120cdd20032e9a60c7b32699e36fdbd3be572e80b3802a37630dbbf45a0` |
 | OrderAccount candidate digest, BNB | `3eba933b86903b8052f968d60c4d0af9339f9fe255da60ff8d54444a82695d71` |
-| OrderAccount burn profile, Base | `70210aa467ed77d70365996de6ecc94d03d296ea9813a1458539f887cfba298f` |
-| OrderAccount burn candidate digest, Base | `f39f545635e50cdafc45c6a48c6e2e1b38e502ef5163e6abd79e1d2ae6f74e99` |
+| OrderAccount burn profile, Base | `fbd9b1e8d4f772fd28674b0895ddeeb08ac6fd73abcc5d8caa46cff9c741b367` |
+| OrderAccount burn candidate digest, Base | `fafeb2421e8962ea1b58b9485c3f4aea05a3bf264beeac28dafdd1ab038ec63a` |
 | Mandate digest, Ethereum | `e3f890673666486e115b65cdc941cf89fd2fb7294a203ae470333b63de2418e2` |
 | ExecutorOrder digest, Ethereum swap fixture | `68b1fdf02915ad09fc6c3e3fee16aa54d92f59b8b01c8a336cadb24cda634caa` |
 | ExecutorOrder digest, OIC O01 vector (K02 copy) | `2de48b139b5310f3568b96a90ed229957ae380201a3f026f6ff58196faacd470` |
@@ -116,20 +116,21 @@ Profile and manifest rows are SHA-256 digests; mandate and ExecutorOrder rows ar
 
 | Decision | Ruling | What the code does |
 | --- | --- | --- |
-| D14 | Pin the CCTP relay | `allow_zero_cctp_caller` defaults to `false`. The flag stays only because its tests cover the refusal. |
+| D14 | Pin the CCTP relay | Replaced by D113 (c). The old refusal of a zero caller survives only as `refuse_zero_cctp_caller` (default `false`), kept for its test. |
 | D15 | USDT on BNB | The BNB fixtures and the OrderAccount BNB route use USDT (`0x55d3…7955`, 18 decimals). |
 | D16 | Names from Naman | No code. |
 | D47 | Decode every swap router | `spot/routers.rs` decodes Uniswap SwapRouter (`exactInputSingle`, `exactInput`), SwapRouter02 (`exactInputSingle`, `exactInput`, v2 `swapExactTokensForTokens`), the Universal Router (`V3_SWAP_EXACT_IN`, `V2_SWAP_EXACT_IN`), PancakeSwap's V3 and v2 equivalents, and Aerodrome on Base. Only single-hop swaps from the order's input to its output verify. Under K02 the four venue kinds 0 to 3 sign; the Universal Router signs only with `payerIsUser = false`. |
 | D63 | Exact min out | K02 requires `amountOutMinimum == floor` with no switch, and so does the adapter under `OrderAccount`. `allow_stricter_min_out` (default `false`) applies only to the legacy batch. |
 | D73 | Refuse a starting allowance | `allow_starting_allowance` defaults to `false`; under `OrderAccount` it is always refused. |
 | D74 | One exact credit per asset | `allow_split_delivery_credits` defaults to `false`. |
-| D75 | K02 adds typed CCTP burn and portal calls; PancakeSwap v2 drops | `K02Abi::OrderAccountExecuteSwap` is the default and decodes `executeSwap`, `executeBurn` and `executeDeposit` at `4a5332209`. `LegacyExecuteBatch` stays off by default, because removing it would delete the PancakeSwap v2, CCTP and fallback tests. |
-| D76 | Aliased contract sender | `fallback::effective_base_caller` always applies the OP Stack alias, with no switch. `verify_k02_deposit` requires the Base account's `l1Counterpart` to be the L1 funded account, which K02 `4a5332209` admits as a caller. |
+| D75 | K02 adds typed CCTP burn and portal calls; PancakeSwap v2 drops | `K02Abi::OrderAccountExecuteSwap` is the default and decodes `executeSwap`, `executeBurn` and `executeDeposit` at `53ebf9776`. `LegacyExecuteBatch` stays off by default, because removing it would delete the PancakeSwap v2, CCTP and fallback tests. |
+| D76 | Aliased contract sender | `fallback::effective_base_caller` always applies the OP Stack alias, with no switch. `verify_k02_deposit` requires the Base account's `l1Counterpart` to be the L1 funded account, which K02 `53ebf9776` admits as a caller. |
 | D85 | Entitlement = OIC reservation id | `verify_order_account` requires `mandate.entitlement == order.reservation_id`. |
 | D86 | Mapping digest pinned per venue | The profile's `OrderAccountVenue::mapping_digest` must hash into the mandate's venue id. |
 | D96 | One candidate digest | The spot binding compares `release0::candidate_digest`; the adapter's `spot::candidate_digest` computes the same value. |
 | D97 | The owner signs one `ExecutorOrder` per action | `order_account` decodes the order in all three calls and rebuilds its digest. `check_mandate_authority` requires the owner's signature over the order, `order.mandate` equal to the mandate digest, and the order digest equal to the reserved one. |
-| D100 | An EVM action's `payloadDigest` is the executed mandate digest | `check_mandate_authority` requires exactly one role-1 action, with `payloadDigest` equal to `mandateDigest`, `burnDigest` or `depositDigest`. |
+| D100 | An EVM action's `payloadDigest` is the executed mandate digest | `check_mandate_authority` requires at least one action, each with `payloadDigest` equal to `mandateDigest`, `burnDigest` or `depositDigest`, as K02 `53ebf9776` does. |
+| D113 (c) | The CCTP `destinationCaller` is zero; anyone may mint to the fixed recipient | `CallerPolicy::Anyone` with a zero caller verifies under the default `SpotPolicy`, and the OrderAccount burn fixture, its burn route and K02's `53ebf9776` burn vector use a zero caller. An order may still pin a relay with `CallerPolicy::Pinned`; that is a non-default case with its own tests. |
 
 `SpotPolicy::default()` is the ruled setting.
 
@@ -137,8 +138,8 @@ Profile and manifest rows are SHA-256 digests; mandate and ExecutorOrder rows ar
 
 * The uvm sidecar side of O03.02 (`wallet/eto-signer/src/protocol.rs`, `engine.rs`, `tests/sidecar.rs`) is off limits to this package; `mpc-reservations` owns `wallet/`. The cosign binding it needs is in place.
 * W01 must re-check the recovered sender on the assembled transaction and record profile digests (O03.03 and O03.01).
-* K02 owns the funded contract. The adapter matches `OrderAccount` at `4a5332209`, and a new K02 revision needs the vector copies and the script rerun.
-* The adapter checks that the order is the reserved one, owner-signed, naming the mandate, and that its one EVM action's `payloadDigest` is the mandate digest (D100). It does not check that action's `executor` or `nonceSlot`, or the other roles' actions: K02 reads none of them, and O01's executor path owns them.
+* K02 owns the funded contract. The adapter matches `OrderAccount` at `53ebf9776`, and a new K02 revision needs the vector copies and the script rerun.
+* The adapter checks that the order is the reserved one, owner-signed, naming the mandate, and that every action's `payloadDigest` is the mandate digest (D100). It does not check the actions' roles, `executor` or `nonceSlot`: K02 reads none of them, and O01's executor path owns them.
 * O01 (`executor.rs`, `fix-oic-o01`) and O02 (`release0.rs`, `fix-oic-o02`) still compare an action's `payloadDigest` with `payload_digest(NativeSigningPayload)`, the outer transaction's payload. Under D100 an EVM action's `payloadDigest` is the mandate digest, so those checks refuse a K02 order until O01 and O02 compare it the same way.
 * PancakeSwap v2 drops from release 0 (D75); `OrderAccount` never calls it.
 * K02's `DeliveryClaim` (K02.08) is an on-chain claim: an 11-field `Claim`, an id of `keccak256(abi.encode(TAG, chainid, contract, claim))`, provider-only staging and separate token and native beneficiaries. `spot/delivery.rs` (O03.09) is an off-chain state machine over credit evidence. It does not yet decode `DeliveryClaim` calls or events.

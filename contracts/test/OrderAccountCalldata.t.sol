@@ -12,7 +12,7 @@ pragma solidity 0.8.30;
 /// string and domain, requires the order to name it (D97), rebuilds the
 /// order's digest, recovers the owner with `ecrecover`, and repeats the
 /// account's `_checkVenueCall` on the venue call. The structs and interface
-/// below copy uvm `contracts/evm/src/OrderAccount.sol` at `4a5332209`; K02
+/// below copy uvm `contracts/evm/src/OrderAccount.sol` at `53ebf9776`; K02
 /// owns that contract. `scripts/o03-k02-order-account-check.sh` runs the same
 /// calldata through K02's real contract.
 ///

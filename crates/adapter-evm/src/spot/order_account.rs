@@ -2,7 +2,7 @@
 //! 0xTheSingularity/uvm#2451-#2454, #2456; decisions D47, D75).
 //!
 //! K02's funded order account (uvm `contracts/evm/src/OrderAccount.sol` at
-//! `4a5332209`, provisional) takes one of three typed calls per order. Each
+//! `53ebf9776`, provisional) takes one of three typed calls per order. Each
 //! carries the owner-signed EIP-712 [`ExecutorOrder`] (D97), the same type
 //! OIC's `oic_cosign::release0::ExecutorOrder` signs, and the mandate the
 //! order's `mandate` field names by its EIP-712 digest:
@@ -44,8 +44,6 @@ pub const SELECTOR_EXECUTE_DEPOSIT: [u8; 4] = [0x2c, 0xf0, 0x0e, 0x62];
 pub const EXECUTOR_ORDER_TYPE: &str = "ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
 /// The EIP-712 type string of `OrderAccount.ExecutorAction`.
 pub const EXECUTOR_ACTION_TYPE: &str = "ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
-/// `ExecutorAction::role` of an EVM action (0 invocation, 2 Solana).
-pub const ROLE_EVM: u8 = 1;
 /// EIP-712 domain name of the order; the domain has no chain id or
 /// verifying contract, because one order spans every chain.
 pub const ORDER_DOMAIN_NAME: &str = "UVM Executor Order";
