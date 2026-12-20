@@ -86,6 +86,7 @@ pub fn verify_token_account_creation(
     limits: &Limits,
     evidence: &EvidenceBundle,
 ) -> OicResult<VerifiedCreation> {
+    super::require_rooted(evidence)?;
     let p = parse(bytes, evidence)?;
     let msg = &p.msg;
     let envelope = split_envelope(&p, limits)?;

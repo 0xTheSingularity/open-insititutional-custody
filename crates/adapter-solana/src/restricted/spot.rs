@@ -183,6 +183,7 @@ pub fn verify_spot_swap(
     limits: &Limits,
     evidence: &EvidenceBundle,
 ) -> OicResult<VerifiedSwap> {
+    super::require_rooted(evidence)?;
     let p = parse(bytes, evidence)?;
     let msg = &p.msg;
     let envelope = split_envelope(&p, limits)?;

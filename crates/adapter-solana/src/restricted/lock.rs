@@ -160,6 +160,7 @@ pub fn verify_source_lock(
     limits: &Limits,
     evidence: &EvidenceBundle,
 ) -> OicResult<VerifiedLock> {
+    super::require_rooted(evidence)?;
     let p = parse(bytes, evidence)?;
     let msg = &p.msg;
     let envelope = split_envelope(&p, limits)?;
@@ -328,6 +329,7 @@ pub fn verify_settlement(
     limits: &Limits,
     evidence: &EvidenceBundle,
 ) -> OicResult<Envelope> {
+    super::require_rooted(evidence)?;
     let p = parse(bytes, evidence)?;
     let msg = &p.msg;
     let envelope = split_envelope(&p, limits)?;

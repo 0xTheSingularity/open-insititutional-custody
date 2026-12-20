@@ -1201,3 +1201,164 @@ fn contradictory_failure_evidence_is_refused() {
     assert!(reconcile_nonce_attempt(&attempt, &failed, &balances(1_000_000, 500), &balances(995_000, 499)).is_err());
 }
 
+
+// ---------------------------------------------------------------------------
+// Review fixes: restricted profiles act only on rooted evidence
+// ---------------------------------------------------------------------------
+
+const UNROOTED: [&str; 2] = ["confirmed", "processed"];
+
+fn unrooted(e: &EvidenceBundle, commitment: &str) -> EvidenceBundle {
+    let mut e = e.clone();
+    e.state.commitment = commitment.into();
+    e
+}
+
+#[test]
+fn token_account_creation_refuses_unrooted_evidence() {
+    let c = creation();
+    let policy = SignerPolicy::payer_only(pk(1));
+    verify_token_account_creation(&authorized(&c), &c.auth, &policy, &LIMITS, &c.evidence).unwrap();
+    for commitment in UNROOTED {
+        let e = unrooted(&c.evidence, commitment);
+        assert_eq!(code(verify_token_account_creation(&authorized(&c), &c.auth, &policy, &LIMITS, &e)), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn cctp_receive_refuses_unrooted_evidence() {
+    let burn = Burn::synthetic();
+    let (bytes, e) = receive_tx(&burn, &receive_keys(&burn));
+    verify_cctp_receive(&bytes, &receive_expectation(), &relay_policy(), &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_cctp_receive(&bytes, &receive_expectation(), &relay_policy(), &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn spot_swap_refuses_unrooted_evidence_on_every_pool_type() {
+    for kind in RaydiumPoolKind::ALL {
+        let f = swap_fx(kind);
+        let bytes = good_swap(&f);
+        verify_swap(&f, &bytes).unwrap();
+        for commitment in UNROOTED {
+            let e = unrooted(&f.evidence, commitment);
+            assert_eq!(code(verify_spot_swap(&bytes, &f.exp, &owner_policy(), &LIMITS, &e)), ErrorCode::StaleEvidence, "{kind:?} {commitment}");
+        }
+    }
+}
+
+#[test]
+fn source_lock_refuses_unrooted_evidence() {
+    let a = terms(0xa0);
+    let bytes = lock_message(&a, &a);
+    let e = lock_evidence(&a);
+    verify_source_lock(&bytes, &a, &LOCK_PROGRAM, &spender_policy(), &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_source_lock(&bytes, &a, &LOCK_PROGRAM, &spender_policy(), &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn settlement_refuses_unrooted_evidence() {
+    let t = terms(0xa0);
+    let policy = SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(1)), (SignerRole::Relay, pk(7))], shared: vec![] };
+    let mut e = ev();
+    e.items.insert(source_lock_key(&t.lock_account(&LOCK_PROGRAM).unwrap()), canon(&SourceLockEvidence { commitment: t.commitment().unwrap(), settled: None }));
+    let payout = settle_message(&t, "settle_payout", t.payout_destination);
+    verify_settlement(&payout, &t, Branch::Payout, &LOCK_PROGRAM, &policy, &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_settlement(&payout, &t, Branch::Payout, &LOCK_PROGRAM, &policy, &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Review fixes: every named swap position and its evidence (#2462)
+// ---------------------------------------------------------------------------
+
+/// Named (non tick array) positions of each pool type's swap instruction.
+fn named_positions(kind: RaydiumPoolKind) -> std::ops::Range<usize> {
+    match kind {
+        RaydiumPoolKind::Clmm | RaydiumPoolKind::Cpmm => 0..13,
+        RaydiumPoolKind::AmmV4 => 0..8,
+    }
+}
+
+fn swap_with(f: &SwapFx, edit: impl FnOnce(&mut InstructionSpec)) -> Vec<u8> {
+    let mut ix = swap_ix(f, f.exp.input_vault, swap_data(f.exp.kind, SWAP_INPUT, SWAP_FLOOR));
+    edit(&mut ix);
+    compile(pk(3), &[cu(300_000), ix], HEAD_HASH)
+}
+
+#[test]
+fn substituting_any_named_swap_account_is_refused_on_every_pool_type() {
+    // Owner, pool, amm_config, authority, vaults, mints, programs, observation, user accounts.
+    for kind in RaydiumPoolKind::ALL {
+        let f = swap_fx(kind);
+        for pos in named_positions(kind) {
+            // A fresh key that keeps the original's privileges, so only the identity changes.
+            let bytes = swap_with(&f, |ix| ix.accounts[pos].0 = [0x9a; 32]);
+            assert_eq!(code(verify_swap(&f, &bytes)), ErrorCode::UnverifiableTransaction, "{kind:?} position {pos}");
+        }
+    }
+}
+
+#[test]
+fn swapped_user_accounts_and_malformed_swap_data_are_refused() {
+    for kind in RaydiumPoolKind::ALL {
+        let f = swap_fx(kind);
+        let (inp, out) = (f.exp.input_token_account, f.exp.output_token_account);
+        let swapped = swap_with(&f, |ix| {
+            for a in ix.accounts.iter_mut() {
+                if a.0 == inp {
+                    a.0 = out;
+                } else if a.0 == out {
+                    a.0 = inp;
+                }
+            }
+        });
+        assert_eq!(code(verify_swap(&f, &swapped)), ErrorCode::UnverifiableTransaction, "{kind:?} swapped accounts");
+        let trailing = swap_message(&f, vec![], f.exp.input_vault, [swap_data(kind, SWAP_INPUT, SWAP_FLOOR), vec![0]].concat());
+        assert_eq!(code(verify_swap(&f, &trailing)), ErrorCode::UnverifiableTransaction, "{kind:?} trailing byte");
+        let mut wrong = swap_data(kind, SWAP_INPUT, SWAP_FLOOR);
+        wrong[0] ^= 0xff;
+        assert_eq!(code(verify_swap(&f, &swap_message(&f, vec![], f.exp.input_vault, wrong))), ErrorCode::UnverifiableTransaction, "{kind:?} wrong discriminator or tag");
+    }
+}
+
+#[test]
+fn owner_token_account_evidence_must_match_owner_mint_and_have_no_delegate() {
+    for kind in RaydiumPoolKind::ALL {
+        for (account, mint) in [(swap_fx(kind).exp.input_token_account, usdc()), (swap_fx(kind).exp.output_token_account, NATIVE_MINT)] {
+            let other_owner = token_account(mint, pk(9), SWAP_INPUT);
+            let other_mint = token_account([0xc7; 32], pk(3), SWAP_INPUT);
+            let mut delegated = token_account(mint, pk(3), SWAP_INPUT);
+            delegated.delegate = Some(Bytes(vec![0xde; 32]));
+            let mut frozen = token_account(mint, pk(3), SWAP_INPUT);
+            frozen.state = TOKEN_ACCOUNT_FROZEN;
+            for (what, bad) in [("owner", other_owner), ("mint", other_mint), ("delegate", delegated), ("frozen", frozen)] {
+                let mut f = swap_fx(kind);
+                f.evidence.items.insert(token_account_key(&account), canon(&bad));
+                assert_eq!(code(verify_swap(&f, &good_swap(&f))), ErrorCode::UnverifiableTransaction, "{kind:?} {what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn clmm_tick_array_count_and_repeats_are_bounded() {
+    let f = swap_fx(RaydiumPoolKind::Clmm);
+    // Zero tick arrays.
+    assert_eq!(code(verify_swap(&f, &swap_with(&f, |ix| ix.accounts.truncate(13)))), ErrorCode::UnverifiableTransaction);
+    // Exactly the maximum passes; one more is refused.
+    let with_ticks = |n: u8| swap_with(&f, |ix| {
+        ix.accounts.truncate(13);
+        ix.accounts.extend((0..n).map(|i| ([0xc1 + i; 32], false, true)));
+    });
+    verify_swap(&f, &with_ticks(CLMM_MAX_TICK_ARRAYS as u8)).unwrap();
+    assert_eq!(code(verify_swap(&f, &with_ticks(CLMM_MAX_TICK_ARRAYS as u8 + 1))), ErrorCode::UnverifiableTransaction);
+    // A tick array slot that repeats the pool account.
+    let repeat = swap_with(&f, |ix| ix.accounts[13] = (f.exp.pool, false, true));
+    assert_eq!(code(verify_swap(&f, &repeat)), ErrorCode::UnverifiableTransaction);
+}
