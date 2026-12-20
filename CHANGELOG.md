@@ -6,6 +6,47 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 
 ## Unreleased
 
+**One-time state ledger v2 is roll-forward only (0xTheSingularity/uvm#2135).**
+`oic-one-time-state-ledger` now records a digest-bound nonce claim and the
+signature its session completed with, so a restarted validator returns the
+recorded signature instead of signing again. Those entries use the log format
+`oic-one-time-state-log/v2`; every other entry keeps the v1 format and its
+exact bytes, so an existing log opens unchanged. **An older binary refuses a
+log that holds any v2 entry** with `RecoveryRequired`. Once a validator has
+claimed a bound nonce, you cannot roll its binary back over that log; the
+recovery path is to roll forward to this release or later. Do not restore an
+older copy of the log instead: it would forget claims and signatures already
+made.
+
+**New `oic-cosign` modules for validator executor signing (release 0; not
+audited; never use with real funds).**
+
+* `executor` (uvm O01, #2131): after one EIP-712 signed order (D81), a
+  three-of-four validator quorum signs the invocation proof, the EVM
+  transaction and the Solana message with three dedicated threshold keys,
+  with no user party. Verify with
+  `cargo test --locked -p oic-cosign --test o01_disconnected`.
+* `release0` (uvm O02, #2135): a validator signs an EVM transfer only for a
+  finalized ETO reservation. `verify(bundle, cut)` checks the eight
+  authorization records against a cut read from the validator's own
+  finality source. `ExecutorValidator::open` claims the digest-bound nonce
+  before any session. `advance` rechecks the sender, the authority and the
+  grant every round, and `complete` records the signature in the
+  validator's ledger, so a restart returns it. Verify with
+  `cargo test --locked -p oic-cosign --test o02_release0`.
+* `finalized` (uvm O05, #2148): the canonical `Binding` wire form the node
+  sends the signer sidecar, the `CutVerifier` hook, committee admission and
+  per-round rechecks of a fresh binding. Verify with
+  `cargo test --locked -p oic-cosign --test o05_finalized_binding`.
+* `finalized_executor` (uvm O05, D83): `SigningPolicy` selects
+  `Validator3of4` (the default, executor key only) or `UserAssisted2of3`
+  (the existing `CosignValidator`, which keeps the user-held recovery path).
+  Verify with `cargo test --locked -p oic-cosign --test o05_executor`.
+* `spot` (uvm O03.02, #2448): `SpotCosignValidator` checks a reserved spot
+  action binding (order, mandate, profile, permitted action, exact candidate)
+  before the inner validator opens a session, and rechecks it every round.
+  Verify with `cargo test --locked -p oic-cosign --test o03_spot_binding`.
+
 **Restricted Solana profiles for release 0 (not audited; 0xTheSingularity/uvm#2147).**
 `oic_adapter_solana::restricted` adds offline verifiers for the native actions
 of an order: a reserved durable nonce held to its reservation digest and to
