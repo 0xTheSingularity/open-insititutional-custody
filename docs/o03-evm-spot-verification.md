@@ -83,16 +83,18 @@ Both the account and the adapter refuse outer calldata that is not the canonical
 
 The token, router, factory, messenger and portal addresses are the mainnet deployments. Pool derivation reproduces the deployed pools. PancakeSwap V3 USDT/WBNB 0.05% derives to `0x36696169C63e42cd08ce11f5deeBbCeBae652050` from the PoolDeployer `0x41ff9AA7…071c9` and init code hash `6ce8eb47…0f7e2`. Its router is SmartRouter `0x13f4EA83…68Dd4`. The mandate fixtures sign with K02's public test desk key `keccak256("k02-desk")`, owner `0x80E40d1D6B5454B1246276cADC6679B797Fc2D97`. Ethereum USDC/WETH 0.05% derives to `0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640` and Base USDC/WETH 0.05% to `0xd0b53D9277642d899DF5C87A3966A349A798F224`, both from init code hash `e34f199b…b8b54`. PancakeSwap WBNB/USDT derives to `0x16b9a82891338f9bA80E2D6970FddA79D1eb0daE` from `00fb7f63…69bd5`. The BNB output contract is `0x55d398326f99059ff775485246999027b3197955` (BSC-USD, 18 decimals). Executor keys, funded contracts, evidence and amounts are synthetic.
 
-| Fixture | SHA-256 |
+Profile, manifest and mandate rows are SHA-256 or EIP-712 digests. Candidate rows are the release-0 candidate digest (D96), `SHA256(u32be(19) || "OIC/R0/CANDIDATE/v1" || unsigned tx bytes)`, which `oic_cosign::release0::candidate_digest` and `oic_adapter_evm::spot::candidate_digest` both compute and the spot binding compares.
+
+| Fixture | Digest |
 | --- | --- |
 | OrderAccount profile, Ethereum | `b64d812fadf4c28ed66698e5de361d2b93afa478752f7332d91809f82d993925` |
 | OrderAccount profile, Base | `bd870494d4e2db7a15a88e593f377a5e11842f5ac515a925231e22334a6915fd` |
 | OrderAccount profile, BNB (PancakeSwap V3) | `059e824f8810bd7e72beae0d4d0fd33b434a449817534e0ee3d67c7607594efa` |
-| OrderAccount candidate commitment, Ethereum | `cdb86c90e78ff350dda95510209c0fd9f109e024f525babb1fd7d8667d9b0823` |
-| OrderAccount candidate commitment, Base | `4af1116deb1a8d9737b2dd244c859736f32150d96ee5e8f99484ea3e52f6d600` |
-| OrderAccount candidate commitment, BNB | `2b5185b8f7fd1b8113adf08638272f425b4b25b83381a01ab4be578cb8ee173d` |
+| OrderAccount candidate digest, Ethereum | `043c2b1b7cb7ce468a7d71120b28ce0ae37adbb6b428c413fdd6d2b079ce7c40` |
+| OrderAccount candidate digest, Base | `d7400a4b7230349a3945f857e2f7eecb4a2cbfb1531346b19efe624ae0076ace` |
+| OrderAccount candidate digest, BNB | `5b886f97ac53a4944522e94d721f6b2dc8e15dcdd2b0280c0193cc8df85dc9cc` |
 | OrderAccount burn profile, Base | `70210aa467ed77d70365996de6ecc94d03d296ea9813a1458539f887cfba298f` |
-| OrderAccount burn candidate commitment, Base | `d1615c1a15bf93987387aacb61c7939aea3a14998d1674c106dbb0bb0d7591d6` |
+| OrderAccount burn candidate digest, Base | `ce023c56d0e41b8b117efbcdf4d8bb96547dfc1ce23700cbf3577eb21fd4fde0` |
 | Mandate digest, Ethereum | `e3f890673666486e115b65cdc941cf89fd2fb7294a203ae470333b63de2418e2` |
 | legacy profile `ethereum-uniswapv3exactinputsingle-v1` | `0fdd8158e1ed0a50a2a99fea1dc87919815eee506940537eb9ed75b36718ecd8` |
 | legacy profile `base-uniswapv3exactinputsingle-v1` | `c03c37863845d092f8deae4b5e95cf00e74b0c4d0fe785035155b35381f4e8d6` |
@@ -100,9 +102,9 @@ The token, router, factory, messenger and portal addresses are the mainnet deplo
 | legacy profile `base-cctpv2depositforburn-v1` | `bfcad86d48318333b7c27fffa6f5262e482429d479aa5f93c79e6752d601ddac` |
 | legacy profile `ethereum-opportaldeposit-v1` | `6560c737bc3b325d38b5679fb4f43c5e73fb644e617bff344673217e3a76bdb9` |
 | UTH manifest (generation 4) | `8599d0a74bd57ef5686840c7786524bfae8e0d53fada2e6090bbc39c692041b9` |
-| legacy Ethereum swap candidate commitment | `e6de9f6c3b7310e06b0e8b44167b5f54a26c998b8f6028cc5cf7c70b293811ce` |
-| legacy Base swap candidate commitment | `6e6794aea9cb1223ec1c1f66df3273e2f398f407668d94ec5a8e6d70269eeb32` |
-| legacy BNB swap candidate commitment | `d030f69510ecc891dc898f8d53ba585f3225ff1775b9ec3018c9069ece00f1e2` |
+| legacy Ethereum swap candidate digest | `0717cbbd1f4ac4bc20ca7f1db144b6a16d3fce2620889a859a45ad0a5fbf7490` |
+| legacy Base swap candidate digest | `536846722895c2013ba324a2c4347d4b5d215ebb17c4b36c06a2ec604c44ea2a` |
+| legacy BNB swap candidate digest | `565f2a3f01a3c87a5f61bf9879247742dbd40c3ec84b189ab45ea92f7bbcdaf0` |
 
 ## Naman's rulings
 

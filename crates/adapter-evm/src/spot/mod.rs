@@ -191,8 +191,9 @@ pub enum SpotEffect {
 pub struct VerifiedSpot {
     /// Digest of the profile used.
     pub profile_digest: Hash32,
-    /// SHA-256 of the unsigned candidate bytes (O03.02's candidate commitment).
-    pub candidate_commitment: Hash32,
+    /// [`candidate_digest`] of the unsigned candidate bytes, the digest
+    /// O03.02's spot binding compares (D96).
+    pub candidate_digest: Hash32,
     /// The digest the executor signs.
     pub signing_digest: [u8; 32],
     /// Executor nonce spent.
@@ -211,6 +212,22 @@ fn resolve_checked<'m>(manifest: &'m UthManifest, digest: &Hash32, want: &AssetE
         [d] => Err(OicError::scope(format!("token reports {d} decimals; the mapping assumes {}", entry.decimals))),
         _ => Err(OicError::stale_evidence("decimals evidence must be one byte")),
     }
+}
+
+/// Domain of [`candidate_digest`]; equals `oic_cosign::release0::CANDIDATE_DOMAIN`.
+pub const CANDIDATE_DOMAIN: &str = "OIC/R0/CANDIDATE/v1";
+
+/// `SHA256(u32be(len(CANDIDATE_DOMAIN)) || CANDIDATE_DOMAIN || bytes)`:
+/// the release-0 candidate digest (D96), computed here because this crate
+/// does not depend on `oic-cosign`. It equals
+/// `oic_cosign::release0::candidate_digest` for a candidate with these
+/// native unsigned bytes; `oic-cosign`'s `o03_spot_binding` test checks it.
+pub fn candidate_digest(bytes: &[u8]) -> Hash32 {
+    let mut buf = Vec::with_capacity(4 + CANDIDATE_DOMAIN.len() + bytes.len());
+    buf.extend_from_slice(&(CANDIDATE_DOMAIN.len() as u32).to_be_bytes());
+    buf.extend_from_slice(CANDIDATE_DOMAIN.as_bytes());
+    buf.extend_from_slice(bytes);
+    oic_canonical_encoding::sha256(&buf)
 }
 
 /// Verify unsigned spot candidate `bytes` against `order`.
@@ -242,7 +259,7 @@ pub fn verify_spot_action(
     };
     Ok(VerifiedSpot {
         profile_digest: spot.digest()?,
-        candidate_commitment: oic_canonical_encoding::sha256(bytes),
+        candidate_digest: candidate_digest(bytes),
         signing_digest: env.signing_digest,
         nonce: env.tx.nonce,
         worst_case_fee: env.worst_case_fee,

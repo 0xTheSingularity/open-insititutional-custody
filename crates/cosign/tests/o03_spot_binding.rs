@@ -16,6 +16,7 @@ use k256::elliptic_curve::sec1::ToEncodedPoint;
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::{network_binding, transfer_call, EvmAdapter, EvmFeeModel, VERSION_TYPE2};
+use oic_cosign::release0::candidate_digest;
 use oic_cosign::spot::*;
 use oic_cosign::*;
 use oic_crypto_provider::*;
@@ -188,7 +189,7 @@ fn binding(candidate: &Candidate, funded: &[u8]) -> SpotBinding {
         uth_manifest_digest: Hash32([0x4d; 32]),
         profile_digest: Hash32([0x9f; 32]),
         permitted_action: "UniswapV3ExactInputSingle".into(),
-        candidate_commitment: candidate_commitment(candidate),
+        candidate_digest: candidate_digest(candidate),
     }
 }
 
@@ -208,8 +209,10 @@ fn altered_commitments_fail_before_the_claim_and_an_epoch_change_ends_the_round(
     let r = registry(&e.key);
     let candidate = EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, "op-a", AMOUNT, FEE_CEILING)).unwrap();
     let reserved = binding(&candidate, r.wallet.address.as_slice());
-    // The commitment is SHA-256 of the unsigned bytes, as the EVM spot verifier computes it.
-    assert_eq!(candidate_commitment(&candidate), oic_canonical_encoding::sha256(candidate.native_unsigned_bytes.as_slice()));
+    // The binding compares O02's candidate digest (D96), which the EVM spot verifier computes too.
+    assert_eq!(oic_adapter_evm::spot::CANDIDATE_DOMAIN, oic_cosign::release0::CANDIDATE_DOMAIN);
+    assert_eq!(candidate_digest(&candidate), oic_adapter_evm::spot::candidate_digest(candidate.native_unsigned_bytes.as_slice()));
+    assert_ne!(candidate_digest(&candidate), oic_canonical_encoding::sha256(candidate.native_unsigned_bytes.as_slice()));
     let source = Reservations::default();
     source.put(&reservation(root(), "op-a", &r, slot(&r), FEE_CEILING));
     let bindings = Bindings { reserved: Mutex::new(Some(reserved.clone())), epoch: AtomicU64::new(EPOCH) };
@@ -230,7 +233,7 @@ fn altered_commitments_fail_before_the_claim_and_an_epoch_change_ends_the_round(
         (SpotField::UthManifest, SpotBinding { uth_manifest_digest: Hash32([0x4e; 32]), ..reserved.clone() }),
         (SpotField::Profile, SpotBinding { profile_digest: Hash32([0x9e; 32]), ..reserved.clone() }),
         (SpotField::Action, SpotBinding { permitted_action: "CctpV2DepositForBurn".into(), ..reserved.clone() }),
-        (SpotField::Candidate, SpotBinding { candidate_commitment: Hash32([0; 32]), ..reserved.clone() }),
+        (SpotField::Candidate, SpotBinding { candidate_digest: Hash32([0; 32]), ..reserved.clone() }),
     ];
     for (i, (field, presented)) in mutations.iter().enumerate() {
         let session = format!("refused-{i}");
