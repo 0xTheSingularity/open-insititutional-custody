@@ -116,7 +116,7 @@ fn the_order_signature_is_eip712_and_matches_an_independent_vector() {
 fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
     let client = Client::new();
     let auth = authorities(1);
-    let payloads = synthetic_payloads(1, "o01.01");
+    let payloads = test_payloads(1, "o01.01");
     let order = order(&auth, &payloads, "op-o01-01");
     let signed = client.sign(&order).unwrap();
     // Verified once, independently, before the client goes away: k256
@@ -133,7 +133,8 @@ fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
         let vs = rig.validators();
         let p = payloads.get(role);
         assert_eq!(order.actions[n].payload_digest, independent_hash("oic-cosign/executor-payload/v1", p));
-        let done = rig.coordinator().sign(&SigningSessionId::unchecked(format!("o01-01-{n}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
+        let done =
+            rig.coordinator().sign(&SigningSessionId::unchecked(format!("o01-01-{n}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
         let b = auth.binding(role);
         assert!(verify_independently(role, &b.key.public_key, p, &done.signature));
         assert_eq!(done.participants, vec![pid("val-a"), pid("val-b"), pid("val-c")]);
@@ -152,20 +153,22 @@ fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
     );
 }
 
-/// O01.01: a client party in the session, an order under another mandate
-/// or wallet revision, and a changed order are refused before any ledger
+/// O01.01: a client party in the session, an order under another mandate,
+/// wallet revision or UIH root, and a changed order are refused before any ledger
 /// write, even when the user signed them.
 #[test]
 fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let client = Client::new();
     let auth = authorities(1);
-    let payloads = synthetic_payloads(1, "o01.01-refusals");
+    let payloads = test_payloads(1, "o01.01-refusals");
     let base = order(&auth, &payloads, "op-o01-01r");
     let mut other_mandate = base.clone();
     other_mandate.mandate = sha256(b"another mandate");
     let mut other_revision = base.clone();
     other_revision.wallet_revision += 1;
-    let signed = [client.sign(&base).unwrap(), client.sign(&other_mandate).unwrap(), client.sign(&other_revision).unwrap()];
+    let mut other_uih = base.clone();
+    other_uih.uih_root = sha256(b"another UIH root");
+    let signed = [client.sign(&base).unwrap(), client.sign(&other_mandate).unwrap(), client.sign(&other_revision).unwrap(), client.sign(&other_uih).unwrap()];
     client.disconnect();
     let mut tampered = signed[0].clone();
     tampered.order.uih_root = sha256(b"swapped UIH root");
@@ -175,17 +178,25 @@ fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let vs = rig.validators();
     let p = payloads.get(role);
     let coordinator = rig.coordinator();
-    let cases: [(&str, &SignedOrder, ExecutorAbort); 3] = [
+    let cases: [(&str, &SignedOrder, ExecutorAbort); 4] = [
         ("mandate", &signed[1], ExecutorAbort::OrderDiffers(OrderField::Mandate)),
         ("wallet_revision", &signed[2], ExecutorAbort::OrderDiffers(OrderField::WalletRevision)),
+        ("uih_root", &signed[3], ExecutorAbort::OrderDiffers(OrderField::UihRoot)),
         ("tampered_after_signing", &tampered, ExecutorAbort::OrderSignature(OicError::invalid_signature("order signature: not the enrolled owner"))),
     ];
     for (name, o, want) in cases {
-        let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-01r-{name}")), role, o, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-01r-{name}")), role, o, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
         assert_eq!(err.abort, want, "{name}");
         assert!(err.opened.is_empty() && err.abort.before_claim(), "{name}");
         // Each validator refuses on its own too.
-        let req = ExecutorRequest { session_id: SigningSessionId::unchecked(name), role, order: o, payload: p, participants: vec![pid("val-a"), pid("val-b"), pid("val-c")] };
+        let req = ExecutorRequest {
+            session_id: SigningSessionId::unchecked(name),
+            role,
+            order: o,
+            payload: p,
+            native: payloads.native(role),
+            participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+        };
         assert_eq!(vs[0].open(&req).unwrap_err(), want, "{name}");
         record("o01.01-refusal", json!({"case": name, "abort": format!("{:?}", err.abort), "opened": 0}));
     }
@@ -193,7 +204,7 @@ fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let user = ParticipantId::unchecked(format!("sw-user:{}", hex(&root().0 .0)));
     let client_party = Unchecked { participant: user.clone(), provider: rig.providers[3].as_ref(), ledger: &rig.ledgers[3], claims: auth.digest(role) };
     let with_user: Vec<&dyn ExecutorLink> = vec![&vs[0], &vs[1], &client_party];
-    let err = coordinator.sign(&SigningSessionId::unchecked("o01-01r-user"), role, &signed[0], p, &with_user, relay(role)).unwrap_err();
+    let err = coordinator.sign(&SigningSessionId::unchecked("o01-01r-user"), role, &signed[0], p, payloads.native(role), &with_user, relay(role)).unwrap_err();
     assert_eq!(err.abort, ExecutorAbort::NotMember(user));
     assert!(err.opened.is_empty());
     assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4], "nothing reached any ledger");
@@ -217,7 +228,7 @@ fn the_three_authorities_are_separate_and_every_substitution_is_refused() {
             "fingerprint": hex(&b.key_fingerprint().0), "membership": hex(&b.membership_digest().unwrap().0), "network": b.key.networks[0].as_str()}),
         );
     }
-    let build = |bs: Vec<ExecutorBinding>| ExecutorAuthorities::new(mandate(), bs, &protected(), AuthorityPolicy::REHEARSAL).err();
+    let build = |bs: Vec<ExecutorBinding>| ExecutorAuthorities::new(mandate(), uih_root(), bs, &protected(), AuthorityPolicy::REHEARSAL).err();
     assert!(build(bindings.clone()).is_none(), "the approved bindings pass");
 
     let mut matrix = Vec::new();
@@ -278,14 +289,15 @@ fn the_three_authorities_are_separate_and_every_substitution_is_refused() {
 fn a_payload_for_another_roles_key_opens_no_session() {
     let client = Client::new();
     let auth = authorities(1);
-    let payloads = synthetic_payloads(1, "o01.02-cross");
+    let payloads = test_payloads(1, "o01.02-cross");
     let signed = client.sign(&order(&auth, &payloads, "op-o01-02")).unwrap();
     client.disconnect();
     let rig = Rig::new(ExecutorRole::Invocation, 1, &client, 11);
     let vs = rig.validators();
     // The Solana payload, signed by the user for the Solana role, presented to the invocation key.
     let mut cross = payloads.get(ExecutorRole::SolanaExecution).clone();
-    let err = rig.coordinator().sign(&SigningSessionId::unchecked("o01-02-cross"), ExecutorRole::Invocation, &signed, &cross, &links(&vs, &[0, 1, 2]), &FrostRelay).unwrap_err();
+    let err =
+        rig.coordinator().sign(&SigningSessionId::unchecked("o01-02-cross"), ExecutorRole::Invocation, &signed, &cross, None, &links(&vs, &[0, 1, 2]), &FrostRelay).unwrap_err();
     assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Action(ExecutorRole::Invocation)));
     cross.required_key_id = key_id(ExecutorRole::Invocation);
     let req = ExecutorRequest {
@@ -293,6 +305,7 @@ fn a_payload_for_another_roles_key_opens_no_session() {
         role: ExecutorRole::Invocation,
         order: &signed,
         payload: &cross,
+        native: None,
         participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
     };
     assert_eq!(vs[1].open(&req).unwrap_err(), ExecutorAbort::OrderDiffers(OrderField::Action(ExecutorRole::Invocation)));
@@ -308,7 +321,7 @@ fn the_coordinator_completes_without_a_user_and_stops_on_a_mismatch_or_a_provide
     let client = Client::new();
     let auth = authorities(1);
     for (n, role) in [ExecutorRole::SolanaExecution, ExecutorRole::EvmExecution].into_iter().enumerate() {
-        let payloads = synthetic_payloads(1, &format!("o01.03-{n}"));
+        let payloads = test_payloads(1, &format!("o01.03-{n}"));
         let signed = client.sign(&order(&auth, &payloads, &format!("op-o01-03-{n}"))).unwrap();
         let rig = Rig::new(role, 1, &client, 300 + 10 * n as u64);
         let vs = rig.validators();
@@ -319,7 +332,7 @@ fn the_coordinator_completes_without_a_user_and_stops_on_a_mismatch_or_a_provide
         let mut renamed = Faulty::new(&vs[1]);
         renamed.on_send = Box::new(|m: &mut PeerMessage| m.session_id = SigningSessionId::unchecked("someone-elses-session"));
         let set: Vec<&dyn ExecutorLink> = vec![&vs[0], &renamed, &vs[2]];
-        let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-03-mismatch-{n}")), role, &signed, p, &set, relay(role)).unwrap_err();
+        let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-03-mismatch-{n}")), role, &signed, p, payloads.native(role), &set, relay(role)).unwrap_err();
         assert!(matches!(&err.abort, ExecutorAbort::SessionMismatch { got, .. } if got.as_str() == "someone-elses-session"), "{:?}", err.abort);
         assert_eq!(err.opened.len(), 3);
         assert!(vs.iter().all(|v| v.open_sessions() == 0), "every opened session aborted");
@@ -340,7 +353,7 @@ fn the_coordinator_completes_without_a_user_and_stops_on_a_mismatch_or_a_provide
             let _ = provider.abort_session(&s2, "injected provider abort");
         });
         let set: Vec<&dyn ExecutorLink> = vec![&vs[0], &vs[1], &dropped];
-        let err = coordinator.sign(&session, role, &signed, p, &set, relay(role)).unwrap_err();
+        let err = coordinator.sign(&session, role, &signed, p, payloads.native(role), &set, relay(role)).unwrap_err();
         assert!(matches!(&err.abort, ExecutorAbort::Provider { participant, .. } | ExecutorAbort::Aborted { participant, .. } if *participant == pid("val-c")), "{:?}", err.abort);
         assert!(vs.iter().all(|v| v.open_sessions() == 0));
         assert_eq!(rig.consumed(), 0);
@@ -350,7 +363,7 @@ fn the_coordinator_completes_without_a_user_and_stops_on_a_mismatch_or_a_provide
         );
 
         // A clean retry under the same claims completes.
-        let done = coordinator.sign(&SigningSessionId::unchecked(format!("o01-03-ok-{n}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
+        let done = coordinator.sign(&SigningSessionId::unchecked(format!("o01-03-ok-{n}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
         assert!(verify_independently(role, &auth.binding(role).key.public_key, p, &done.signature));
         assert!(vs.iter().all(|v| v.open_sessions() == 0));
         assert!(done.participants.iter().all(|q| q.as_str().starts_with("val-")), "validators only");
@@ -361,4 +374,70 @@ fn the_coordinator_completes_without_a_user_and_stops_on_a_mismatch_or_a_provide
         );
     }
     assert_eq!(client.signatures.load(Ordering::SeqCst), 2);
+}
+
+/// Finding 2 of the O01 review: only a FROST session has a coordinator
+/// step. On a cggmp24 (EVM) session a message from the coordinator's id is
+/// refused, and on every session a validator refuses a message addressed
+/// to another party; either refusal aborts the session with no share.
+/// The coordinator refuses a validator that sends under another id.
+#[test]
+fn a_forged_coordinator_message_or_a_message_for_another_party_is_refused() {
+    let client = Client::new();
+    let auth = authorities(1);
+    let payloads = test_payloads(1, "o01.forged");
+    let signed = client.sign(&order(&auth, &payloads, "op-o01-forged")).unwrap();
+    client.disconnect();
+    let parts = vec![pid("val-a"), pid("val-b"), pid("val-c")];
+    for (n, role) in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution].into_iter().enumerate() {
+        let rig = Rig::new(role, 1, &client, 900 + 10 * n as u64);
+        let vs = rig.validators();
+        let p = payloads.get(role);
+        // val-a and val-b open a session; val-b's first message is the template.
+        let open = |name: &str| {
+            let req = ExecutorRequest {
+                session_id: SigningSessionId::unchecked(format!("{name}-{}", role_name(role))),
+                role,
+                order: &signed,
+                payload: p,
+                native: payloads.native(role),
+                participants: parts.clone(),
+            };
+            vs[0].open(&req).unwrap();
+            let ProtocolStep::Send(msgs) = vs[1].open(&req).unwrap() else { panic!("val-b sends first") };
+            vs[1].abort(&req.session_id);
+            (req.session_id, msgs.into_iter().next().unwrap())
+        };
+        type Forgery = (&'static str, fn(&mut PeerMessage), ExecutorAbort);
+        let mut cases: Vec<Forgery> = vec![("to_another_party", |m: &mut PeerMessage| m.to = Some(pid("val-c")), ExecutorAbort::UnexpectedParticipant(pid("val-c")))];
+        if !role.has_relay() {
+            cases.push((
+                "from_coordinator",
+                |m: &mut PeerMessage| m.from = ParticipantId::unchecked(COORDINATOR),
+                ExecutorAbort::UnexpectedParticipant(ParticipantId::unchecked(COORDINATOR)),
+            ));
+        }
+        for (name, forge, want) in cases {
+            let (session, mut m) = open(name);
+            forge(&mut m);
+            assert_eq!(vs[0].advance(&session, &m).unwrap_err(), want, "{} {name}", role_name(role));
+            assert_eq!(vs[0].open_sessions(), 0, "{name}: the session is aborted");
+            record("o01-forged", json!({"role": role_name(role), "case": name, "refusal": format!("{want:?}")}));
+        }
+        // The unchanged message is accepted, so the refusals above are the forgery's.
+        let (session, m) = open("control");
+        assert!(vs[0].advance(&session, &m).is_ok());
+        vs[0].abort(&session);
+        assert_eq!(rig.consumed(), 0, "no share left any validator");
+
+        // A validator that sends as the coordinator is refused by the coordinator.
+        let mut forger = Faulty::new(&vs[1]);
+        forger.on_send = Box::new(|m: &mut PeerMessage| m.from = ParticipantId::unchecked(COORDINATOR));
+        let set: Vec<&dyn ExecutorLink> = vec![&vs[0], &forger, &vs[2]];
+        let err = rig.coordinator().sign(&SigningSessionId::unchecked(format!("o01-forged-{n}")), role, &signed, p, payloads.native(role), &set, relay(role)).unwrap_err();
+        assert_eq!(err.abort, ExecutorAbort::UnexpectedParticipant(ParticipantId::unchecked(COORDINATOR)));
+        assert_eq!(err.party, Some(pid("val-b")));
+        assert!(vs.iter().all(|v| v.open_sessions() == 0));
+        assert_eq!(rig.consumed(), 0);
+    }
 }

@@ -27,9 +27,9 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
     let client = Client::new();
     let current = authorities(2);
     let old = authorities(1);
-    let payloads = synthetic_payloads(2, "o01.09");
+    let payloads = test_payloads(2, "o01.09");
     let signed = client.sign(&order(&current, &payloads, "op-o01-09")).unwrap();
-    let old_payloads = synthetic_payloads(1, "o01.09");
+    let old_payloads = test_payloads(1, "o01.09");
     let signed_old = client.sign(&order(&old, &old_payloads, "op-o01-09-old")).unwrap();
     client.disconnect();
     for (r, role) in ExecutorRole::ALL.into_iter().enumerate() {
@@ -45,7 +45,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
         // All-current control.
         let rig = Rig::new(role, 2, &client, 9_000 + 100 * r as u64);
         let vs = rig.validators();
-        let done = rig.coordinator().sign(&sid(format!("o01-09-control-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
+        let done = rig.coordinator().sign(&sid(format!("o01-09-control-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
         assert!(verify_independently(role, &b2.key.public_key, p, &done.signature));
         assert!(!verify_independently(role, &b1.key.public_key, p, &done.signature), "not a signature of the old key");
         record("o01.09", fields("control", None, &rig));
@@ -54,10 +54,17 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
         let rig = Rig::mixed(role, 2, [2, 2, 1, 2], &client, 9_050 + 100 * r as u64);
         let vs = rig.validators();
         assert!(!vs[2].is_current(role));
-        let err = rig.coordinator().sign(&sid(format!("o01-09-stale-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = rig.coordinator().sign(&sid(format!("o01-09-stale-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::StaleParticipant(pid("val-c")));
         assert!(err.opened.is_empty());
-        let req = ExecutorRequest { session_id: sid(format!("direct-{r}")), role, order: &signed, payload: p, participants: vec![pid("val-a"), pid("val-b"), pid("val-c")] };
+        let req = ExecutorRequest {
+            session_id: sid(format!("direct-{r}")),
+            role,
+            order: &signed,
+            payload: p,
+            native: payloads.native(role),
+            participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+        };
         assert_eq!(vs[2].open(&req).unwrap_err(), ExecutorAbort::StaleParticipant(pid("val-c")), "the stale validator refuses itself");
         assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4]);
         record("o01.09", fields("coordinator_open", Some(&err.abort), &rig));
@@ -67,7 +74,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
         // before any share leaves.
         let liar = Unchecked { participant: pid("val-c"), provider: rig.providers[2].as_ref(), ledger: &rig.ledgers[2], claims: current.digest(role) };
         let set: Vec<&dyn ExecutorLink> = vec![&liar, &vs[0], &vs[1]];
-        let err = rig.coordinator().sign(&sid(format!("o01-09-liar-{r}")), role, &signed, p, &set, relay(role)).unwrap_err();
+        let err = rig.coordinator().sign(&sid(format!("o01-09-liar-{r}")), role, &signed, p, payloads.native(role), &set, relay(role)).unwrap_err();
         assert!(
             matches!(&err.abort, ExecutorAbort::WrongEpoch { from, key_epoch, expected } if *from == pid("val-c") && *key_epoch == Epoch(1) && *expected == Epoch(2)),
             "{:?}",
@@ -82,11 +89,16 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
         // coordinator that still holds them.
         let rig = Rig::new(role, 2, &client, 9_080 + 100 * r as u64);
         let vs = rig.validators();
-        let err = rig.coordinator().sign(&sid(format!("o01-09-old-order-{r}")), role, &signed_old, old_payloads.get(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = rig
+            .coordinator()
+            .sign(&sid(format!("o01-09-old-order-{r}")), role, &signed_old, old_payloads.get(role), old_payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role))
+            .unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Executor(role)));
         record("o01.09", fields("order", Some(&err.abort), &rig));
         let stale_coordinator = ExecutorCoordinator::new(&old, &rig.orders, &rig.grants);
-        let err = stale_coordinator.sign(&sid(format!("o01-09-old-coord-{r}")), role, &signed_old, old_payloads.get(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = stale_coordinator
+            .sign(&sid(format!("o01-09-old-coord-{r}")), role, &signed_old, old_payloads.get(role), old_payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role))
+            .unwrap_err();
         assert!(matches!(err.abort, ExecutorAbort::StaleParticipant(_)), "{:?}", err.abort);
         // Even if the old coordinator skipped its own check, each current validator refuses at open.
         let req = ExecutorRequest {
@@ -94,6 +106,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
             role,
             order: &signed_old,
             payload: old_payloads.get(role),
+            native: old_payloads.native(role),
             participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
         };
         assert_eq!(vs[0].open(&req).unwrap_err(), ExecutorAbort::OrderDiffers(OrderField::Executor(role)));
@@ -101,7 +114,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
         record("o01.09", fields("validator_open", Some(&err.abort), &rig));
 
         // The current quorum still signs afterwards.
-        let done = rig.coordinator().sign(&sid(format!("o01-09-after-{r}")), role, &signed, p, &links(&vs, &[1, 2, 3]), relay(role)).unwrap();
+        let done = rig.coordinator().sign(&sid(format!("o01-09-after-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[1, 2, 3]), relay(role)).unwrap();
         assert!(verify_independently(role, &b2.key.public_key, p, &done.signature));
     }
 }
@@ -113,7 +126,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
 fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_the_grant() {
     let client = Client::new();
     let auth = authorities(1);
-    let payloads = synthetic_payloads(1, "o01.10");
+    let payloads = test_payloads(1, "o01.10");
     let signed = client.sign(&order(&auth, &payloads, "op-o01-10")).unwrap();
     let mut short = order(&auth, &payloads, "op-o01-10-short");
     short.action_expiry_height = 180;
@@ -128,7 +141,7 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
             let rig = Rig::new(role, 1, &client, 10_000 + 100 * r as u64 + head);
             rig.grants.set_head(head);
             let vs = rig.validators();
-            let out = rig.coordinator().sign(&sid(format!("o01-10-h{head}-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role));
+            let out = rig.coordinator().sign(&sid(format!("o01-10-h{head}-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role));
             match head {
                 199 => assert!(verify_independently(role, &auth.binding(role).key.public_key, p, &out.as_ref().unwrap().signature)),
                 _ => {
@@ -145,7 +158,7 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
         let rig = Rig::new(role, 1, &client, 10_500 + 100 * r as u64);
         rig.grants.revoke();
         let vs = rig.validators();
-        let err = rig.coordinator().sign(&sid(format!("o01-10-revoked-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = rig.coordinator().sign(&sid(format!("o01-10-revoked-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::GrantRevoked);
         assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4]);
         events.push(json!({"event": "revoked_before_open", "outcome": format!("{:?}", err.abort), "consumed": 0, "claims": 0}));
@@ -173,7 +186,7 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
                 })
                 .collect();
             let set: Vec<&dyn ExecutorLink> = wrapped.iter().map(|f| f as &dyn ExecutorLink).collect();
-            let err = rig.coordinator().sign(&sid(format!("o01-10-{name}-{r}")), role, &signed, p, &set, relay(role)).unwrap_err();
+            let err = rig.coordinator().sign(&sid(format!("o01-10-{name}-{r}")), role, &signed, p, payloads.native(role), &set, relay(role)).unwrap_err();
             let want = if change == 0 { ExecutorAbort::GrantRevoked } else { ExecutorAbort::GrantExpired { expiry_height: GRANT_EXPIRY, head: GRANT_EXPIRY } };
             assert_eq!(err.abort, want, "{name}");
             assert_eq!(err.opened.len(), 3, "{name}: refused after opening");
@@ -190,12 +203,19 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
         let vs = rig.validators();
         let coordinator = rig.coordinator();
         rig.grants.set_head(200);
-        let req = ExecutorRequest { session_id: sid(format!("replay-{r}")), role, order: &signed, payload: p, participants: vec![pid("val-a"), pid("val-b"), pid("val-c")] };
-        assert!(coordinator.sign(&sid(format!("o01-10-at200-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).is_err());
+        let req = ExecutorRequest {
+            session_id: sid(format!("replay-{r}")),
+            role,
+            order: &signed,
+            payload: p,
+            native: payloads.native(role),
+            participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+        };
+        assert!(coordinator.sign(&sid(format!("o01-10-at200-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).is_err());
         assert!(vs[0].open(&req).is_err());
         let before = rig.ledger_state();
         rig.grants.set_head(199);
-        let err = coordinator.sign(&sid(format!("o01-10-replay199-{r}")), role, &signed, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = coordinator.sign(&sid(format!("o01-10-replay199-{r}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::GrantExpired { expiry_height: GRANT_EXPIRY, head: 200 }, "the older head does not revive the grant");
         assert_eq!(vs[0].open(&req).unwrap_err(), ExecutorAbort::GrantExpired { expiry_height: GRANT_EXPIRY, head: 200 });
         assert_eq!(rig.ledger_state(), before, "consumed state and claims unchanged");
@@ -205,7 +225,7 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
         let rig = Rig::new(role, 1, &client, 11_000 + 100 * r as u64);
         rig.grants.set_head(185);
         let vs = rig.validators();
-        let err = rig.coordinator().sign(&sid(format!("o01-10-action-{r}")), role, &signed_short, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        let err = rig.coordinator().sign(&sid(format!("o01-10-action-{r}")), role, &signed_short, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::ActionExpired { expiry_height: 180, head: 185 });
         events.push(json!({"event": "action_expired_at_185", "outcome": format!("{:?}", err.abort), "consumed": 0, "claims": 0}));
 

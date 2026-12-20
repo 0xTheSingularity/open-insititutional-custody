@@ -17,8 +17,10 @@ mod o01;
 use o01::*;
 use oic_canonical_encoding::sha256;
 use oic_cosign::executor::*;
+use oic_crypto_provider::*;
 use oic_domain_types::*;
 use serde_json::json;
+use std::collections::VecDeque;
 
 const ROLE: ExecutorRole = ExecutorRole::Invocation;
 
@@ -88,7 +90,7 @@ fn the_quorum_signs_the_exact_challenge_and_every_change_is_refused() {
     let pre = c.preimage();
     assert_eq!(pre.as_slice(), assembled(&c).as_slice(), "matches the independently assembled 120-byte vector");
     assert_eq!(pre.len(), 120);
-    let mut payloads = synthetic_payloads(1, "o01.04");
+    let mut payloads = test_payloads(1, "o01.04");
     payloads.0.insert(ROLE, payload(ROLE, 1, &pre));
     let signed = client.sign(&order(&auth, &payloads, "op-o01-04")).unwrap();
     client.disconnect();
@@ -97,7 +99,7 @@ fn the_quorum_signs_the_exact_challenge_and_every_change_is_refused() {
     let coordinator = rig.coordinator();
     let leaf = auth.binding(ROLE).key.public_key.bytes.as_slice().to_vec();
 
-    let done = coordinator.sign(&SigningSessionId::unchecked("o01-04"), ROLE, &signed, payloads.get(ROLE), &links(&vs, &[1, 2, 3]), &FrostRelay).unwrap();
+    let done = coordinator.sign(&SigningSessionId::unchecked("o01-04"), ROLE, &signed, payloads.get(ROLE), None, &links(&vs, &[1, 2, 3]), &FrostRelay).unwrap();
     let sig = done.signature.bytes.as_slice().to_vec();
     assert_eq!(sig.len(), 64);
     assert!(dalek_ok(&leaf, &pre, &sig), "the aggregate verifies under the leaf");
@@ -125,7 +127,7 @@ fn the_quorum_signs_the_exact_challenge_and_every_change_is_refused() {
         assert_ne!(changed, pre, "{field}");
         assert!(!dalek_ok(&leaf, &changed, &sig), "{field}: the proof does not carry over");
         let err = coordinator
-            .sign(&SigningSessionId::unchecked(format!("o01-04-{field}")), ROLE, &signed, &payload(ROLE, 1, &changed), &links(&vs, &[0, 1, 2]), &FrostRelay)
+            .sign(&SigningSessionId::unchecked(format!("o01-04-{field}")), ROLE, &signed, &payload(ROLE, 1, &changed), None, &links(&vs, &[0, 1, 2]), &FrostRelay)
             .unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Action(ROLE)), "{field}");
         assert!(err.opened.is_empty());
@@ -147,28 +149,30 @@ fn the_quorum_signs_the_exact_challenge_and_every_change_is_refused() {
         assert!(!dalek_ok(k, &pre, &sig), "{name}");
         record("o01.04-key-substitution", json!({"key": name, "verdict": false}));
     }
+    // The Solana executor signs only a Solana candidate, so its validators
+    // refuse the preimage even under an order that names it...
     let sol_rig = Rig::new(ExecutorRole::SolanaExecution, 1, &client, 450);
     let sol_vs = sol_rig.validators();
-    let mut sol_payloads = synthetic_payloads(1, "o01.04-sol");
+    let mut sol_payloads = test_payloads(1, "o01.04-sol");
     sol_payloads.0.insert(ExecutorRole::SolanaExecution, payload(ExecutorRole::SolanaExecution, 1, &pre));
     let signer = Client::new();
     let sol_order = signer.sign(&order(&auth, &sol_payloads, "op-o01-04-sol")).unwrap();
-    let sol = sol_rig
-        .coordinator()
-        .sign(
-            &SigningSessionId::unchecked("o01-04-sol"),
-            ExecutorRole::SolanaExecution,
-            &sol_order,
-            sol_payloads.get(ExecutorRole::SolanaExecution),
-            &links(&sol_vs, &[0, 1, 2]),
-            &FrostRelay,
-        )
-        .unwrap();
-    assert!(dalek_ok(&solana, &pre, sol.signature.bytes.as_slice()));
-    assert!(!dalek_ok(&leaf, &pre, sol.signature.bytes.as_slice()), "an executor key cannot stand in for the leaf");
+    let pre_payload = sol_payloads.get(ExecutorRole::SolanaExecution);
+    let sol_links = links(&sol_vs, &[0, 1, 2]);
+    let sid = SigningSessionId::unchecked("o01-04-sol");
+    for native in [None, sol_payloads.native(ExecutorRole::SolanaExecution)] {
+        let err = sol_rig.coordinator().sign(&sid, ExecutorRole::SolanaExecution, &sol_order, pre_payload, native, &sol_links, &FrostRelay).unwrap_err();
+        assert!(matches!(err.abort, ExecutorAbort::Candidate(_) | ExecutorAbort::OrderDiffers(OrderField::Action(ExecutorRole::SolanaExecution))), "{:?}", err.abort);
+    }
+    assert_eq!(sol_rig.ledger_state(), vec![(0, 0, 0); 4]);
+    // ...and the Solana quorum's signature over the same bytes, made at
+    // the backend, does not verify under the leaf.
+    let sol = backend_sign(&sol_rig, pre_payload);
+    assert!(dalek_ok(&solana, &pre, sol.bytes.as_slice()));
+    assert!(!dalek_ok(&leaf, &pre, sol.bytes.as_slice()), "an executor key cannot stand in for the leaf");
     // And the invocation role refuses a payload for the executor key.
     let err = coordinator
-        .sign(&SigningSessionId::unchecked("o01-04-swap"), ROLE, &signed, &payload(ExecutorRole::SolanaExecution, 1, &pre), &links(&vs, &[0, 1, 2]), &FrostRelay)
+        .sign(&SigningSessionId::unchecked("o01-04-swap"), ROLE, &signed, &payload(ExecutorRole::SolanaExecution, 1, &pre), None, &links(&vs, &[0, 1, 2]), &FrostRelay)
         .unwrap_err();
     assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Action(ROLE)));
 
@@ -186,6 +190,37 @@ fn the_quorum_signs_the_exact_challenge_and_every_change_is_refused() {
         "participants": done.participants,
         "solana_executor_public_key": hex(&solana),
     }));
+}
+
+/// A 3-of-4 FROST session over `payload` run straight on the rig's backends,
+/// with none of the executor's checks.
+fn backend_sign(rig: &Rig, payload: &NativeSigningPayload) -> SignatureBytes {
+    let ids = [pid("val-a"), pid("val-b"), pid("val-c")];
+    let sid = SigningSessionId::unchecked("o01-04-backend");
+    let key = &payload.required_key_id;
+    let (mut queue, mut shares, mut seen) = (VecDeque::new(), Vec::new(), Vec::new());
+    let mut absorb = |i: usize, step: ProtocolStep, queue: &mut VecDeque<PeerMessage>| match step {
+        ProtocolStep::Send(m) => queue.extend(m),
+        ProtocolStep::Share(s) => shares.push((ids[i].clone(), s)),
+        other => assert!(matches!(other, ProtocolStep::Waiting), "{other:?}"),
+    };
+    for i in 0..3 {
+        absorb(i, rig.providers[i].start_signing_session(&sid, key, payload, &ids, &rig.ledgers[i], Epoch(1)).unwrap(), &mut queue);
+    }
+    loop {
+        while let Some(m) = queue.pop_front() {
+            for i in (0..3).filter(|i| ids[*i] != m.from && m.to.as_ref().is_none_or(|to| *to == ids[*i])) {
+                absorb(i, rig.providers[i].advance_protocol(&sid, &m, &rig.ledgers[i]).unwrap(), &mut queue);
+            }
+            seen.push(m);
+        }
+        let relayed = FrostRelay.relay(&seen, payload, &ids).unwrap();
+        if relayed.is_empty() {
+            break;
+        }
+        queue.extend(relayed);
+    }
+    rig.providers[0].aggregate(&sid, &shares).unwrap()
 }
 
 /// The committed vector must match what the code produces; `O01_WRITE_VECTORS=1`
