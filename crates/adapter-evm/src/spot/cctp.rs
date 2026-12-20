@@ -6,8 +6,9 @@
 //! argument: the messenger deployment and burn token come from the
 //! profile, the mint recipient must be the Solana token account named by
 //! independently authenticated [`SolanaRecipient`] evidence (O04 owns that
-//! verification), the caller follows [`CallerPolicy`] and the board's D14
-//! default (pinned), the fee may not exceed the ceiling, and the finality
+//! verification), the caller follows [`CallerPolicy`] (D113 (c), which
+//! replaces D14: by default the caller is zero and anyone may mint to the
+//! fixed recipient), the fee may not exceed the ceiling, and the finality
 //! threshold must be the signed one.
 
 use super::abi::{require_canonical, split_selector, word_addr, word_u128, Args, Enc, Tok};
@@ -94,9 +95,10 @@ pub struct SolanaRecipient {
 /// Who may submit the mint on the destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CallerPolicy {
-    /// Only this caller (the relay); D14's default.
+    /// Only this caller (a relay). Not the default since D113; an order
+    /// may still pin one.
     Pinned([u8; 32]),
-    /// Anyone; needs [`SpotPolicy::allow_zero_cctp_caller`].
+    /// Anyone: `destinationCaller` is zero (D113 (c), the default).
     Anyone,
 }
 
@@ -128,8 +130,9 @@ pub struct BurnTerms {
 /// burn token, amount, domain or finality threshold, a fee above the
 /// ceiling, a recipient that is not the authenticated token account, a
 /// destination mint the order did not approve, a missing account the
-/// policy does not let us create, a caller other than the pinned one, and
-/// a zero caller unless both the order and [`SpotPolicy`] permit it.
+/// policy does not let us create, a caller other than the one the order's
+/// [`CallerPolicy`] names, and a zero caller under
+/// [`SpotPolicy::refuse_zero_cctp_caller`] (the rejected D14 path).
 pub fn verify_cctp_burn(call: &ExecutorCall, venue: &VenueDeployment, terms: &BurnTerms, policy: &SpotPolicy) -> OicResult<DepositForBurn> {
     let VenueDeployment::CctpV2 { token_messenger, burn_token } = venue else {
         return Err(OicError::scope("spot profile venue is not CCTP v2"));
@@ -165,9 +168,9 @@ pub fn verify_cctp_burn(call: &ExecutorCall, venue: &VenueDeployment, terms: &Bu
     }
     match &terms.caller {
         CallerPolicy::Pinned(c) if b.destination_caller == *c && *c != [0u8; 32] => {}
-        CallerPolicy::Anyone if b.destination_caller == [0u8; 32] && policy.allow_zero_cctp_caller => {}
+        CallerPolicy::Anyone if b.destination_caller == [0u8; 32] && !policy.refuse_zero_cctp_caller => {}
         CallerPolicy::Anyone if b.destination_caller == [0u8; 32] => {
-            return Err(OicError::unverifiable("a zero destination caller needs explicit permission (SpotPolicy::allow_zero_cctp_caller, D14)"))
+            return Err(OicError::unverifiable("a zero destination caller is refused under SpotPolicy::refuse_zero_cctp_caller (the D14 path D113 replaced)"))
         }
         _ => return Err(OicError::unverifiable("destination caller differs from the approved delivery authority")),
     }

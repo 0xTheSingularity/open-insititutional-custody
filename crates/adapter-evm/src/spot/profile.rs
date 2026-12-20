@@ -129,7 +129,7 @@ pub struct OrderAccountBurnRoute {
     pub destination_domain: u32,
     /// Mint recipient.
     pub mint_recipient: Hash32,
-    /// Destination caller (the relay, D14).
+    /// Destination caller: zero by default (D113 (c)), or a relay an order pins.
     pub destination_caller: Hash32,
 }
 
@@ -237,14 +237,16 @@ pub fn select_profile<'a>(enrolled: &'a [SpotProfile], reserved: Option<&SpotPro
     Ok(profile)
 }
 
-/// Naman's rulings (D14, D63, D73-D75), on by default. Each non-default
+/// Naman's rulings (D63, D73-D75, D113), on by default. Each non-default
 /// setting is a rejected path kept only so its tests keep running. Every
 /// verifier takes one; [`SpotPolicy::default`] is the reviewed setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpotPolicy {
-    /// O03.08 / D14: accept a CCTP burn whose `destinationCaller` is zero
-    /// (anyone may mint). Default `false`: pin the relay.
-    pub allow_zero_cctp_caller: bool,
+    /// O03.08: refuse a CCTP burn whose `destinationCaller` is zero, as
+    /// D14 did. Default `false`: D113 (c) replaces D14, so the caller is
+    /// zero and anyone may mint to the fixed recipient. Kept only for its
+    /// test.
+    pub refuse_zero_cctp_caller: bool,
     /// O03.06/O03.07: accept a minimum output above the signed floor.
     /// Default `false`: the floor must equal the signed value exactly.
     pub allow_stricter_min_out: bool,
