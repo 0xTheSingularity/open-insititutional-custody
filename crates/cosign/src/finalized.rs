@@ -12,8 +12,10 @@
 //!   at [`BINDING_VERSION`]. Every field is mandatory: digests carry an exact
 //!   length, ids and the proof are bounded, and unknown versions and
 //!   trailing bytes are refused. [`check_frame_len`] bounds the socket frame.
-//! * [`CutVerifier`] authenticates the cut. O02's finalized-binding verifier
-//!   plugs in here.
+//! * [`CutVerifier`] authenticates the cut and the owner's signed order it
+//!   holds. [`crate::finalized_cut::Release0Cut`] is the production
+//!   verifier: a validator-set certificate over the cut, then O02's
+//!   [`crate::release0::verify`] over the cut's records.
 //! * [`Committee::admit`] admits only members of the provisioned validator
 //!   roster, at the binding's key epoch, each once, at least `threshold` of
 //!   them. A user party is not a member, so it contributes no rounds.
@@ -30,6 +32,7 @@
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o05_finalized_binding`
 
+use crate::release0::SignedOrder;
 use crate::{check_candidate, CheckedCandidate, CosignAbort, FinalizedReservation};
 use oic_adapter_api::{ChainAdapter, VerifyContext};
 use oic_crypto_provider::{length_prefixed, NativeNonceSlot, PeerMessage, RootId};
@@ -149,6 +152,8 @@ pub enum BindingRefusal {
     Reservation(&'static str),
     /// The candidate's bytes are not the authorized ones.
     CandidateCommitment,
+    /// The owner's signed order does not authorize this binding or payload.
+    Order(&'static str),
     /// The committee refused the participants or a message.
     Committee(CommitteeRefusal),
     /// The co-sign engine refused or failed.
@@ -190,6 +195,7 @@ impl fmt::Display for BindingRefusal {
             BindingRefusal::Changed(field) => write!(f, "{field} changed since the session opened"),
             BindingRefusal::Reservation(field) => write!(f, "binding {field} differs from the reservation"),
             BindingRefusal::CandidateCommitment => f.write_str("candidate bytes are not the authorized candidate"),
+            BindingRefusal::Order(field) => write!(f, "owner's order refused: {field}"),
             BindingRefusal::Committee(r) => write!(f, "committee refused: {r}"),
             BindingRefusal::Cosign(a) => write!(f, "{a}"),
         }
@@ -219,14 +225,23 @@ impl Writer {
         self.0.push(DIGEST_LEN as u8);
         self.0.extend_from_slice(&h.0);
     }
-    fn text(&mut self, s: &str) {
-        // Ids are bounded to MAX_ID_LEN when built or decoded.
+    /// An id of at most [`MAX_ID_LEN`] bytes, the bound [`Reader::text`]
+    /// enforces; `unchecked` ids and the free-form slot account can exceed it.
+    fn text(&mut self, field: &'static str, s: &str) -> Result<(), BindingRefusal> {
+        if s.len() > MAX_ID_LEN {
+            return Err(BindingRefusal::TooLong(field));
+        }
         self.u16(s.len() as u16);
         self.0.extend_from_slice(s.as_bytes());
+        Ok(())
     }
-    fn bytes(&mut self, b: &[u8]) {
+    fn bytes(&mut self, b: &[u8]) -> Result<(), BindingRefusal> {
+        if b.len() > MAX_PROOF_LEN {
+            return Err(BindingRefusal::TooLong("proof"));
+        }
         self.0.extend_from_slice(&(b.len() as u32).to_be_bytes());
         self.0.extend_from_slice(b);
+        Ok(())
     }
 }
 
@@ -284,13 +299,19 @@ impl<'a> Reader<'a> {
 impl Binding {
     /// The canonical encoding: fields in declaration order, big-endian
     /// integers, digests as `u8 32 || bytes`, ids as `u16 len || UTF-8`, the
-    /// proof as `u32 len || bytes`, after a `u16` version.
-    pub fn encode(&self) -> Vec<u8> {
+    /// proof as `u32 len || bytes`, after a `u16` version. Refuses what
+    /// [`Binding::decode`] would refuse to read back: an id or slot account
+    /// over [`MAX_ID_LEN`], an empty slot account, or a proof over
+    /// [`MAX_PROOF_LEN`].
+    pub fn encode(&self) -> Result<Vec<u8>, BindingRefusal> {
+        if self.nonce_slot.account.is_empty() {
+            return Err(BindingRefusal::Malformed("nonce_slot.account"));
+        }
         let mut w = Writer(Vec::with_capacity(512 + self.proof.0.len()));
         w.u16(BINDING_VERSION);
-        w.text(self.network.as_str());
+        w.text("network", self.network.as_str())?;
         w.digest(&self.wallet.0);
-        w.text(self.operation.as_str());
+        w.text("operation", self.operation.as_str())?;
         w.u64(self.cut.durable);
         w.u64(self.cut.head);
         w.digest(&self.cut.state_commitment);
@@ -299,14 +320,14 @@ impl Binding {
         w.u64(self.authority_revision);
         w.u64(self.key_epoch.0);
         w.digest(&self.committee);
-        w.text(self.executor.as_str());
+        w.text("executor", self.executor.as_str())?;
         w.digest(&self.order_digest);
         w.digest(&self.candidate_commitment);
-        w.text(self.nonce_slot.network.as_str());
-        w.text(&self.nonce_slot.account);
+        w.text("nonce_slot.network", self.nonce_slot.network.as_str())?;
+        w.text("nonce_slot.account", &self.nonce_slot.account)?;
         w.u64(self.nonce_slot.nonce);
-        w.bytes(&self.proof.0);
-        w.0
+        w.bytes(&self.proof.0)?;
+        Ok(w.0)
     }
 
     /// Decode exactly one binding. Refuses another version, a wrong digest
@@ -374,16 +395,16 @@ impl Binding {
     }
 
     /// `SHA-256(lp(tag) || lp(encode()))`: what both endpoints log and
-    /// compare.
-    pub fn commitment(&self) -> Hash32 {
-        sha256(&length_prefixed(&[BINDING_TAG, &self.encode()]))
+    /// compare. Refuses what [`Binding::encode`] refuses.
+    pub fn commitment(&self) -> Result<Hash32, BindingRefusal> {
+        Ok(sha256(&length_prefixed(&[BINDING_TAG, &self.encode()?])))
     }
 
     /// [`Binding::decode`], then refuse unless the binding hashes to
     /// `commitment`.
     pub fn decode_committed(bytes: &[u8], commitment: &Hash32) -> Result<Binding, BindingRefusal> {
         let binding = Binding::decode(bytes)?;
-        if binding.commitment() != *commitment {
+        if binding.commitment()? != *commitment {
             return Err(BindingRefusal::Commitment);
         }
         Ok(binding)
@@ -439,11 +460,33 @@ impl Binding {
     }
 }
 
+/// The wallet owner's signed order a cut authenticates, with the owner's
+/// enrolled 20-byte Ethereum address from the same cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedOrder {
+    pub order: SignedOrder,
+    pub owner: [u8; 20],
+}
+
 /// Authenticates a binding's cut: its state commitment is finalized and
-/// commits to every field. O02's finalized-binding verifier implements it;
-/// tests use a keyed stand-in.
+/// commits to every field. [`crate::finalized_cut::Release0Cut`] is the
+/// production implementation; tests use a keyed stand-in.
 pub trait CutVerifier: Send + Sync {
     fn verify(&self, binding: &Binding) -> OicResult<()>;
+
+    /// Authenticate the cut as [`CutVerifier::verify`] does and return the
+    /// owner's signed order it authenticates, which
+    /// [`crate::finalized_executor::check_executor_candidate`] checks
+    /// against the binding and the derived payload. The default
+    /// authenticates no order and refuses, so an executor co-sign fails
+    /// closed under a verifier that cannot read orders.
+    fn authenticated_order(&self, binding: &Binding) -> OicResult<AuthenticatedOrder> {
+        self.verify(binding)?;
+        Err(OicError::new(
+            ErrorCode::InvalidRequest,
+            "this cut verifier authenticates no owner order",
+        ))
+    }
 }
 
 /// `SHA-256(lp(tag) || lp(chain profile) || lp(adapter) || lp(adapter

@@ -47,14 +47,14 @@ fn golden_commitment() -> Hash32 {
 fn the_golden_binding_round_trips_with_its_commitment() {
     let bytes = unhex(GOLDEN);
     assert_eq!(
-        golden().encode(),
+        golden().encode().unwrap(),
         bytes,
         "the encoder reproduces the shared fixture"
     );
     let decoded = Binding::decode_committed(&bytes, &golden_commitment()).unwrap();
     assert_eq!(decoded, golden());
-    assert_eq!(decoded.encode(), bytes);
-    assert_eq!(decoded.commitment(), golden_commitment());
+    assert_eq!(decoded.encode().unwrap(), bytes);
+    assert_eq!(decoded.commitment().unwrap(), golden_commitment());
     verifier().verify(&decoded).unwrap();
     // Each field the node selected arrives unchanged.
     assert_eq!(
@@ -135,23 +135,70 @@ fn every_truncation_and_a_trailing_byte_are_refused() {
 fn the_proof_and_ids_are_bounded() {
     let mut b = golden();
     b.proof = Bytes(vec![1; MAX_PROOF_LEN]);
-    assert_eq!(Binding::decode(&b.encode()).unwrap(), b);
+    let at_max = b.encode().unwrap();
+    assert_eq!(Binding::decode(&at_max).unwrap(), b);
     b.proof = Bytes(vec![1; MAX_PROOF_LEN + 1]);
+    assert_eq!(b.encode(), Err(BindingRefusal::TooLong("proof")));
+    // The same bytes, written by hand, are refused by the decoder.
+    let mut over = at_max.clone();
+    let at = over.len() - MAX_PROOF_LEN - 4;
+    over[at..at + 4].copy_from_slice(&(MAX_PROOF_LEN as u32 + 1).to_be_bytes());
+    over.push(1);
     assert_eq!(
-        Binding::decode(&b.encode()),
+        Binding::decode(&over),
         Err(BindingRefusal::TooLong("proof"))
     );
 
     let mut b = golden();
+    b.executor = KeyId::unchecked("k".repeat(MAX_ID_LEN));
+    let at_max = b.encode().unwrap();
+    assert_eq!(Binding::decode(&at_max).unwrap(), b);
     b.executor = KeyId::unchecked("k".repeat(MAX_ID_LEN + 1));
+    assert_eq!(b.encode(), Err(BindingRefusal::TooLong("executor")));
+    let mut field = (MAX_ID_LEN as u16).to_be_bytes().to_vec();
+    field.extend("k".repeat(MAX_ID_LEN).bytes());
+    let at = at_max
+        .windows(field.len())
+        .position(|w| w == field.as_slice())
+        .unwrap();
+    let mut over = at_max[..at].to_vec();
+    over.extend((MAX_ID_LEN as u16 + 1).to_be_bytes());
+    over.extend("k".repeat(MAX_ID_LEN + 1).bytes());
+    over.extend(&at_max[at + field.len()..]);
     assert_eq!(
-        Binding::decode(&b.encode()),
+        Binding::decode(&over),
         Err(BindingRefusal::TooLong("executor"))
     );
     b.executor = KeyId::unchecked("");
     assert_eq!(
-        Binding::decode(&b.encode()),
+        Binding::decode(&b.encode().unwrap()),
         Err(BindingRefusal::Malformed("executor"))
+    );
+}
+
+#[test]
+fn the_encoder_refuses_a_slot_account_it_could_not_read_back() {
+    let mut b = golden();
+    b.nonce_slot.account = "a".repeat(MAX_ID_LEN);
+    assert_eq!(Binding::decode(&b.encode().unwrap()).unwrap(), b);
+    // Over the id bound, and past u16::MAX where a length cast would wrap.
+    for len in [MAX_ID_LEN + 1, u16::MAX as usize + 1] {
+        b.nonce_slot.account = "a".repeat(len);
+        assert_eq!(
+            b.encode(),
+            Err(BindingRefusal::TooLong("nonce_slot.account")),
+            "{len}"
+        );
+        assert_eq!(
+            b.commitment(),
+            Err(BindingRefusal::TooLong("nonce_slot.account")),
+            "{len}"
+        );
+    }
+    b.nonce_slot.account = String::new();
+    assert_eq!(
+        b.encode(),
+        Err(BindingRefusal::Malformed("nonce_slot.account"))
     );
 }
 
@@ -174,11 +221,13 @@ fn an_altered_binding_fails_its_commitment_and_its_proof() {
     let mut altered = golden();
     altered.authority_revision += 1;
     assert_eq!(
-        Binding::decode_committed(&altered.encode(), &golden_commitment()),
+        Binding::decode_committed(&altered.encode().unwrap(), &golden_commitment()),
         Err(BindingRefusal::Commitment)
     );
     // Even recommitted, the altered binding no longer carries a valid proof.
-    let recommitted = Binding::decode_committed(&altered.encode(), &altered.commitment()).unwrap();
+    let recommitted =
+        Binding::decode_committed(&altered.encode().unwrap(), &altered.commitment().unwrap())
+            .unwrap();
     assert!(verifier().verify(&recommitted).is_err());
 }
 

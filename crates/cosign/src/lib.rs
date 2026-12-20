@@ -52,6 +52,8 @@ use std::fmt;
 pub mod cggmp24;
 pub mod executor;
 pub mod finalized;
+/// O05: the production cut verifier, anchored on a validator set.
+pub mod finalized_cut;
 /// O05 (decision D83): the executor-only co-signer held to a finalized-cut binding.
 /// Named apart from O01's [`executor`] module, which owns that path.
 pub mod finalized_executor;
