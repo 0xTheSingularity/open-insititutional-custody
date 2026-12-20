@@ -425,6 +425,7 @@ fn verify_order_swap(
 
     // Route: the profile's kind and router, the order's pair and tier, a constructor venue, the derived pool.
     require_field(m.venue_kind, kind, "venue kind")?;
+    order_account::check_aerodrome_fee(m)?;
     require_field(m.router, router, "router")?;
     require_field(m.spender, router, "spender")?;
     require_field(m.token_in, order.input.contract, "tokenIn")?;
