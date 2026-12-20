@@ -985,6 +985,8 @@ enum Stop {
     AfterShares,
     /// Crashes after recording the signature, before delivering it.
     AfterSignature,
+    /// Runs to the end, first offering the validator a tampered share.
+    TamperedShareFirst,
 }
 
 #[derive(Debug, Default)]
@@ -992,6 +994,8 @@ struct Trace {
     opened: Vec<String>,
     refused: Vec<(String, String)>,
     shares: Vec<String>,
+    /// The validator whose ledger returned an already recorded signature.
+    recovered_by: Option<String>,
     signature: Option<SignatureBytes>,
     delivered: bool,
 }
@@ -1038,6 +1042,18 @@ fn run_executor(
     for (k, v) in validators.iter().enumerate() {
         match v.open(&req, &cut, ctx) {
             Ok(ProtocolStep::Send(m)) => queue.extend(m),
+            // A validator already recorded the signature: stop every
+            // session opened so far before any round, so no share leaves.
+            Ok(ProtocolStep::Complete(sig)) => {
+                for &o in &opened {
+                    let v: &ExecutorValidator<'_> = &validators[o];
+                    v.abort(&req.session_id);
+                }
+                trace.recovered_by = Some(participants[k].to_string());
+                trace.signature = Some(sig);
+                trace.delivered = true;
+                return trace;
+            }
             Ok(step) => panic!("unexpected first step {step:?}"),
             Err(refusal) => {
                 trace.refused.push((participants[k].to_string(), refusal.code()));
@@ -1053,7 +1069,7 @@ fn run_executor(
     }
     while let Some(m) = queue.pop_front() {
         for (k, v) in validators.iter().enumerate().filter(|(k, _)| pid(participants[*k]) != m.from && m.to.as_ref().is_none_or(|to| *to == pid(participants[*k]))) {
-            match v.advance(&req.session_id, &m, HEIGHTS).unwrap() {
+            match v.advance(&req.session_id, &m, bundle, &cut).unwrap() {
                 ProtocolStep::Send(out) => queue.extend(out),
                 ProtocolStep::Share(b) => {
                     trace.shares.push(participants[k].to_string());
@@ -1068,10 +1084,18 @@ fn run_executor(
     if stop == Stop::AfterShares {
         return trace;
     }
-    let signature = vs[chosen[0]].aggregate(&req.session_id, &shares).unwrap();
-    coordinator.record_bound_signature(&checked.claim, &signature).unwrap();
+    if stop == Stop::TamperedShareFirst {
+        let mut bad = shares.clone();
+        bad[0].1 .0[0] ^= 1;
+        let refusal = validators[0].complete(&req.session_id, &bad).unwrap_err();
+        assert!(refusal.code().starts_with("completion:"), "{refusal:?}");
+        assert_eq!(ledgers[chosen[0]].bound_nonce(&checked.claim.slot).unwrap().unwrap().signature, None, "a bad assembly records nothing");
+        trace.refused.push((participants[0].to_string(), refusal.code()));
+    }
+    // The first chosen validator assembles, checks and records it.
+    let signature = validators[0].complete(&req.session_id, &shares).unwrap();
     trace.signature = Some(signature);
-    trace.delivered = stop == Stop::Never;
+    trace.delivered = matches!(stop, Stop::Never | Stop::TamperedShareFirst);
     trace
 }
 
@@ -1213,21 +1237,26 @@ fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
             assert_eq!(&recovered_sender(unsigned, &sig)[..], r.wallet.address.as_slice());
             if matches!(stop, Stop::AfterSignature | Stop::Never) || reopen == 2 {
                 assert!(again.shares.is_empty(), "{stop:?} reopen {reopen}: a completed signature is returned, not signed again");
+                assert_eq!(again.recovered_by.as_deref(), Some("va"), "{stop:?}: the completing validator answered from its ledger");
                 assert_eq!(Some(&sig), signed.first(), "{stop:?}: the recorded signature");
             } else {
                 signed.push(sig.clone());
             }
             let after: Vec<u64> = v.iter().map(|l| l.sequence()).chain([coordinator.sequence()]).collect();
             log.push(format!(
-                "{stop:?} reopen {reopen}: shares {:?}, ledger sequences {before:?} -> {after:?}, signature 0x{}",
+                "{stop:?} reopen {reopen}: shares {:?}, recovered by {:?}, ledger sequences {before:?} -> {after:?}, signature 0x{}",
                 again.shares,
+                again.recovered_by,
                 hex(&sig.bytes.as_slice()[..8])
             ));
         }
         // Every signature ever produced is over the one authorized transaction.
         assert!(signed.iter().all(|s| recovered_sender(unsigned, s)[..] == *r.wallet.address.as_slice()));
         let (v, coordinator) = disk.open();
-        let held = coordinator.bound_nonce(&slot).unwrap().unwrap();
+        // The coordinator records only its claim; the completing validator
+        // (va) recorded the signature, so recovery never depended on the caller.
+        assert_eq!(coordinator.bound_nonce(&slot).unwrap().unwrap().signature, None);
+        let held = v[quorum[0]].bound_nonce(&slot).unwrap().unwrap();
         assert_eq!(held.signature.as_ref(), signed.first(), "{stop:?}: one recorded signature");
         for (i, l) in v.iter().enumerate() {
             let expect = quorum.contains(&i);
@@ -1386,4 +1415,146 @@ fn d81_the_order_encoding_matches_oic_o01s_independent_vector() {
     let signature = sign_order([0x55; 32], &order.digest());
     assert_eq!(hex(signature.as_slice()), field("signature"), "RFC 6979 signatures agree byte for byte");
     assert_eq!(hex(&recover_order_signer(&order.digest(), signature.as_slice()).unwrap()), field("owner"));
+}
+
+// ---------------------------------------------------------------------------
+// Review fixes: every round rechecks the sender and the authorization, and
+// the validator records the completed signature itself
+// ---------------------------------------------------------------------------
+
+/// Open a session on va, vb and vc; return them with the first message va
+/// must process (vb's round-1 broadcast or direct message to va).
+fn open_three<'a>(
+    vs: &'a [Cggmp24Secp256k1Provider],
+    ledgers: &'a [Ledger],
+    req: &ExecutorRequest<'_>,
+    cut: &FinalizedCut,
+    ctx: &oic_adapter_api::VerifyContext<'_>,
+) -> (Vec<ExecutorValidator<'a>>, PeerMessage) {
+    let validators: Vec<ExecutorValidator<'a>> = (0..3).map(|i| ExecutorValidator::new(&vs[i], &EvmAdapter, &ledgers[i], Epoch(1))).collect();
+    let mut first = None;
+    for v in &validators {
+        let ProtocolStep::Send(out) = v.open(req, cut, ctx).unwrap() else { panic!("open sends round 1") };
+        first = first.or(out.into_iter().find(|m| m.from == pid("vb") && m.to.as_ref().is_none_or(|to| *to == pid("va"))));
+    }
+    (validators, first.expect("vb sends va a round-1 message"))
+}
+
+#[test]
+fn o02_09_every_round_rechecks_the_sender_and_the_authorization() {
+    let dkg = executor_dkg();
+    let r = registry(&dkg.descriptor, &REFERENCE);
+    let (candidate, bundle) = reference_bundle(&r);
+    let cut = cut_for(&bundle);
+    let base = records_of(&bundle);
+    let req = ExecutorRequest {
+        session_id: SigningSessionId::unchecked("rounds"),
+        bundle: &bundle,
+        candidate: &candidate,
+        participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+    };
+    let mut transcript = Vec::new();
+
+    // Sender checks refuse the message and leave the session open.
+    type MessageEdit = Box<dyn Fn(&mut PeerMessage)>;
+    let senders: Vec<(&str, MessageEdit)> = vec![
+        ("enrolled validator outside the session", Box::new(|m| m.from = pid("vd"))),
+        ("unknown participant", Box::new(|m| m.from = pid("v9"))),
+        ("user party", Box::new(|m| m.from = pid(&format!("sw-user:{}", "00".repeat(32))))),
+        ("another session id", Box::new(|m| m.session_id = SigningSessionId::unchecked("other"))),
+        ("another key", Box::new(|m| m.key_id = KeyId::unchecked("key-other"))),
+        ("another key epoch", Box::new(|m| m.key_epoch = Epoch(2))),
+    ];
+    for (n, (name, edit)) in senders.iter().enumerate() {
+        let vs = fresh_validators(6000 + 10 * n as u64);
+        let ledgers: Vec<Ledger> = (0..3).map(|_| Ledger::new()).collect();
+        let (validators, m) = open_three(&vs, &ledgers, &req, &cut, &r.ctx());
+        let mut bad = m.clone();
+        edit(&mut bad);
+        let refusal = validators[0].advance(&req.session_id, &bad, &bundle, &cut).unwrap_err();
+        assert_eq!(refusal.code(), "sender", "{name}: {refusal:?}");
+        let writes = ledgers[0].writes();
+        assert!(validators[0].advance(&req.session_id, &m, &bundle, &cut).is_ok(), "{name}: the session stays open for its real participants");
+        assert!(ledgers[0].writes() <= writes + 1, "{name}");
+        transcript.push(format!("{name} -> {} (session stays open)", refusal.code()));
+    }
+
+    // Authorization checks abort the session: no share, and later rounds find no session.
+    let resealed = |f: &dyn Fn(&mut Records)| {
+        let mut x = base.clone();
+        f(&mut x);
+        AuthorizationBundle::seal(CUT_HEIGHT, x).unwrap()
+    };
+    let rounds: Vec<(&str, AuthorizationBundle, FinalizedCut)> = vec![
+        ("authority revoked", resealed(&|x| x.authority.revoked = true), cut),
+        ("wallet revision advanced", resealed(&|x| x.authority.revision = 4), cut),
+        ("grant revoked", resealed(&|x| x.grant.status = GrantStatus::Revoked), cut),
+        ("grant settled", resealed(&|x| x.grant.status = GrantStatus::Settled), cut),
+        ("executor epoch rotated", resealed(&|x| x.epoch.epoch = 2), cut),
+        ("reservation settled", resealed(&|x| x.reservation.open = false), cut),
+        ("head reached the expiry", bundle.clone(), FinalizedCut { head: EXPIRY, ..cut }),
+        (
+            "another binding, itself valid",
+            resealed(&|x| {
+                rebind(x, |b| b.uih_root = Hash32([0x3c; 32]));
+                resign(x, |o| o.uih_root = Hash32([0x3c; 32]));
+            }),
+            cut,
+        ),
+        ("record missing from the fresh read", { let mut b = bundle.clone(); b.grant = None; b }, cut),
+    ];
+    for (n, (name, fresh, fresh_cut)) in rounds.iter().enumerate() {
+        let fresh_cut = if fresh.state_root == bundle.state_root || fresh.grant.is_none() { *fresh_cut } else { cut_for(fresh) };
+        let vs = fresh_validators(7000 + 10 * n as u64);
+        let ledgers: Vec<Ledger> = (0..3).map(|_| Ledger::new()).collect();
+        let (validators, m) = open_three(&vs, &ledgers, &req, &cut, &r.ctx());
+        let writes = ledgers[0].writes();
+        let refusal = validators[0].advance(&req.session_id, &m, fresh, &fresh_cut).unwrap_err();
+        assert!(!matches!(refusal, Refusal::Sender(_) | Refusal::Session(_)), "{name}: {refusal:?}");
+        assert_eq!(ledgers[0].writes(), writes, "{name}: the refusal writes nothing");
+        let again = validators[0].advance(&req.session_id, &m, &bundle, &cut).unwrap_err();
+        assert_eq!(again.code(), "session:NotFound", "{name}: the session was aborted");
+        assert!(ledgers[0].inner.bound_nonce(&slot_of(&r, NONCE)).unwrap().unwrap().signature.is_none());
+        transcript.push(format!("{name} -> {} (session aborted)", refusal.code()));
+    }
+    archive("round-rechecks.txt", &(transcript.join("\n") + "\n"));
+}
+
+#[test]
+fn o02_10_the_validator_records_its_signature_and_answers_a_restart_with_it() {
+    let dkg = executor_dkg();
+    let r = registry(&dkg.descriptor, &REFERENCE);
+    let (candidate, bundle) = reference_bundle(&r);
+    let slot = slot_of(&r, NONCE);
+    let disk = Disk::new();
+    let first = {
+        let (v, _) = disk.open();
+        let refs: Vec<&dyn OneTimeStateLedger> = v.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
+        // No coordinator ledger keeps the result: an in-memory one is lost.
+        run_executor(&fresh_validators(8000), &refs, &InMemoryLedger::new(), &[0, 1, 2], "record-1", &bundle, &candidate, &r.ctx(), Stop::TamperedShareFirst)
+    };
+    assert_eq!(first.refused.len(), 1, "the tampered assembly was refused first");
+    let sig = first.signature.expect("signed");
+    for reopen in 0..2 {
+        let (v, _) = disk.open();
+        assert_eq!(v[0].bound_nonce(&slot).unwrap().unwrap().signature.as_ref(), Some(&sig), "va recorded it durably");
+        let before = v[0].sequence();
+        let vs = fresh_validators(8100 + reopen);
+        let va = ExecutorValidator::new(&vs[0], &EvmAdapter, &v[0], Epoch(1));
+        let req = ExecutorRequest {
+            session_id: SigningSessionId::unchecked(format!("record-r{reopen}")),
+            bundle: &bundle,
+            candidate: &candidate,
+            participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+        };
+        assert_eq!(va.open(&req, &cut_for(&bundle), &r.ctx()).unwrap(), ProtocolStep::Complete(sig.clone()), "reopen {reopen}");
+        assert_eq!(v[0].sequence(), before, "no new write and no session");
+        // A validator that did not complete has no signature and would start a session.
+        assert!(v[1].bound_nonce(&slot).unwrap().unwrap().signature.is_none());
+    }
+    // `complete` needs a session this validator shared in.
+    let vs = fresh_validators(8200);
+    let ledger = Ledger::new();
+    let va = ExecutorValidator::new(&vs[0], &EvmAdapter, &ledger, Epoch(1));
+    assert_eq!(va.complete(&SigningSessionId::unchecked("none"), &[]).unwrap_err().code(), "completion:NotFound");
 }

@@ -20,7 +20,12 @@
 //! 4. [`ExecutorValidator::open`] (O02.09) runs 2 and 3, checks the roster,
 //!    records the digest-bound nonce claim in its ledger (O02.08), and only
 //!    then starts the backend session for the executor key. No user party
-//!    and no client round take part.
+//!    and no client round take part. [`ExecutorValidator::advance`] checks
+//!    every message's sender, session, key and epoch, and verifies a fresh
+//!    bundle at a fresh cut that must commit to the same binding; an
+//!    authorization failure aborts the session.
+//!    [`ExecutorValidator::complete`] assembles the shares, verifies the
+//!    signature and records it in the ledger.
 //! 5. [`recover_session`] (O02.10) revalidates after a restart and reads the
 //!    ledger: a completed signature is returned, never signed again.
 //!    [`recover_reservation`] (O02.04) decides between waiting, recovering a
@@ -688,6 +693,14 @@ pub enum Refusal {
     Claim(OicError),
     /// The backend refused or failed the session.
     Session(OicError),
+    /// A round message from outside the session, or for another session,
+    /// key or key epoch. The session stays open.
+    Sender(String),
+    /// The round's fresh authorization commits to another binding than the
+    /// one the session opened for.
+    BindingChanged,
+    /// Assembling, checking or recording the completed signature failed.
+    Completion(OicError),
 }
 
 impl Refusal {
@@ -719,12 +732,16 @@ impl Refusal {
             Refusal::Candidate(_) => "candidate".into(),
             Refusal::Claim(e) => format!("claim:{:?}", e.code),
             Refusal::Session(e) => format!("session:{:?}", e.code),
+            Refusal::Sender(_) => "sender".into(),
+            Refusal::BindingChanged => "binding-changed".into(),
+            Refusal::Completion(e) => format!("completion:{:?}", e.code),
         }
     }
 
-    /// Whether this was decided before the party wrote to its ledger.
+    /// Whether this was decided before the party wrote to its ledger. For
+    /// a refusal of [`ExecutorValidator::advance`] the claim already exists.
     pub fn before_ledger(&self) -> bool {
-        !matches!(self, Refusal::Claim(_) | Refusal::Session(_))
+        !matches!(self, Refusal::Claim(_) | Refusal::Session(_) | Refusal::Completion(_))
     }
 }
 
@@ -962,14 +979,27 @@ pub struct ExecutorRequest<'a> {
     pub participants: Vec<ParticipantId>,
 }
 
+/// What a validator keeps for one session it opened.
+struct Session {
+    participants: Vec<ParticipantId>,
+    key_id: KeyId,
+    key_epoch: Epoch,
+    public_key: PublicKey,
+    /// [`ReservationBinding::commitment`] the session opened for.
+    commitment: Hash32,
+    claim: BoundNonceClaim,
+    payload: NativeSigningPayload,
+    /// Set once this validator released its share; only [`ExecutorValidator::complete`] follows.
+    shared: bool,
+}
+
 /// One validator of the executor key (O02.09, 0xTheSingularity/uvm#2345).
 pub struct ExecutorValidator<'a> {
     pub provider: &'a dyn CryptoProvider,
     pub adapter: &'a dyn ChainAdapter,
     pub ledger: &'a dyn OneTimeStateLedger,
     pub generation: Epoch,
-    /// Each open session's reservation expiry, so `advance` re-checks it.
-    sessions: std::sync::Mutex<BTreeMap<SigningSessionId, u64>>,
+    sessions: std::sync::Mutex<BTreeMap<SigningSessionId, Session>>,
 }
 
 impl<'a> ExecutorValidator<'a> {
@@ -977,43 +1007,123 @@ impl<'a> ExecutorValidator<'a> {
         ExecutorValidator { provider, adapter, ledger, generation, sessions: Default::default() }
     }
 
-    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<SigningSessionId, u64>> {
+    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<SigningSessionId, Session>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Verify the bundle against `cut` (this validator's own read), check
     /// the candidate and the roster, record the digest-bound claim, and only
     /// then start the backend session for `ctx.key`. Returns its first step.
+    ///
+    /// When this validator's ledger already records a signature for the
+    /// exact claim (a session completed before a restart or a lost reply),
+    /// returns [`ProtocolStep::Complete`] with it and starts no session: the
+    /// candidate is never signed again.
     pub fn open(&self, request: &ExecutorRequest<'_>, cut: &FinalizedCut, ctx: &VerifyContext<'_>) -> Result<ProtocolStep, Refusal> {
         let auth = verify(request.bundle, cut)?;
         let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &auth)?;
         roster(ctx.key, &request.participants)?;
+        if let Some(held) = self.ledger.bound_nonce(&checked.claim.slot).map_err(Refusal::Claim)? {
+            if let (true, Some(signature)) = (held.claim == checked.claim, held.signature) {
+                return Ok(ProtocolStep::Complete(signature));
+            }
+        }
         self.ledger.claim_bound_nonce(&checked.claim).map_err(Refusal::Claim)?;
         let step = self
             .provider
             .start_signing_session(&request.session_id, &ctx.key.key_id, &checked.payload, &request.participants, self.ledger, self.generation)
             .map_err(Refusal::Session)?;
-        self.sessions().insert(request.session_id.clone(), auth.reservation.expectation.expiry_height);
-        session_step(step)
+        let step = session_step(step)?;
+        self.sessions().insert(
+            request.session_id.clone(),
+            Session {
+                participants: request.participants.clone(),
+                key_id: ctx.key.key_id.clone(),
+                key_epoch: ctx.key.key_epoch,
+                public_key: ctx.key.public_key.clone(),
+                commitment: auth.commitment,
+                claim: checked.claim,
+                payload: checked.payload,
+                shared: false,
+            },
+        );
+        Ok(step)
     }
 
-    /// Feed one peer message. `heights` is this validator's own fresh read:
-    /// once the head reaches the reservation's expiry the session is
-    /// aborted and no share leaves.
-    pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, heights: EtoHeights) -> Result<ProtocolStep, Refusal> {
-        let expiry = *self
-            .sessions()
-            .get(session_id)
-            .ok_or_else(|| Refusal::Session(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id}"))))?;
-        if heights.head >= expiry {
+    /// Feed one peer message, with this round's fresh authorization: a
+    /// bundle and cut this validator read itself, never the requester's.
+    ///
+    /// Every round checks, before the backend sees the message: the
+    /// message's session, key and key epoch are the session's and its
+    /// sender is one of the session's participants ([`Refusal::Sender`];
+    /// the session stays open, so an outsider cannot end it); then the
+    /// fresh bundle passes [`verify`] (revocation, revision, grant status,
+    /// executor epoch, reservation still open, expiry against the fresh
+    /// head) and commits to the same binding the session opened for
+    /// ([`Refusal::BindingChanged`]). Any authorization failure aborts the
+    /// session and no share leaves; the digest-bound claim stays.
+    pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage, fresh: &AuthorizationBundle, cut: &FinalizedCut) -> Result<ProtocolStep, Refusal> {
+        let commitment = {
+            let sessions = self.sessions();
+            let s = sessions
+                .get(session_id)
+                .filter(|s| !s.shared)
+                .ok_or_else(|| Refusal::Session(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id} in progress"))))?;
+            if message.session_id != *session_id || message.key_id != s.key_id || message.key_epoch != s.key_epoch {
+                return Err(Refusal::Sender(format!("message for session {} key {} epoch {}", message.session_id, message.key_id, message.key_epoch)));
+            }
+            if !s.participants.contains(&message.from) {
+                return Err(Refusal::Sender(format!("{} is not a participant of session {session_id}", message.from)));
+            }
+            s.commitment
+        };
+        let live = verify(fresh, cut).and_then(|auth| if auth.commitment == commitment { Ok(()) } else { Err(Refusal::BindingChanged) });
+        if let Err(refusal) = live {
             self.abort(session_id);
-            return Err(Refusal::Expired { expiry_height: expiry, head_height: heights.head });
+            return Err(refusal);
         }
-        let step = session_step(self.provider.advance_protocol(session_id, message, self.ledger).map_err(Refusal::Session)?)?;
-        if matches!(step, ProtocolStep::Share(_) | ProtocolStep::Complete(_)) {
-            self.sessions().remove(session_id);
+        let step = match self.provider.advance_protocol(session_id, message, self.ledger).map_err(Refusal::Session).and_then(session_step) {
+            Ok(step) => step,
+            Err(refusal) => {
+                self.abort(session_id);
+                return Err(refusal);
+            }
+        };
+        match &step {
+            ProtocolStep::Share(_) => {
+                if let Some(s) = self.sessions().get_mut(session_id) {
+                    s.shared = true;
+                }
+            }
+            ProtocolStep::Complete(signature) => self.record(session_id, signature)?,
+            _ => {}
         }
         Ok(step)
+    }
+
+    /// Assemble the session's signature from every participant's share,
+    /// check it under the executor key over the session's payload, and
+    /// record it with the digest-bound claim in this validator's ledger
+    /// before returning it. From then on [`Self::open`] for the same claim
+    /// returns this signature instead of signing again, across restarts.
+    /// Call it on a validator that released its share in the session.
+    pub fn complete(&self, session_id: &SigningSessionId, shares: &[(ParticipantId, Bytes)]) -> Result<SignatureBytes, Refusal> {
+        if !self.sessions().get(session_id).is_some_and(|s| s.shared) {
+            return Err(Refusal::Completion(OicError::new(ErrorCode::NotFound, format!("no shared executor session {session_id}"))));
+        }
+        let signature = self.provider.aggregate(session_id, shares).map_err(Refusal::Completion)?;
+        self.record(session_id, &signature)?;
+        Ok(signature)
+    }
+
+    /// Check `signature` and record it; the session ends either way.
+    fn record(&self, session_id: &SigningSessionId, signature: &SignatureBytes) -> Result<(), Refusal> {
+        let s = self
+            .sessions()
+            .remove(session_id)
+            .ok_or_else(|| Refusal::Completion(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id}"))))?;
+        self.provider.verify_result(&s.public_key, &s.payload, signature).map_err(Refusal::Completion)?;
+        self.ledger.record_bound_signature(&s.claim, signature).map_err(Refusal::Completion)
     }
 
     /// Stop a session that will not finish. The digest-bound claim stays.
@@ -1065,8 +1175,11 @@ pub enum Resume {
     Completed(SignatureBytes),
 }
 
-/// Revalidate a request after a restart, then read the coordinator's
-/// ledger (O02.10, 0xTheSingularity/uvm#2346). Authorization is checked
+/// Revalidate a request after a restart, then read `ledger` (O02.10,
+/// 0xTheSingularity/uvm#2346). Validators record a completed signature in
+/// their own ledgers ([`ExecutorValidator::complete`]) and answer a later
+/// [`ExecutorValidator::open`] with it, so the no-second-signature rule
+/// holds even when the coordinator's ledger missed the result. Authorization is checked
 /// again first, so a revoked or expired reservation stops recovery even
 /// when a claim exists. A claim at the slot for other bytes or another
 /// operation is refused ([`Refusal::Claim`] with `ResourceConflict`).
