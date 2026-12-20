@@ -54,6 +54,7 @@ Swaps use four venue kinds (D47):
 
 * The mandate's network, account, grant id, deadline, entitlement (the reservation id, D85), branch and order nonce equal the chain, the profile's funded contract and the reservation.
 * The order's digest recovers the profile's enrolled owner from a 65-byte, low-s signature with `v` of 27 or 28, and the order's `mandate` equals the mandate's EIP-712 digest (domain `UVM OrderAccount`, `0-provisional`, chain id, account). A signature over the mandate digest alone, the pre-D97 form, is refused.
+* The order has exactly one EVM action (role 1), and its `payloadDigest` is the executed mandate's digest too (D100), not the outer transaction's payload digest. Actions for other roles are not read.
 * The order's digest equals the signed order digest the reservation authorizes (`OrderAccountTerms::order_digest`, `DepositRefs::order_digest`). The account cannot check this, because it does not know the reservation.
 * A swap's route uses the profile's router family as its venue kind and the profile's router as router and spender. It hashes, with its mapping digest (D86), to one of the account's constructor venues, and its pool is the derived pool with code: CREATE2 for kinds 0 to 2, the Aerodrome clone for kind 3.
 * The recipient is the account or its enrolled destination. `maxIn` equals the reserved input, and `minOut`, `netMinOut` and `maxOutsideCost` equal the reserved floors.
@@ -128,6 +129,7 @@ Profile and manifest rows are SHA-256 digests; mandate and ExecutorOrder rows ar
 | D86 | Mapping digest pinned per venue | The profile's `OrderAccountVenue::mapping_digest` must hash into the mandate's venue id. |
 | D96 | One candidate digest | The spot binding compares `release0::candidate_digest`; the adapter's `spot::candidate_digest` computes the same value. |
 | D97 | The owner signs one `ExecutorOrder` per action | `order_account` decodes the order in all three calls and rebuilds its digest. `check_mandate_authority` requires the owner's signature over the order, `order.mandate` equal to the mandate digest, and the order digest equal to the reserved one. |
+| D100 | An EVM action's `payloadDigest` is the executed mandate digest | `check_mandate_authority` requires exactly one role-1 action, with `payloadDigest` equal to `mandateDigest`, `burnDigest` or `depositDigest`. |
 
 `SpotPolicy::default()` is the ruled setting.
 
@@ -136,7 +138,8 @@ Profile and manifest rows are SHA-256 digests; mandate and ExecutorOrder rows ar
 * The uvm sidecar side of O03.02 (`wallet/eto-signer/src/protocol.rs`, `engine.rs`, `tests/sidecar.rs`) is off limits to this package; `mpc-reservations` owns `wallet/`. The cosign binding it needs is in place.
 * W01 must re-check the recovered sender on the assembled transaction and record profile digests (O03.03 and O03.01).
 * K02 owns the funded contract. The adapter matches `OrderAccount` at `4a5332209`, and a new K02 revision needs the vector copies and the script rerun.
-* The adapter checks that the order is the reserved one, owner-signed, naming the mandate. It does not check the order's actions (role, executor, payload digest, nonce slot) against the outer transaction: K02 does not read them, and O01's executor path owns them. The K02 fixture order puts the mandate digest in `payloadDigest`; OIC's `release0::payload_digest` is a different value, so the two meet only through `order_digest`.
+* The adapter checks that the order is the reserved one, owner-signed, naming the mandate, and that its one EVM action's `payloadDigest` is the mandate digest (D100). It does not check that action's `executor` or `nonceSlot`, or the other roles' actions: K02 reads none of them, and O01's executor path owns them.
+* O01 (`executor.rs`, `fix-oic-o01`) and O02 (`release0.rs`, `fix-oic-o02`) still compare an action's `payloadDigest` with `payload_digest(NativeSigningPayload)`, the outer transaction's payload. Under D100 an EVM action's `payloadDigest` is the mandate digest, so those checks refuse a K02 order until O01 and O02 compare it the same way.
 * PancakeSwap v2 drops from release 0 (D75); `OrderAccount` never calls it.
 * K02's `DeliveryClaim` (K02.08) is an on-chain claim: an 11-field `Claim`, an id of `keccak256(abi.encode(TAG, chainid, contract, claim))`, provider-only staging and separate token and native beneficiaries. `spot/delivery.rs` (O03.09) is an off-chain state machine over credit evidence. It does not yet decode `DeliveryClaim` calls or events.
 * Staffing, independent review and the BNB issuer, backing, mint-control and desk decisions (O03.07) need Naman.

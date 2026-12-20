@@ -1018,9 +1018,9 @@ fn orders_with_more_actions_than_the_bound_are_refused() {
     assert_eq!(decode_execute_swap(&encode_execute_swap(&call)).unwrap_err().code, ErrorCode::UnverifiableTransaction);
 }
 
-/// D97 on both swap and burn: the owner signs the order, the order names
-/// the executed mandate, and the order is the one the reservation
-/// authorizes. Each refusal is decided before any nonce claim.
+/// D97 and D100 on both swap and burn: the owner signs the order, the
+/// order and its one EVM action both name the executed mandate digest, and
+/// the order is the one the reservation authorizes. Each refusal is decided before any nonce claim.
 #[test]
 fn the_order_must_be_owner_signed_name_the_mandate_and_be_reserved() {
     for base in [order_account_scenario(Net::Ethereum), order_account_burn_scenario()] {
@@ -1038,6 +1038,35 @@ fn the_order_must_be_owner_signed_name_the_mandate_and_be_reserved() {
         let e = other.verify().expect_err(what);
         assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what}");
         assert!(e.detail.contains("MandateMismatch"), "{what}: {}", e.detail);
+
+        // D100: an owner-signed, reserved order whose one EVM action names
+        // another payload (the outer transaction's, say), or that has no EVM
+        // action, or two. The order's `mandate` field is still right.
+        type ActionsEdit = Box<dyn Fn(&mut Vec<ExecutorAction>)>;
+        let action_edits: Vec<(&str, ActionsEdit)> = vec![
+            ("payloadDigest", Box::new(|a| a[0].payload_digest = [0xb1; 32])),
+            ("no EVM action", Box::new(|a| a[0].role = 2)),
+            ("two EVM actions", Box::new(|a| a.push(a[0].clone()))),
+        ];
+        for (edit_what, edit) in action_edits {
+            let mut wrong = base.clone();
+            let mut o = wrong.executor_order().clone();
+            edit(&mut o.actions);
+            *wrong.order_signature() = sign_order(&desk_sk(), &o);
+            wrong.oa_terms().order_digest = o.digest();
+            *wrong.executor_order() = o;
+            let e = wrong.verify().expect_err(edit_what);
+            assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what} {edit_what}");
+            assert!(e.detail.contains("D100"), "{what} {edit_what}: {}", e.detail);
+        }
+        // A non-EVM action may name anything.
+        let mut extra = base.clone();
+        let mut o = extra.executor_order().clone();
+        o.actions.push(ExecutorAction { role: 2, executor: [0xa2; 32], payload_digest: [0xb2; 32], nonce_slot: [0; 32] });
+        *extra.order_signature() = sign_order(&desk_sk(), &o);
+        extra.oa_terms().order_digest = o.digest();
+        *extra.executor_order() = o;
+        extra.verify().unwrap_or_else(|e| panic!("{what} with a Solana action: {e:?}"));
 
         // An owner-signed order naming the right mandate that the reservation does not authorize.
         let mut stray = base.clone();
