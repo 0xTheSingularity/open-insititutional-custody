@@ -5,3 +5,6 @@ dist/
 node_modules/
 target/
 .vercel
+
+# Ledger log fixtures are test data, not logs (0xTheSingularity/uvm#2344).
+!crates/one-time-state-ledger/tests/fixtures/*.log
