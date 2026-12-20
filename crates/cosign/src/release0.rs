@@ -26,32 +26,49 @@
 //!    [`recover_reservation`] (O02.04) decides between waiting, recovering a
 //!    reservation and a fresh invocation after a lost acknowledgment.
 //!
-//! Every format here is a proposal: Protocol and OIC must approve the
-//! binding layout, the digests and the order signature before production
-//! (decisions recorded on the named constants).
+//! The order is EIP-712 typed data (decision D81, pinned later by F01.02,
+//! uvm#2268): the same `ExecutorOrder` struct and domain the oic-o01
+//! executor path verifies, signed once by the wallet owner's Ethereum key.
+//! The binding layout (D80) and candidate digest (D82) are approved
+//! defaults; F01.02 may still replace the order's provisional version.
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o02_release0`
 
 use crate::{reserved_intent, CosignAbort, CosignExpectation, CosignTarget, EtoHeights, Field, FinalizedReservation};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
-use oic_canonical_encoding::{canonical_bytes, sha256};
+use oic_canonical_encoding::{canonical_bytes, domain_hash, sha256};
+use sha3::{Digest, Keccak256};
 use oic_crypto_provider::*;
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// Version byte of the only [`ReservationBinding`] layout this code reads.
-/// Proposal; Protocol and OIC approve it (decision O02-B).
+/// Version byte of the only [`ReservationBinding`] layout this code reads
+/// (decision D80).
 pub const BINDING_VERSION: u8 = 1;
 /// Domain of [`ReservationBinding::commitment`].
 pub const BINDING_DOMAIN: &str = "OIC/R0/RESERVATION-BINDING/v1";
-/// Domain of [`order_digest`]. The order is signed as this 32-byte
-/// prehash with the wallet's order key (decision O02-C, F01.02).
-pub const ORDER_DOMAIN: &str = "OIC/R0/ORDER/v1";
 /// Domain of [`candidate_digest`]: SHA-256 over the exact unsigned native
-/// bytes, the same on every chain (decision O02-D).
+/// bytes, the same on every chain (decision D82).
 pub const CANDIDATE_DOMAIN: &str = "OIC/R0/CANDIDATE/v1";
+/// EIP-712 domain type of the executor order: no chain id, so one order
+/// covers actions on several chains (as the Solana order account's domain).
+pub const ORDER_DOMAIN_TYPE: &str = "EIP712Domain(string name,string version)";
+/// EIP-712 domain name, shared with oic-o01's executor path.
+pub const ORDER_DOMAIN_NAME: &str = "UVM Executor Order";
+/// EIP-712 domain version; provisional until F01.02 (uvm#2268) freezes it.
+pub const ORDER_DOMAIN_VERSION: &str = "0-provisional";
+/// EIP-712 type of [`ExecutorOrder`], with its referenced type appended.
+pub const ORDER_TYPE: &str = "ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+/// EIP-712 type of [`OrderAction`].
+pub const ACTION_TYPE: &str = "ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+/// EIP-712 type a native nonce slot is hashed under.
+pub const NONCE_SLOT_TYPE: &str = "NonceSlot(string network,string account,uint64 nonce)";
+/// Domain of [`payload_digest`], shared with oic-o01's executor path.
+pub const PAYLOAD_DOMAIN: &str = "oic-cosign/executor-payload/v1";
+/// [`OrderAction::role`] of an EVM transaction (0 is the invocation, 2 Solana).
+pub const ROLE_EVM: u8 = 1;
 /// Domain of a record digest inside a finalized cut.
 pub const RECORD_DOMAIN: &str = "OIC/R0/CUT-RECORD/v1";
 /// Domain of a finalized cut's state root.
@@ -67,9 +84,128 @@ fn domain_sha256(domain: &str, parts: &[&[u8]]) -> Hash32 {
     sha256(&buf)
 }
 
-/// `SHA256(u32be(len(ORDER_DOMAIN)) || ORDER_DOMAIN || order)`.
-pub fn order_digest(order: &[u8]) -> Hash32 {
-    domain_sha256(ORDER_DOMAIN, &[order])
+fn keccak(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Keccak256::new();
+    parts.iter().for_each(|p| h.update(p));
+    h.finalize().into()
+}
+
+fn uint_word(v: u64) -> [u8; 32] {
+    let mut w = [0; 32];
+    w[24..].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+/// The digest an [`OrderAction`] names for a payload:
+/// `domain_hash(PAYLOAD_DOMAIN, payload)`, as oic-o01 defines it.
+pub fn payload_digest(payload: &NativeSigningPayload) -> OicResult<Hash32> {
+    domain_hash(PAYLOAD_DOMAIN, payload)
+}
+
+/// One action the order approves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAction {
+    /// 0 invocation, [`ROLE_EVM`], 2 Solana.
+    pub role: u8,
+    /// oic-o01's enrollment digest of the executor that must sign. This
+    /// module does not hold the enrollment; the executor path checks it.
+    pub executor: Hash32,
+    /// [`payload_digest`] of the exact payload to sign.
+    pub payload_digest: Hash32,
+    /// The native replay slot the action spends; `None` hashes as zero.
+    pub nonce_slot: Option<NativeNonceSlot>,
+}
+
+/// What the wallet owner signs once (EIP-712 `ExecutorOrder`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutorOrder {
+    pub operation: OperationFamilyId,
+    pub wallet: RootId,
+    pub wallet_revision: u64,
+    pub mandate: Hash32,
+    pub uih_root: Hash32,
+    /// Lowercase hex (64 characters, no `0x`) of the 32-byte grant hash.
+    pub grant_id: String,
+    /// Head height at which the actions expire.
+    pub action_expiry_height: u64,
+    pub actions: Vec<OrderAction>,
+}
+
+/// `hashStruct` of a nonce slot, or zero for none.
+pub fn nonce_slot_hash(slot: Option<&NativeNonceSlot>) -> [u8; 32] {
+    match slot {
+        None => [0; 32],
+        Some(s) => keccak(&[
+            &keccak(&[NONCE_SLOT_TYPE.as_bytes()]),
+            &keccak(&[s.network.as_str().as_bytes()]),
+            &keccak(&[s.account.as_bytes()]),
+            &uint_word(s.nonce),
+        ]),
+    }
+}
+
+impl OrderAction {
+    /// EIP-712 `hashStruct(ExecutorAction)`.
+    pub fn struct_hash(&self) -> [u8; 32] {
+        keccak(&[
+            &keccak(&[ACTION_TYPE.as_bytes()]),
+            &uint_word(u64::from(self.role)),
+            &self.executor.0,
+            &self.payload_digest.0,
+            &nonce_slot_hash(self.nonce_slot.as_ref()),
+        ])
+    }
+}
+
+impl ExecutorOrder {
+    /// EIP-712 `hashStruct(ExecutorOrder)`.
+    pub fn struct_hash(&self) -> [u8; 32] {
+        let actions: Vec<u8> = self.actions.iter().flat_map(|a| a.struct_hash()).collect();
+        keccak(&[
+            &keccak(&[ORDER_TYPE.as_bytes()]),
+            &keccak(&[self.operation.as_str().as_bytes()]),
+            &self.wallet.0 .0,
+            &uint_word(self.wallet_revision),
+            &self.mandate.0,
+            &self.uih_root.0,
+            &keccak(&[self.grant_id.as_bytes()]),
+            &uint_word(self.action_expiry_height),
+            &keccak(&[&actions]),
+        ])
+    }
+
+    /// The digest the owner signs:
+    /// `keccak256(0x19 0x01 || domainSeparator || hashStruct(order))`.
+    pub fn digest(&self) -> Hash32 {
+        Hash32(keccak(&[b"\x19\x01", &order_domain_separator(), &self.struct_hash()]))
+    }
+}
+
+/// The EIP-712 domain separator of [`ORDER_DOMAIN_NAME`] and [`ORDER_DOMAIN_VERSION`].
+pub fn order_domain_separator() -> [u8; 32] {
+    keccak(&[
+        &keccak(&[ORDER_DOMAIN_TYPE.as_bytes()]),
+        &keccak(&[ORDER_DOMAIN_NAME.as_bytes()]),
+        &keccak(&[ORDER_DOMAIN_VERSION.as_bytes()]),
+    ])
+}
+
+/// The Ethereum address that signed `digest`: `signature` is 65 bytes
+/// `r || s || v` with `v` 27 or 28, and a high `s` is refused so each order
+/// has one signature (OpenZeppelin `ECDSA.recover`, Solana `order::recover_address`).
+pub fn recover_order_signer(digest: &Hash32, signature: &[u8]) -> Option<[u8; 20]> {
+    let [rs @ .., v] = signature else { return None };
+    if signature.len() != 65 {
+        return None;
+    }
+    let recid = k256::ecdsa::RecoveryId::from_byte(v.checked_sub(27).filter(|r| *r < 2)?)?;
+    let sig = k256::ecdsa::Signature::from_slice(rs).ok()?;
+    if sig.normalize_s().is_some() {
+        return None;
+    }
+    let key = k256::ecdsa::VerifyingKey::recover_from_prehash(&digest.0, &sig, recid).ok()?;
+    let point = key.to_encoded_point(false);
+    keccak(&[&point.as_bytes()[1..]])[12..].try_into().ok()
 }
 
 /// `SHA256(u32be(len(CANDIDATE_DOMAIN)) || CANDIDATE_DOMAIN || native_unsigned_bytes)`.
@@ -256,11 +392,9 @@ impl<'a> Reader<'a> {
 /// The order the wallet owner signed once, offline afterwards.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedOrder {
-    pub wallet: RootId,
-    /// Canonical order bytes (F01.02 format).
-    pub order: Bytes,
-    /// The order key's signature over [`order_digest`]`(order)`.
-    pub signature: SignatureBytes,
+    pub order: ExecutorOrder,
+    /// 65 bytes `r || s || v` over [`ExecutorOrder::digest`].
+    pub signature: Bytes,
 }
 
 /// The wallet's authority at one revision.
@@ -268,8 +402,8 @@ pub struct SignedOrder {
 pub struct AuthorityRevision {
     pub wallet: RootId,
     pub revision: u64,
-    /// Key that signs orders at this revision.
-    pub order_key: PublicKey,
+    /// 20-byte Ethereum address of the enrolled owner who signs orders.
+    pub owner: Bytes,
     pub mandate: Hash32,
     /// Set when this revision or an ancestor was revoked.
     pub revoked: bool,
@@ -531,7 +665,9 @@ pub enum Refusal {
     Binding(OicError),
     /// A record belongs to another wallet.
     WrongOwner(RecordKind),
-    OrderMismatch,
+    /// The order's digest is not the binding's, or a field of the order
+    /// differs from the binding.
+    OrderDiffers(&'static str),
     BadOrderSignature,
     StaleRevision { bound: u64, current: u64 },
     Revoked,
@@ -565,7 +701,7 @@ impl Refusal {
             Refusal::Expired { .. } => "expired".into(),
             Refusal::Binding(e) => format!("binding:{:?}", e.code),
             Refusal::WrongOwner(k) => format!("wrong-owner:{k:?}"),
-            Refusal::OrderMismatch => "order-mismatch".into(),
+            Refusal::OrderDiffers(field) => format!("order-differs:{field}"),
             Refusal::BadOrderSignature => "bad-order-signature".into(),
             Refusal::StaleRevision { .. } => "stale-revision".into(),
             Refusal::Revoked => "revoked".into(),
@@ -607,18 +743,20 @@ pub struct Authorization {
     pub commitment: Hash32,
     /// The reservation in the form [`crate::check_candidate`] uses.
     pub reservation: FinalizedReservation,
+    /// The order's one EVM action.
+    pub action: OrderAction,
 }
 
 /// Check `bundle` against the cut the validator trusts, then the binding
-/// against every record. `orders` verifies the order signature under the
-/// order key's scheme. Writes nothing.
+/// against every record. Writes nothing.
 ///
 /// Order: presence and one cut; authentication against `cut`; finality and
 /// expiry (`head >= expiry` refuses, so expiry exactly at the head height
 /// is refused); binding decode; ownership; authority (revoked, revision,
-/// mandate); order digest and signature; grant; executor epoch;
-/// invocation; nonce-slot claim; candidate commitment.
-pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut, orders: &dyn CryptoProvider) -> Result<Authorization, Refusal> {
+/// mandate); the EIP-712 order (digest, signer, every bound field, one EVM
+/// action at the bound slot); grant; executor epoch; invocation;
+/// nonce-slot claim; candidate commitment.
+pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut) -> Result<Authorization, Refusal> {
     let r = bundle.records()?;
     if bundle.height != cut.height || bundle.state_root != cut.state_root {
         return Err(Refusal::Unauthenticated);
@@ -643,7 +781,7 @@ pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut, orders: &dyn Cry
     let b = ReservationBinding::decode(res.binding.as_slice()).map_err(Refusal::Binding)?;
     let commitment = b.commitment().map_err(Refusal::Binding)?;
     for (kind, owner) in [
-        (RecordKind::Order, r.order.wallet),
+        (RecordKind::Order, r.order.order.wallet),
         (RecordKind::Authority, r.authority.wallet),
         (RecordKind::Grant, r.grant.wallet),
         (RecordKind::Invocation, r.invocation.wallet),
@@ -664,20 +802,32 @@ pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut, orders: &dyn Cry
     if a.mandate != b.mandate {
         return Err(Refusal::MandateMismatch);
     }
-    let digest = order_digest(r.order.order.as_slice());
+    let o = &r.order.order;
+    let digest = o.digest();
     if digest != b.signed_order_digest {
-        return Err(Refusal::OrderMismatch);
+        return Err(Refusal::OrderDiffers("digest"));
     }
-    let payload = NativeSigningPayload {
-        payload_index: 0,
-        scheme_id: a.order_key.scheme,
-        message_or_digest: Bytes(digest.0.to_vec()),
-        required_key_id: KeyId::unchecked("oic-r0-order"),
-        native_signing_context: ORDER_DOMAIN.into(),
+    match recover_order_signer(&digest, r.order.signature.as_slice()) {
+        Some(signer) if signer[..] == *a.owner.as_slice() => {}
+        _ => return Err(Refusal::BadOrderSignature),
+    }
+    let differs = [
+        ("operation", o.operation != b.operation),
+        ("wallet-revision", o.wallet_revision != b.wallet_revision),
+        ("mandate", o.mandate != b.mandate),
+        ("uih-root", o.uih_root != b.uih_root),
+        ("grant", o.grant_id != b.grant.to_hex()),
+    ];
+    if let Some((field, _)) = differs.iter().find(|(_, d)| *d) {
+        return Err(Refusal::OrderDiffers(field));
+    }
+    if cut.head >= o.action_expiry_height {
+        return Err(Refusal::Expired { expiry_height: o.action_expiry_height, head_height: cut.head });
+    }
+    let action = match o.actions.iter().filter(|x| x.role == ROLE_EVM).collect::<Vec<_>>().as_slice() {
+        [one] if one.nonce_slot.as_ref() == Some(&b.nonce_slot) => (*one).clone(),
+        _ => return Err(Refusal::OrderDiffers("evm-action")),
     };
-    if r.order.signature.scheme != a.order_key.scheme || orders.verify_result(&a.order_key, &payload, &r.order.signature).is_err() {
-        return Err(Refusal::BadOrderSignature);
-    }
     if r.grant.grant != b.grant || r.grant.executor != b.executor {
         return Err(Refusal::GrantMismatch);
     }
@@ -715,7 +865,7 @@ pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut, orders: &dyn Cry
         },
         heights: cut.heights(),
     };
-    Ok(Authorization { binding: b, commitment, reservation })
+    Ok(Authorization { binding: b, commitment, reservation, action })
 }
 
 // ---------------------------------------------------------------------------
@@ -739,7 +889,8 @@ pub struct ExecutorCandidate {
 /// (a candidate without bytes, only a digest, is refused here); network,
 /// asset, recipient, amount and worst-case fee; the adapter verifies the
 /// bytes against the exact reserved intent and re-derives the payload; the
-/// nonce slot the bytes spend; and last the candidate digest. Writes nothing.
+/// nonce slot the bytes spend; the candidate digest; and last the order
+/// action's payload digest of the derived payload. Writes nothing.
 pub fn check_executor_candidate(
     adapter: &dyn ChainAdapter,
     candidate: &Candidate,
@@ -791,6 +942,9 @@ pub fn check_executor_candidate(
     if digest != b.candidate_digest {
         return Err(Refusal::CandidateMismatch);
     }
+    if payload_digest(&payload).ok() != Some(auth.action.payload_digest) {
+        return Err(Refusal::OrderDiffers("payload"));
+    }
     Ok(ExecutorCandidate { payload, claim: BoundNonceClaim { slot, operation: b.operation.clone(), candidate_digest: digest } })
 }
 
@@ -811,8 +965,6 @@ pub struct ExecutorRequest<'a> {
 /// One validator of the executor key (O02.09, 0xTheSingularity/uvm#2345).
 pub struct ExecutorValidator<'a> {
     pub provider: &'a dyn CryptoProvider,
-    /// Verifies order signatures (the wallet's order key scheme).
-    pub orders: &'a dyn CryptoProvider,
     pub adapter: &'a dyn ChainAdapter,
     pub ledger: &'a dyn OneTimeStateLedger,
     pub generation: Epoch,
@@ -821,14 +973,8 @@ pub struct ExecutorValidator<'a> {
 }
 
 impl<'a> ExecutorValidator<'a> {
-    pub fn new(
-        provider: &'a dyn CryptoProvider,
-        orders: &'a dyn CryptoProvider,
-        adapter: &'a dyn ChainAdapter,
-        ledger: &'a dyn OneTimeStateLedger,
-        generation: Epoch,
-    ) -> Self {
-        ExecutorValidator { provider, orders, adapter, ledger, generation, sessions: Default::default() }
+    pub fn new(provider: &'a dyn CryptoProvider, adapter: &'a dyn ChainAdapter, ledger: &'a dyn OneTimeStateLedger, generation: Epoch) -> Self {
+        ExecutorValidator { provider, adapter, ledger, generation, sessions: Default::default() }
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<SigningSessionId, u64>> {
@@ -839,7 +985,7 @@ impl<'a> ExecutorValidator<'a> {
     /// the candidate and the roster, record the digest-bound claim, and only
     /// then start the backend session for `ctx.key`. Returns its first step.
     pub fn open(&self, request: &ExecutorRequest<'_>, cut: &FinalizedCut, ctx: &VerifyContext<'_>) -> Result<ProtocolStep, Refusal> {
-        let auth = verify(request.bundle, cut, self.orders)?;
+        let auth = verify(request.bundle, cut)?;
         let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &auth)?;
         roster(ctx.key, &request.participants)?;
         self.ledger.claim_bound_nonce(&checked.claim).map_err(Refusal::Claim)?;
@@ -926,14 +1072,13 @@ pub enum Resume {
 /// operation is refused ([`Refusal::Claim`] with `ResourceConflict`).
 pub fn recover_session(
     adapter: &dyn ChainAdapter,
-    orders: &dyn CryptoProvider,
     ledger: &dyn OneTimeStateLedger,
     bundle: &AuthorizationBundle,
     cut: &FinalizedCut,
     candidate: &Candidate,
     ctx: &VerifyContext<'_>,
 ) -> Result<(ExecutorCandidate, Resume), Refusal> {
-    let auth = verify(bundle, cut, orders)?;
+    let auth = verify(bundle, cut)?;
     let checked = check_executor_candidate(adapter, candidate, ctx, &auth)?;
     let resume = match ledger.bound_nonce(&checked.claim.slot).map_err(Refusal::Claim)? {
         None => Resume::Fresh,

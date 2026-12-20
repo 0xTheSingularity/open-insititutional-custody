@@ -4725,6 +4725,7 @@ dependencies = [
 name = "oic-cosign"
 version = "0.1.0"
 dependencies = [
+ "alloy-primitives",
  "ed25519-dalek",
  "k256 0.13.4",
  "oic-adapter-api",

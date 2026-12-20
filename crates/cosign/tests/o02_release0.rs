@@ -153,15 +153,38 @@ fn build(r: &Registry, op: &str, amount: u128) -> Candidate {
     EvmAdapter.build_candidate(&r.build_ctx("cand-1", 1, op, amount, FEE_CEILING)).unwrap()
 }
 
-/// Sign `digest` as a prehash with a test secret: `r || s || recid`.
-fn sign_prehash(secret: [u8; 32], digest: &Hash32) -> SignatureBytes {
+/// Sign an EIP-712 digest with a test secret: `r || s || v`, v 27 or 28.
+fn sign_order(secret: [u8; 32], digest: &Hash32) -> Bytes {
     let (sig, recid) = k256::ecdsa::SigningKey::from_bytes(&secret.into()).unwrap().sign_prehash_recoverable(&digest.0).unwrap();
     let mut bytes = sig.to_bytes().to_vec();
-    bytes.push(recid.to_byte());
-    SignatureBytes { scheme: EVM, bytes: Bytes(bytes) }
+    bytes.push(27 + recid.to_byte());
+    Bytes(bytes)
 }
 
-const ORDER: &[u8] = b"oic-r0 synthetic order: transfer 1000000 wei on 11155111 to 0xdede..de, operation op-a";
+const GRANT: Hash32 = Hash32([0xab; 32]);
+/// oic-o01's enrollment digest of the EVM executor (opaque here).
+const EXECUTOR_ENROLLMENT: Hash32 = Hash32([0x0e; 32]);
+
+/// The owner's EIP-712 order for `candidate`: one EVM action at the
+/// reserved slot, naming the payload the builder claims (the validator
+/// re-derives it from the bytes).
+fn executor_order(r: &Registry, candidate: &Candidate) -> ExecutorOrder {
+    ExecutorOrder {
+        operation: op("op-a"),
+        wallet: root(),
+        wallet_revision: 3,
+        mandate: Hash32([0x02; 32]),
+        uih_root: Hash32([0x01; 32]),
+        grant_id: GRANT.to_hex(),
+        action_expiry_height: EXPIRY,
+        actions: vec![OrderAction {
+            role: ROLE_EVM,
+            executor: EXECUTOR_ENROLLMENT,
+            payload_digest: payload_digest(&candidate.signing_payloads[0]).unwrap(),
+            nonce_slot: Some(slot_of(r, NONCE)),
+        }],
+    }
+}
 
 fn slot_of(r: &Registry, nonce: u64) -> NativeNonceSlot {
     NativeNonceSlot { network: NetworkId::unchecked(NETWORK), account: format!("0x{}", hex(r.wallet.address.as_slice())), nonce }
@@ -173,10 +196,10 @@ fn binding(r: &Registry, candidate: &Candidate) -> ReservationBinding {
         wallet: root(),
         wallet_revision: 3,
         mandate: Hash32([0x02; 32]),
-        signed_order_digest: order_digest(ORDER),
+        signed_order_digest: executor_order(r, candidate).digest(),
         operation: op("op-a"),
         predecessor_effect: Hash32::ZERO,
-        grant: Hash32([0x03; 32]),
+        grant: GRANT,
         executor: r.wallet.address.clone(),
         executor_epoch: r.key.key_epoch.0,
         uth_mapping: Hash32([0x04; 32]),
@@ -190,11 +213,11 @@ fn records(r: &Registry, candidate: &Candidate) -> Records {
     let b = binding(r, candidate);
     let commitment = b.commitment().unwrap();
     Records {
-        order: SignedOrder { wallet: root(), order: Bytes(ORDER.to_vec()), signature: sign_prehash(ORDER_SECRET, &order_digest(ORDER)) },
+        order: SignedOrder { order: executor_order(r, candidate), signature: sign_order(ORDER_SECRET, &b.signed_order_digest) },
         authority: AuthorityRevision {
             wallet: root(),
             revision: 3,
-            order_key: PublicKey { scheme: EVM, bytes: Bytes(compressed(ORDER_SECRET)) },
+            owner: Bytes(evm_address(&compressed(ORDER_SECRET)).to_vec()),
             mandate: b.mandate,
             revoked: false,
         },
@@ -222,8 +245,23 @@ fn cut_for(bundle: &AuthorizationBundle) -> FinalizedCut {
     FinalizedCut { height: bundle.height, state_root: bundle.state_root, durable: HEIGHTS.durable, head: HEIGHTS.head }
 }
 
-fn order_verifier() -> Cggmp24Secp256k1Provider {
-    Cggmp24Secp256k1Provider::for_scheme(EVM, pid("verifier"), [0x5a; 32], Box::new(StdRng::seed_from_u64(1))).unwrap()
+/// Replace a 65-byte order signature by its high-s twin, which recovers
+/// the same signer and which the account refuses.
+fn high_s(sig: &mut Bytes) {
+    let b = &mut sig.0;
+    let parsed = k256::ecdsa::Signature::from_slice(&b[..64]).unwrap();
+    let twin = k256::ecdsa::Signature::from_scalars(parsed.r().to_bytes(), (-*parsed.s()).to_bytes()).unwrap();
+    b[..64].copy_from_slice(&twin.to_bytes());
+    b[64] ^= 1;
+}
+
+/// Edit the signed order, then sign it again and carry its new digest into
+/// the binding and the invocation, so only the edited field differs.
+fn resign(x: &mut Records, f: impl FnOnce(&mut ExecutorOrder)) {
+    f(&mut x.order.order);
+    let digest = x.order.order.digest();
+    x.order.signature = sign_order(ORDER_SECRET, &digest);
+    rebind(x, |b| b.signed_order_digest = digest);
 }
 
 /// Write `contents` to the archived fixture `name`, or compare with it.
@@ -482,7 +520,7 @@ fn o02_05_the_archived_fixture_verifies_independently() {
         hashes.push_str(&format!("record {kind:?} {}\n", d.to_hex()));
     }
     archive("finalized-cut.hashes", &hashes);
-    let auth = verify(&loaded, &cut_for(&loaded), &order_verifier()).unwrap();
+    let auth = verify(&loaded, &cut_for(&loaded)).unwrap();
     assert_eq!(auth.reservation.expectation.reservation_height, RESERVED_AT);
     assert_eq!(auth.reservation.heights, HEIGHTS);
 }
@@ -492,10 +530,10 @@ fn o02_05_incomplete_altered_mixed_and_unfinalized_bundles_are_never_accepted() 
     let r = reference_registry();
     let (_, bundle) = reference_bundle(&r);
     let cut = cut_for(&bundle);
-    let verifier = order_verifier();
     // Records of another state: the same wallet, another operation.
     let mut other_records = records(&r, &build(&r, "op-b", AMOUNT));
-    other_records.order.order = Bytes(b"another order".to_vec());
+    resign(&mut other_records, |o| o.uih_root = Hash32([0x3c; 32]));
+    other_records.authority.mandate = Hash32([0x3d; 32]);
     other_records.authority.revision = 4;
     other_records.grant.grant = Hash32([0x3b; 32]);
     other_records.epoch.epoch = 2;
@@ -511,7 +549,7 @@ fn o02_05_incomplete_altered_mixed_and_unfinalized_bundles_are_never_accepted() 
     let other = AuthorizationBundle::seal(CUT_HEIGHT + 1, other_records).unwrap();
     let mut results: Vec<(String, String)> = Vec::new();
     let mut check = |name: String, b: &AuthorizationBundle, c: &FinalizedCut| {
-        let outcome = verify(b, c, &verifier);
+        let outcome = verify(b, c);
         assert!(outcome.is_err(), "{name} was accepted");
         results.push((name, outcome.unwrap_err().code()));
     };
@@ -643,10 +681,12 @@ fn request<'a>(bundle: &'a AuthorizationBundle, candidate: &'a Candidate, partic
     }
 }
 
+/// Edit the binding and carry its new commitment into the invocation.
 fn rebind(records: &mut Records, f: impl FnOnce(&mut ReservationBinding)) {
     let mut b = ReservationBinding::decode(records.reservation.binding.as_slice()).unwrap();
     f(&mut b);
     records.reservation.binding = Bytes(b.encode().unwrap());
+    records.invocation.binding = b.commitment().unwrap();
 }
 
 #[test]
@@ -654,7 +694,6 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
     let r = reference_registry();
     let candidate = build(&r, "op-a", AMOUNT);
     let base = records(&r, &candidate);
-    let verifier = order_verifier();
     // A validator with no loaded share: a session can never start, so a
     // share is impossible here; the positive control shows the claim comes
     // before the session.
@@ -674,9 +713,23 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
         ("reservation settled", Box::new(|x| x.reservation.open = false)),
         ("reservation not final", Box::new(|x| x.reservation.height = CUT_HEIGHT + 1)),
         ("mandate differs", Box::new(move |x| x.authority.mandate = h(0x42))),
-        ("order bytes differ", Box::new(|x| x.order.order = Bytes(b"another order".to_vec()))),
-        ("order signed by another key", Box::new(|x| x.order.signature = sign_prehash(OTHER_SECRET, &order_digest(ORDER)))),
-        ("order signature missing", Box::new(|x| x.order.signature.bytes = Bytes(vec![]))),
+        ("order edited after signing", Box::new(|x| x.order.order.wallet_revision = 4)),
+        ("order operation differs", Box::new(|x| resign(x, |o| o.operation = op("op-b")))),
+        ("order wallet revision differs", Box::new(|x| resign(x, |o| o.wallet_revision = 2))),
+        ("order mandate differs", Box::new(move |x| resign(x, |o| o.mandate = h(0x45)))),
+        ("order uih root differs", Box::new(move |x| resign(x, |o| o.uih_root = h(0x46)))),
+        ("order grant differs", Box::new(|x| resign(x, |o| o.grant_id = Hash32([0x3b; 32]).to_hex()))),
+        ("order grant in upper-case hex", Box::new(|x| resign(x, |o| o.grant_id = o.grant_id.to_uppercase()))),
+        ("order actions expire exactly at the head height", Box::new(|x| resign(x, |o| o.action_expiry_height = HEIGHTS.head))),
+        ("order has no EVM action", Box::new(|x| resign(x, |o| o.actions[0].role = 2))),
+        ("order has two EVM actions", Box::new(|x| resign(x, |o| o.actions.push(o.actions[0].clone())))),
+        ("order EVM action at another nonce", Box::new(|x| resign(x, |o| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE + 1))),
+        ("order EVM action without a nonce slot", Box::new(|x| resign(x, |o| o.actions[0].nonce_slot = None))),
+        ("order names another payload", Box::new(move |x| resign(x, |o| o.actions[0].payload_digest = h(0x47)))),
+        ("order signed by another key", Box::new(|x| x.order.signature = sign_order(OTHER_SECRET, &x.order.order.digest()))),
+        ("order signature missing", Box::new(|x| x.order.signature = Bytes(vec![]))),
+        ("order signature v is 0, not 27", Box::new(|x| x.order.signature.0[64] -= 27)),
+        ("order signature is the high-s twin", Box::new(|x| high_s(&mut x.order.signature))),
         ("grant of another wallet", Box::new(move |x| x.grant.wallet = stranger)),
         ("grant names another executor", Box::new(|x| x.grant.executor = Bytes(vec![0xee; 20]))),
         ("epoch of another executor", Box::new(|x| x.epoch.executor = Bytes(vec![0xee; 20]))),
@@ -699,7 +752,7 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
         mutate(&mut x);
         let bundle = AuthorizationBundle::seal(CUT_HEIGHT, x).unwrap();
         let ledger = Ledger::new();
-        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let v = ExecutorValidator::new(&provider, &EvmAdapter, &ledger, Epoch(1));
         let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
         assert!(refusal.before_ledger(), "{name}: {refusal:?}");
         assert_eq!((ledger.writes(), ledger.inner.sequence()), (0, 0), "{name}: zero ledger writes");
@@ -718,7 +771,7 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
             RecordKind::Reservation => bundle.reservation = None,
         }
         let ledger = Ledger::new();
-        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let v = ExecutorValidator::new(&provider, &EvmAdapter, &ledger, Epoch(1));
         let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
         assert_eq!(refusal, Refusal::Missing(kind));
         assert_eq!(ledger.writes(), 0);
@@ -733,7 +786,7 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
         ("below the threshold", vec!["v1"]),
     ] {
         let ledger = Ledger::new();
-        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let v = ExecutorValidator::new(&provider, &EvmAdapter, &ledger, Epoch(1));
         let refusal = v.open(&request(&bundle, &candidate, &parts), &cut_for(&bundle), &r.ctx()).unwrap_err();
         assert!(matches!(refusal, Refusal::Roster(_)), "{name}: {refusal:?}");
         assert_eq!(ledger.writes(), 0);
@@ -741,7 +794,7 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
     }
     // Positive control: every check passes and the claim is the first write.
     let ledger = Ledger::new();
-    let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+    let v = ExecutorValidator::new(&provider, &EvmAdapter, &ledger, Epoch(1));
     let refusal = v.open(&request(&bundle, &candidate, &["v1", "v2"]), &cut_for(&bundle), &r.ctx()).unwrap_err();
     assert!(matches!(refusal, Refusal::Session(_)), "only the share-less backend refuses: {refusal:?}");
     assert_eq!((ledger.writes(), ledger.inner.sequence()), (1, 1));
@@ -758,7 +811,7 @@ fn o02_06_every_failed_authorization_check_leaves_the_ledger_unchanged() {
 fn o02_07_the_reference_transfer_yields_the_independently_computed_payload() {
     let r = reference_registry();
     let (candidate, bundle) = reference_bundle(&r);
-    let auth = verify(&bundle, &cut_for(&bundle), &order_verifier()).unwrap();
+    let auth = verify(&bundle, &cut_for(&bundle)).unwrap();
     let checked = check_executor_candidate(&EvmAdapter, &candidate, &r.ctx(), &auth).unwrap();
     let unsigned = candidate.native_unsigned_bytes.as_slice();
     let keccak = Keccak256::digest(unsigned);
@@ -788,7 +841,6 @@ fn o02_07_any_changed_field_or_digest_only_input_is_refused_before_claiming() {
     let r = reference_registry();
     let (reference, bundle) = reference_bundle(&r);
     let cut = cut_for(&bundle);
-    let verifier = order_verifier();
     let provider = Cggmp24Secp256k1Provider::for_scheme(EVM, pid("v1"), [0x61; 32], Box::new(StdRng::seed_from_u64(50))).unwrap();
     let other = |chain: Chain| {
         let amount = chain.amount;
@@ -815,7 +867,7 @@ fn o02_07_any_changed_field_or_digest_only_input_is_refused_before_claiming() {
     let mut transcript = Vec::new();
     let mut open = |name: &str, candidate: &Candidate, bundle: &AuthorizationBundle| {
         let ledger = Ledger::new();
-        let v = ExecutorValidator::new(&provider, &verifier, &EvmAdapter, &ledger, Epoch(1));
+        let v = ExecutorValidator::new(&provider, &EvmAdapter, &ledger, Epoch(1));
         let refusal = v.open(&request(bundle, candidate, &["v1", "v2"]), &cut_for(bundle), &r.ctx()).unwrap_err();
         assert!(refusal.before_ledger(), "{name}: {refusal:?}");
         assert_eq!(ledger.writes(), 0, "{name}: zero claims");
@@ -846,19 +898,19 @@ fn o02_07_any_changed_field_or_digest_only_input_is_refused_before_claiming() {
             x.reservation.network = NetworkId::unchecked("evm-1");
             x.nonce_claim.slot.network = NetworkId::unchecked("evm-1");
             rebind(x, |b| b.nonce_slot.network = NetworkId::unchecked("evm-1"));
-            x.invocation.binding = ReservationBinding::decode(x.reservation.binding.as_slice()).unwrap().commitment().unwrap();
+            resign(x, |o| o.actions[0].nonce_slot.as_mut().unwrap().network = NetworkId::unchecked("evm-1"));
         })),
         ("reserved nonce 6", reserved(&|x| {
             x.nonce_claim.slot.nonce = NONCE + 1;
             rebind(x, |b| b.nonce_slot.nonce = NONCE + 1);
-            x.invocation.binding = ReservationBinding::decode(x.reservation.binding.as_slice()).unwrap().commitment().unwrap();
+            resign(x, |o| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE + 1);
         })),
     ];
     for (name, b) in &authorized {
         open(name, &reference, b);
     }
     // The reference itself passes every check.
-    let auth = verify(&bundle, &cut, &verifier).unwrap();
+    let auth = verify(&bundle, &cut).unwrap();
     check_executor_candidate(&EvmAdapter, &reference, &r.ctx(), &auth).unwrap();
     archive("evm-refusals.txt", &(transcript.join("\n") + "\n"));
 }
@@ -960,10 +1012,9 @@ fn run_executor(
     ctx: &oic_adapter_api::VerifyContext<'_>,
     stop: Stop,
 ) -> Trace {
-    let verifier = order_verifier();
     let cut = cut_for(bundle);
     let mut trace = Trace::default();
-    let (checked, resume) = recover_session(&EvmAdapter, &verifier, coordinator, bundle, &cut, candidate, ctx).unwrap();
+    let (checked, resume) = recover_session(&EvmAdapter, coordinator, bundle, &cut, candidate, ctx).unwrap();
     if let Resume::Completed(sig) = resume {
         trace.signature = Some(sig);
         trace.delivered = true;
@@ -973,7 +1024,7 @@ fn run_executor(
     if stop == Stop::AfterClaim {
         return trace;
     }
-    let validators: Vec<ExecutorValidator<'_>> = chosen.iter().map(|&i| ExecutorValidator::new(&vs[i], &verifier, &EvmAdapter, ledgers[i], Epoch(1))).collect();
+    let validators: Vec<ExecutorValidator<'_>> = chosen.iter().map(|&i| ExecutorValidator::new(&vs[i], &EvmAdapter, ledgers[i], Epoch(1))).collect();
     let participants: Vec<&str> = chosen.iter().map(|&i| VALIDATORS[i]).collect();
     let req = ExecutorRequest {
         session_id: SigningSessionId::unchecked(session),
@@ -1121,7 +1172,7 @@ fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
         // Before the claim: nothing durable; recovery starts fresh.
         {
             let (_, coordinator) = disk.open();
-            let (_, resume) = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &bundle, &cut_for(&bundle), &candidate, &r.ctx()).unwrap();
+            let (_, resume) = recover_session(&EvmAdapter, &coordinator, &bundle, &cut_for(&bundle), &candidate, &r.ctx()).unwrap();
             assert_eq!(resume, Resume::Fresh, "{stop:?}: nothing claimed before the first run");
         }
         let first = {
@@ -1136,12 +1187,12 @@ fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
             let held = coordinator.bound_nonce(&slot).unwrap().expect("claim survives");
             assert_eq!((held.claim.operation.clone(), held.claim.candidate_digest), (op("op-a"), digest), "{stop:?}");
             // Changed bytes at the claimed nonce (a fee bump) are refused everywhere.
-            let bump = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &bundle, &cut_for(&bundle), &fee_bump, &r.ctx()).unwrap_err();
+            let bump = recover_session(&EvmAdapter, &coordinator, &bundle, &cut_for(&bundle), &fee_bump, &r.ctx()).unwrap_err();
             assert!(bump.before_ledger(), "{stop:?}: the bump fails the reservation's candidate digest first: {bump:?}");
             let mut rebound = records(&r, &fee_bump);
             rebound.reservation.expiry_height = EXPIRY;
             let rebound = AuthorizationBundle::seal(CUT_HEIGHT, rebound).unwrap();
-            let conflict = recover_session(&EvmAdapter, &order_verifier(), &coordinator, &rebound, &cut_for(&rebound), &fee_bump, &r.ctx()).unwrap_err();
+            let conflict = recover_session(&EvmAdapter, &coordinator, &rebound, &cut_for(&rebound), &fee_bump, &r.ctx()).unwrap_err();
             assert_eq!(conflict.code(), "claim:ResourceConflict", "{stop:?}: even under a reservation for the bump");
             for (i, l) in v.iter().enumerate().filter(|(i, _)| quorum.contains(i) && stop != Stop::AfterClaim) {
                 let err = l.claim_bound_nonce(&BoundNonceClaim { slot: slot.clone(), operation: op("op-a"), candidate_digest: candidate_digest(&fee_bump) }).unwrap_err();
@@ -1152,7 +1203,7 @@ fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
             revoked.authority.revoked = true;
             let revoked = AuthorizationBundle::seal(CUT_HEIGHT, revoked).unwrap();
             assert_eq!(
-                recover_session(&EvmAdapter, &order_verifier(), &coordinator, &revoked, &cut_for(&revoked), &candidate, &r.ctx()).unwrap_err(),
+                recover_session(&EvmAdapter, &coordinator, &revoked, &cut_for(&revoked), &candidate, &r.ctx()).unwrap_err(),
                 Refusal::Revoked
             );
             let refs: Vec<&dyn OneTimeStateLedger> = v.iter().map(|l| l as &dyn OneTimeStateLedger).collect();
@@ -1185,4 +1236,118 @@ fn o02_10_a_crash_at_any_boundary_never_signs_a_conflict_or_reuses_a_nonce() {
         log.push(format!("{stop:?}: signatures produced {}, recorded 1, candidate_digest {}", signed.len(), digest.to_hex()));
     }
     archive("recovery-boundaries.txt", &(log.join("\n") + "\n"));
+}
+
+// ---------------------------------------------------------------------------
+// D81: the EIP-712 order
+// ---------------------------------------------------------------------------
+
+/// `keccak256` of the concatenation, with `alloy-primitives`, not the
+/// code under test.
+fn alloy_keccak(parts: &[&[u8]]) -> [u8; 32] {
+    alloy_primitives::keccak256(parts.concat()).0
+}
+
+fn word(v: u64) -> [u8; 32] {
+    let mut w = [0; 32];
+    w[24..].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+/// The EIP-712 digest of `o`, written out from the type strings.
+fn independent_order_digest(o: &ExecutorOrder) -> (Hash32, Hash32, Hash32) {
+    let action_type = alloy_keccak(&[b"ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)"]);
+    let slot_type = alloy_keccak(&[b"NonceSlot(string network,string account,uint64 nonce)"]);
+    let actions: Vec<[u8; 32]> = o
+        .actions
+        .iter()
+        .map(|a| {
+            let slot = a.nonce_slot.as_ref().map_or([0; 32], |s| {
+                alloy_keccak(&[&slot_type, &alloy_keccak(&[s.network.as_str().as_bytes()]), &alloy_keccak(&[s.account.as_bytes()]), &word(s.nonce)])
+            });
+            alloy_keccak(&[&action_type, &word(u64::from(a.role)), &a.executor.0, &a.payload_digest.0, &slot])
+        })
+        .collect();
+    let order_type = alloy_keccak(&[
+        b"ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)",
+        b"ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)",
+    ]);
+    let struct_hash = alloy_keccak(&[
+        &order_type,
+        &alloy_keccak(&[o.operation.as_str().as_bytes()]),
+        &o.wallet.0 .0,
+        &word(o.wallet_revision),
+        &o.mandate.0,
+        &o.uih_root.0,
+        &alloy_keccak(&[o.grant_id.as_bytes()]),
+        &word(o.action_expiry_height),
+        &alloy_keccak(&[&actions.concat()]),
+    ]);
+    let domain = alloy_keccak(&[
+        &alloy_keccak(&[b"EIP712Domain(string name,string version)"]),
+        &alloy_keccak(&[b"UVM Executor Order"]),
+        &alloy_keccak(&[b"0-provisional"]),
+    ]);
+    (Hash32(domain), Hash32(struct_hash), Hash32(alloy_keccak(&[b"\x19\x01", &domain, &struct_hash])))
+}
+
+/// One edit to an order, named in a test table.
+type OrderEdit = Box<dyn Fn(&mut ExecutorOrder)>;
+
+#[test]
+fn d81_the_order_is_eip712_and_recovers_the_enrolled_owner() {
+    let r = reference_registry();
+    let (candidate, bundle) = reference_bundle(&r);
+    let signed = bundle.order.clone().unwrap().record;
+    let (domain, struct_hash, digest) = independent_order_digest(&signed.order);
+    assert_eq!(order_domain_separator(), domain.0);
+    assert_eq!(signed.order.struct_hash(), struct_hash.0);
+    assert_eq!(signed.order.digest(), digest);
+    let binding = ReservationBinding::decode(bundle.reservation.clone().unwrap().record.binding.as_slice()).unwrap();
+    assert_eq!(binding.signed_order_digest, digest, "the binding commits to the EIP-712 digest");
+    // Recover with alloy, independently of the module's k256 recovery.
+    let sig = alloy_primitives::Signature::from_raw(signed.signature.as_slice()).unwrap();
+    let owner = sig.recover_address_from_prehash(&alloy_primitives::B256::from(digest.0)).unwrap();
+    assert_eq!(owner.as_slice(), evm_address(&compressed(ORDER_SECRET)));
+    assert_eq!(recover_order_signer(&digest, signed.signature.as_slice()).unwrap(), owner.0 .0);
+    // The action names the payload the validator derives from the bytes.
+    let auth = verify(&bundle, &cut_for(&bundle)).unwrap();
+    let checked = check_executor_candidate(&EvmAdapter, &candidate, &r.ctx(), &auth).unwrap();
+    assert_eq!(payload_digest(&checked.payload).unwrap(), signed.order.actions[0].payload_digest);
+    // Every field of the order changes the digest.
+    let mut seen = std::collections::BTreeSet::from([digest]);
+    let edits: Vec<OrderEdit> = vec![
+        Box::new(|o| o.operation = op("op-b")),
+        Box::new(|o| o.wallet = RootId(Hash32([0x9a; 32]))),
+        Box::new(|o| o.wallet_revision += 1),
+        Box::new(|o| o.mandate = Hash32([0x9b; 32])),
+        Box::new(|o| o.uih_root = Hash32([0x9c; 32])),
+        Box::new(|o| o.grant_id.push('0')),
+        Box::new(|o| o.action_expiry_height += 1),
+        Box::new(|o| o.actions[0].role = 2),
+        Box::new(|o| o.actions[0].executor = Hash32([0x9d; 32])),
+        Box::new(|o| o.actions[0].payload_digest = Hash32([0x9e; 32])),
+        Box::new(|o| o.actions[0].nonce_slot.as_mut().unwrap().nonce += 1),
+        Box::new(|o| o.actions[0].nonce_slot.as_mut().unwrap().account.push('0')),
+        Box::new(|o| o.actions[0].nonce_slot.as_mut().unwrap().network = NetworkId::unchecked("evm-1")),
+        Box::new(|o| o.actions[0].nonce_slot = None),
+        Box::new(|o| o.actions.push(o.actions[0].clone())),
+    ];
+    for edit in &edits {
+        let mut o = signed.order.clone();
+        edit(&mut o);
+        assert_eq!(o.digest(), independent_order_digest(&o).2);
+        assert!(seen.insert(o.digest()));
+    }
+    archive(
+        "order-eip712.txt",
+        &format!(
+            "domain EIP712Domain(string name,string version) name \"{ORDER_DOMAIN_NAME}\" version \"{ORDER_DOMAIN_VERSION}\"\ntype {ORDER_TYPE}\ndomain_separator {}\nstruct_hash {}\ndigest {}\nowner 0x{}\nsignature {}\n",
+            domain.to_hex(),
+            struct_hash.to_hex(),
+            digest.to_hex(),
+            hex(owner.as_slice()),
+            hex(signed.signature.as_slice())
+        ),
+    );
 }

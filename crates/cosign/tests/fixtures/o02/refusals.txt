@@ -9,9 +9,23 @@ grant settled -> grant-not-open:Settled
 reservation settled -> reservation-not-open
 reservation not final -> not-final
 mandate differs -> mandate-mismatch
-order bytes differ -> order-mismatch
+order edited after signing -> order-differs:digest
+order operation differs -> order-differs:operation
+order wallet revision differs -> order-differs:wallet-revision
+order mandate differs -> order-differs:mandate
+order uih root differs -> order-differs:uih-root
+order grant differs -> order-differs:grant
+order grant in upper-case hex -> order-differs:grant
+order actions expire exactly at the head height -> expired
+order has no EVM action -> order-differs:evm-action
+order has two EVM actions -> order-differs:evm-action
+order EVM action at another nonce -> order-differs:evm-action
+order EVM action without a nonce slot -> order-differs:evm-action
+order names another payload -> order-differs:payload
 order signed by another key -> bad-order-signature
 order signature missing -> bad-order-signature
+order signature v is 0, not 27 -> bad-order-signature
+order signature is the high-s twin -> bad-order-signature
 grant of another wallet -> wrong-owner:Grant
 grant names another executor -> grant-mismatch
 epoch of another executor -> executor-mismatch
