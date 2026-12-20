@@ -1,0 +1,9 @@
+{
+  "chainProfileId": "evm-sepolia-v1",
+  "adapterId": "evm",
+  "adapterVersion": "1",
+  "operationFamilyId": "op-a",
+  "nativeUnsignedBytes": "02e783aa36a70580843b9aca0085025a01f80094dededededededededededededededededededede830f424080c0",
+  "candidateDigest": "a42218f7cd0ba9c139ab3026126f2caf67459ef0e12835fbbe32a3787b59a3ee",
+  "candidateCommitment": "13e47c434aed7bb84f5e3af39906ebde97c308fcd821627a51f03e0b955690dc"
+}

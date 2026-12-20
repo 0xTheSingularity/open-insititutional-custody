@@ -20,7 +20,8 @@ mod o05_support;
 
 use common::*;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
-use o05_support::{sample, KeyedCut, CUT_KEY};
+use o05_support::{order_for, owner_address, sample, sign_order, KeyedCut, OrderedCut, CUT_KEY, OWNER_SECRET};
+use oic_cosign::release0::{ExecutorOrder, ROLE_EVM};
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::{network_binding, transfer_call, EvmAdapter, EvmFeeModel, VERSION_TYPE2};
@@ -218,23 +219,36 @@ fn assert_signed_by_wallet(unsigned: &[u8], signature: &SignatureBytes, wallet: 
     );
 }
 
-fn verifier() -> KeyedCut {
-    KeyedCut(CUT_KEY)
+/// The cut verifier for `f`: the keyed stand-in, authenticating the
+/// owner's order for `f`'s candidate.
+fn verifier(f: &Fixture) -> OrderedCut {
+    ordered(order_for(&unsigned_binding(&f.registry, &f.candidate, 104, 7), Some(&f.candidate.signing_payloads[0])), OWNER_SECRET)
+}
+
+fn ordered(order: ExecutorOrder, secret: [u8; 32]) -> OrderedCut {
+    OrderedCut { key: KeyedCut(CUT_KEY), order: AuthenticatedOrder { order: sign_order(secret, order), owner: owner_address(OWNER_SECRET) } }
 }
 
 fn committee() -> Committee {
     SigningPolicy::default().committee(NAMES.iter().map(|n| pid(n)).collect(), 3, Epoch(1), KeyId::unchecked(NET)).unwrap()
 }
 
-/// The node's binding of op-a for `candidate`, at head `head`.
-fn binding_for(r: &Registry, candidate: &Candidate, head: u64, revision: u64) -> Binding {
+fn unsigned_binding(r: &Registry, candidate: &Candidate, head: u64, revision: u64) -> Binding {
     let mut b = sample(committee().id(), NET, slot(r));
     b.wallet = root();
     b.operation = op("op-a");
     b.cut.head = head;
     b.authority_revision = revision;
-    b.candidate_commitment = candidate_commitment(candidate);
-    verifier().sign(b)
+    b.candidate_commitment = candidate_binding_commitment(candidate);
+    b
+}
+
+/// The node's binding of op-a for `candidate`, at head `head`, naming the
+/// owner's order for that candidate at revision 7.
+fn binding_for(r: &Registry, candidate: &Candidate, head: u64, revision: u64) -> Binding {
+    let mut b = unsigned_binding(r, candidate, head, revision);
+    b.order_digest = order_for(&unsigned_binding(r, candidate, 104, 7), Some(&candidate.signing_payloads[0])).digest();
+    KeyedCut(CUT_KEY).sign(b)
 }
 
 struct Fixture {
@@ -271,12 +285,12 @@ fn session(
     fresh: &dyn Fn(usize) -> Binding,
 ) -> Outcome {
     let e = enrolled();
-    let v = verifier();
+    let v = verifier(f);
     let validators: Vec<ExecutorValidator<'_>> = subset
         .iter()
         .map(|n| {
             let i = NAMES.iter().position(|m| m == n).unwrap();
-            ExecutorValidator::new(pid(n), &e.vs[i], &EvmAdapter, &ledgers[i], source, &v, committee(), Epoch(1))
+            ExecutorValidator::new(pid(n), SigningPolicy::Validator3of4, &e.vs[i], &EvmAdapter, &ledgers[i], source, Some(&v), committee(), Epoch(1)).unwrap()
         })
         .collect();
     let session_id = SigningSessionId::unchecked(id);
@@ -407,8 +421,8 @@ fn a_message_from_outside_the_subset_is_refused_and_the_session_survives() {
     let e = enrolled();
     let source = Reservations::of(&[&f.reserved]);
     let ledger = CountingLedger::default();
-    let v = verifier();
-    let val = ExecutorValidator::new(pid("v1"), &e.vs[0], &EvmAdapter, &ledger, &source, &v, committee(), Epoch(1));
+    let v = verifier(&f);
+    let val = ExecutorValidator::new(pid("v1"), SigningPolicy::Validator3of4, &e.vs[0], &EvmAdapter, &ledger, &source, Some(&v), committee(), Epoch(1)).unwrap();
     let binding = binding_for(&f.registry, &f.candidate, 104, 7);
     let request = ExecutorRequest {
         session_id: SigningSessionId::unchecked("outsider"),
@@ -426,6 +440,12 @@ fn a_message_from_outside_the_subset_is_refused_and_the_session_survives() {
     forged.from = pid("v2");
     forged.key_epoch = Epoch(2);
     assert!(matches!(val.advance(&request.session_id, &forged, &binding), Err(BindingRefusal::Committee(CommitteeRefusal::MixedEpoch { .. }))));
+    // A cggmp24 (ECDSA) session has no relay: a package from the FROST
+    // relay's sender id is checked as a peer and refused.
+    let mut relayed = first.clone();
+    relayed.from = pid(EXECUTOR_RELAY);
+    relayed.to = Some(pid("v1"));
+    assert_eq!(val.advance(&request.session_id, &relayed, &binding), Err(BindingRefusal::Committee(CommitteeRefusal::Unknown(pid(EXECUTOR_RELAY)))));
     assert_eq!(val.open_sessions(), 1, "refused messages do not end the session");
     val.abort(&request.session_id);
     assert_eq!(val.open_sessions(), 0);
@@ -447,7 +467,7 @@ fn executor_only_is_the_default_and_the_user_assisted_path_stays_behind_the_swit
     // `check_candidate`, which `CosignValidator` runs, needs a user key.
     assert_eq!(check_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved), Err(CosignAbort::NotUserKey));
     // The executor check accepts the same candidate and derives one payload.
-    let checked = check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &binding_for(&f.registry, &f.candidate, 104, 7), &verifier(), &committee()).unwrap();
+    let checked = check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &binding_for(&f.registry, &f.candidate, 104, 7), &verifier(&f), &committee()).unwrap();
     assert_eq!(checked.payload.required_key_id, KeyId::unchecked(NET));
     assert_eq!(checked.nonce_slot, slot(&f.registry));
     // Another candidate under the same binding is refused before the ledger.
@@ -456,7 +476,83 @@ fn executor_only_is_the_default_and_the_user_assisted_path_stays_behind_the_swit
     *raw.last_mut().unwrap() ^= 1;
     other.native_unsigned_bytes = Bytes(raw);
     assert_eq!(
-        check_executor_candidate(&EvmAdapter, &other, &f.registry.ctx(), &f.reserved, &binding_for(&f.registry, &f.candidate, 104, 7), &verifier(), &committee()),
+        check_executor_candidate(&EvmAdapter, &other, &f.registry.ctx(), &f.reserved, &binding_for(&f.registry, &f.candidate, 104, 7), &verifier(&f), &committee()),
         Err(BindingRefusal::CandidateCommitment)
     );
+}
+
+/// Run the executor check with the cut authenticating `order` signed by
+/// `secret`, under a binding naming `named` (the order's own digest when
+/// `None`).
+fn check_order(f: &Fixture, order: ExecutorOrder, secret: [u8; 32], named: Option<Hash32>) -> Result<ExecutorCandidate, BindingRefusal> {
+    let mut b = unsigned_binding(&f.registry, &f.candidate, 104, 7);
+    b.order_digest = named.unwrap_or_else(|| order.digest());
+    let b = KeyedCut(CUT_KEY).sign(b);
+    check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &b, &ordered(order, secret), &committee())
+}
+
+/// A case name, the order, its signer, the digest the binding names
+/// (`None`: the order's own) and the refused field.
+type OrderCase = (&'static str, ExecutorOrder, [u8; 32], Option<Hash32>, &'static str);
+
+#[test]
+fn the_executor_check_refuses_an_order_that_does_not_authorize_this_payload() {
+    let f = fixture();
+    let base = unsigned_binding(&f.registry, &f.candidate, 104, 7);
+    let good = order_for(&base, Some(&f.candidate.signing_payloads[0]));
+    assert!(check_order(&f, good.clone(), OWNER_SECRET, None).is_ok());
+    let edit = |change: &dyn Fn(&mut ExecutorOrder)| {
+        let mut o = good.clone();
+        change(&mut o);
+        o
+    };
+    let other_slot = {
+        let mut s = slot(&f.registry);
+        s.nonce += 1;
+        s
+    };
+    let cases: Vec<OrderCase> = vec![
+        ("binding names another order", good.clone(), OWNER_SECRET, Some(Hash32([0x33; 32])), "digest"),
+        ("signed by another key", good.clone(), [0x08; 32], None, "signature"),
+        ("another wallet", edit(&|o| o.wallet = RootId(Hash32([0x99; 32]))), OWNER_SECRET, None, "wallet"),
+        ("another operation", edit(&|o| o.operation = op("op-b")), OWNER_SECRET, None, "operation"),
+        ("another revision", edit(&|o| o.wallet_revision = 6), OWNER_SECRET, None, "wallet_revision"),
+        ("actions expired at the head", edit(&|o| o.action_expiry_height = 104), OWNER_SECRET, None, "expired"),
+        ("no EVM action", edit(&|o| o.actions[0].role = ROLE_EVM + 1), OWNER_SECRET, None, "evm_action"),
+        ("two EVM actions", edit(&|o| o.actions.push(o.actions[0].clone())), OWNER_SECRET, None, "evm_action"),
+        ("another slot", edit(&|o| o.actions[0].nonce_slot = Some(other_slot.clone())), OWNER_SECRET, None, "evm_action"),
+        ("another payload", order_for(&base, None), OWNER_SECRET, None, "payload_digest"),
+    ];
+    for (case, order, secret, named, field) in cases {
+        let refused = check_order(&f, order, secret, named).unwrap_err();
+        assert_eq!(refused, BindingRefusal::Order(field), "{case}");
+        assert!(refused.before_ledger(), "{case}");
+    }
+    // A verifier that authenticates no owner order is refused.
+    let b = binding_for(&f.registry, &f.candidate, 104, 7);
+    assert!(matches!(
+        check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &b, &KeyedCut(CUT_KEY), &committee()),
+        Err(BindingRefusal::Unverified(e)) if e.to_string().contains("authenticates no owner order")
+    ));
+}
+
+#[test]
+fn the_validator_refuses_to_build_without_a_verifier_or_with_another_policy_or_shape() {
+    let f = fixture();
+    let e = enrolled();
+    let source = Reservations::of(&[&f.reserved]);
+    let ledger = CountingLedger::default();
+    let v = verifier(&f);
+    let build = |policy, verifier: Option<&dyn CutVerifier>, committee| {
+        ExecutorValidator::new(pid("v1"), policy, &e.vs[0], &EvmAdapter, &ledger, &source, verifier, committee, Epoch(1)).map(|_| ())
+    };
+    assert_eq!(build(SigningPolicy::Validator3of4, None, committee()), Err(ExecutorBuildRefusal::NoCutVerifier));
+    assert_eq!(build(SigningPolicy::UserAssisted2of3, Some(&v), committee()), Err(ExecutorBuildRefusal::NotExecutorOnly(SigningPolicy::UserAssisted2of3)));
+    let one = Committee::new(vec![pid("v1")], 1, Epoch(1), KeyId::unchecked(NET)).unwrap();
+    let two_of_four = Committee::new(NAMES.iter().map(|n| pid(n)).collect(), 2, Epoch(1), KeyId::unchecked(NET)).unwrap();
+    for c in [one, two_of_four] {
+        assert!(matches!(build(SigningPolicy::Validator3of4, Some(&v), c), Err(ExecutorBuildRefusal::Committee(CommitteeRefusal::Invalid(_)))));
+    }
+    assert_eq!(build(SigningPolicy::Validator3of4, Some(&v), committee()), Ok(()));
+    assert_eq!(ledger.writes(), 0);
 }

@@ -18,22 +18,31 @@
 //! * [`check_executor_candidate`] runs before the ledger: the cut verifies
 //!   and is open, the binding describes the reservation, the candidate's
 //!   exact bytes are the committed ones, the verify context's key is the
-//!   committee's executor at the binding's key epoch, and the pinned
+//!   committee's executor at the binding's key epoch, the pinned
 //!   adapter's decoded fields match the reservation, as in
-//!   [`crate::check_candidate`] without its user-key steps.
+//!   [`crate::check_candidate`] without its user-key steps, and last the
+//!   owner's EIP-712 order the cut authenticates is the binding's, signed by
+//!   the owner, unexpired, and names the derived payload at the bound slot.
+//! * [`ExecutorValidator::new`] refuses to build without a [`CutVerifier`]
+//!   (production: [`crate::finalized_cut::Release0Cut`]), for a policy other
+//!   than [`SigningPolicy::Validator3of4`], or for a committee of another
+//!   shape.
 //! * [`ExecutorValidator::open`] then admits the participants with
 //!   [`Committee::admit`] (this validator among them), claims
-//!   `(nonce slot, operation)` in the ledger and starts the provider's own
+//!   `(nonce slot, operation, candidate digest)` in the ledger
+//!   (`claim_bound_nonce`) and starts the provider's own
 //!   threshold session on the executor key.
 //! * [`ExecutorValidator::advance`] takes a fresh binding with every
 //!   message: [`OpenBinding::recheck`] and the reservation's expiry must
 //!   pass, or the session is aborted. A message must come from an admitted
-//!   party ([`Admitted::check_peer`]) or be a package from
-//!   [`EXECUTOR_RELAY`] addressed to one ([`Admitted::check_relayed`]).
+//!   party ([`Admitted::check_peer`]) or, in a FROST session only, be a
+//!   package from [`EXECUTOR_RELAY`] addressed to one
+//!   ([`Admitted::check_relayed`]).
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o05_executor`
 
-use crate::finalized::{candidate_commitment, Admitted, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
+use crate::finalized::{candidate_binding_commitment, Admitted, AuthenticatedOrder, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
+use crate::release0::{payload_digest, recover_order_signer, ROLE_EVM};
 use crate::{CosignAbort, CosignTarget, FinalizedReservation, Field, ReservationSource};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
 use oic_crypto_provider::*;
@@ -79,6 +88,11 @@ impl SigningPolicy {
 /// Sender id of relayed packages (FROST round 2), as `frost::RELAY_PARTICIPANT`.
 pub const EXECUTOR_RELAY: &str = "sw-cosign-relay";
 
+/// Whether a key's scheme signs with FROST, whose round 2 a relay builds.
+fn frost_scheme(scheme: SchemeId) -> bool {
+    matches!(scheme, SchemeId::Ed25519Pure | SchemeId::SchnorrBip340)
+}
+
 /// What a matching candidate lets the executor sign, derived from its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorCandidate {
@@ -98,10 +112,10 @@ pub fn check_executor_candidate(
     verifier: &dyn CutVerifier,
     committee: &Committee,
 ) -> Result<ExecutorCandidate, BindingRefusal> {
-    verifier.verify(binding).map_err(BindingRefusal::Unverified)?;
+    let order = verifier.authenticated_order(binding).map_err(BindingRefusal::Unverified)?;
     binding.check_open()?;
     binding.check_reservation(reservation)?;
-    if candidate_commitment(candidate) != binding.candidate_commitment {
+    if candidate_binding_commitment(candidate) != binding.candidate_commitment {
         return Err(BindingRefusal::CandidateCommitment);
     }
     if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
@@ -150,7 +164,40 @@ pub fn check_executor_candidate(
     if nonce_slot != e.nonce_slot || nonce_slot != binding.nonce_slot {
         return Err(differs(Field::NonceSlot));
     }
+    check_order(&order, binding, &payload)?;
     Ok(ExecutorCandidate { payload, nonce_slot })
+}
+
+/// The owner's order authorizes exactly this binding and payload: its
+/// EIP-712 digest is the binding's, the cut's owner signed it (low-s),
+/// wallet, operation and revision are the binding's, its actions have not
+/// expired at the cut's head, and its one EVM action names the bound slot
+/// and the digest of the payload derived from the candidate.
+fn check_order(order: &AuthenticatedOrder, binding: &Binding, payload: &NativeSigningPayload) -> Result<(), BindingRefusal> {
+    let o = &order.order.order;
+    let digest = o.digest();
+    if digest != binding.order_digest {
+        return Err(BindingRefusal::Order("digest"));
+    }
+    if recover_order_signer(&digest, order.order.signature.as_slice()) != Some(order.owner) {
+        return Err(BindingRefusal::Order("signature"));
+    }
+    let differs = [("wallet", o.wallet != binding.wallet), ("operation", o.operation != binding.operation), ("wallet_revision", o.wallet_revision != binding.authority_revision)];
+    if let Some((field, _)) = differs.iter().find(|(_, d)| *d) {
+        return Err(BindingRefusal::Order(field));
+    }
+    if binding.cut.head >= o.action_expiry_height {
+        return Err(BindingRefusal::Order("expired"));
+    }
+    let action = match o.actions.iter().filter(|a| a.role == ROLE_EVM).collect::<Vec<_>>().as_slice() {
+        [one] if one.nonce_slot.as_ref() == Some(&binding.nonce_slot) => *one,
+        _ => return Err(BindingRefusal::Order("evm_action")),
+    };
+    let derived = payload_digest(payload).map_err(|e| BindingRefusal::Cosign(CosignAbort::Adapter(e)))?;
+    if action.payload_digest != derived {
+        return Err(BindingRefusal::Order("payload_digest"));
+    }
+    Ok(())
 }
 
 /// What the relay asks one validator to open.
@@ -167,6 +214,19 @@ pub struct ExecutorRequest<'a> {
 struct Session {
     binding: OpenBinding,
     admitted: Admitted,
+    /// FROST sessions accept relayed round-2 packages.
+    relayed: bool,
+}
+
+/// Why [`ExecutorValidator::new`] refused to build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecutorBuildRefusal {
+    /// No [`CutVerifier`] is configured, so no cut can be authenticated.
+    NoCutVerifier,
+    /// The policy does not sign with the executor key alone.
+    NotExecutorOnly(SigningPolicy),
+    /// The committee is not of the policy's shape.
+    Committee(CommitteeRefusal),
 }
 
 /// The validator side of an executor-only co-sign.
@@ -178,25 +238,42 @@ pub struct ExecutorValidator<'a> {
     pub ledger: &'a dyn OneTimeStateLedger,
     pub reservations: &'a dyn ReservationSource,
     pub verifier: &'a dyn CutVerifier,
-    pub committee: Committee,
+    committee: Committee,
     /// This signer instance's generation.
     pub generation: Epoch,
     sessions: Mutex<BTreeMap<SigningSessionId, Session>>,
 }
 
 impl<'a> ExecutorValidator<'a> {
+    /// Build the validator, or refuse: `verifier` is required (a sidecar
+    /// whose trust root is not configured passes `None`), `policy` must be
+    /// executor-only and `committee` must have exactly its
+    /// [`SigningPolicy::shape`].
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         participant: ParticipantId,
+        policy: SigningPolicy,
         provider: &'a dyn CryptoProvider,
         adapter: &'a dyn ChainAdapter,
         ledger: &'a dyn OneTimeStateLedger,
         reservations: &'a dyn ReservationSource,
-        verifier: &'a dyn CutVerifier,
+        verifier: Option<&'a dyn CutVerifier>,
         committee: Committee,
         generation: Epoch,
-    ) -> Self {
-        ExecutorValidator { participant, provider, adapter, ledger, reservations, verifier, committee, generation, sessions: Default::default() }
+    ) -> Result<Self, ExecutorBuildRefusal> {
+        let verifier = verifier.ok_or(ExecutorBuildRefusal::NoCutVerifier)?;
+        if !policy.executor_only() {
+            return Err(ExecutorBuildRefusal::NotExecutorOnly(policy));
+        }
+        if (committee.members().len(), committee.threshold()) != policy.shape() {
+            return Err(ExecutorBuildRefusal::Committee(CommitteeRefusal::Invalid("committee shape differs from the signing policy")));
+        }
+        Ok(ExecutorValidator { participant, provider, adapter, ledger, reservations, verifier, committee, generation, sessions: Default::default() })
+    }
+
+    /// The committee this validator admits sessions from.
+    pub fn committee(&self) -> &Committee {
+        &self.committee
     }
 
     fn sessions(&self) -> MutexGuard<'_, BTreeMap<SigningSessionId, Session>> {
@@ -227,7 +304,10 @@ impl<'a> ExecutorValidator<'a> {
             return Err(BindingRefusal::Committee(CommitteeRefusal::Unknown(self.participant.clone())));
         }
         let open = OpenBinding::open(b.clone(), self.verifier)?;
-        self.ledger.claim_native_nonce(&checked.nonce_slot, &b.operation).map_err(|e| {
+        // A digest-bound claim, as Release 0's executor makes, so either
+        // path refuses the other's claim on the slot.
+        let claim = BoundNonceClaim { slot: checked.nonce_slot.clone(), operation: b.operation.clone(), candidate_digest: crate::release0::candidate_digest(request.candidate) };
+        self.ledger.claim_bound_nonce(&claim).map_err(|e| {
             BindingRefusal::Cosign(match e.code {
                 ErrorCode::ResourceConflict => CosignAbort::SlotClaimed(e),
                 _ => CosignAbort::Ledger(e),
@@ -241,7 +321,7 @@ impl<'a> ExecutorValidator<'a> {
             let _ = self.provider.abort_session(&request.session_id, "aborted at open");
             return Err(BindingRefusal::Cosign(CosignAbort::Aborted(reason)));
         }
-        self.sessions().insert(request.session_id.clone(), Session { binding: open, admitted });
+        self.sessions().insert(request.session_id.clone(), Session { binding: open, admitted, relayed: frost_scheme(ctx.key.scheme) });
         Ok(step)
     }
 
@@ -254,7 +334,7 @@ impl<'a> ExecutorValidator<'a> {
         let session = sessions
             .get_mut(session_id)
             .ok_or_else(|| BindingRefusal::Cosign(CosignAbort::Session(OicError::new(ErrorCode::NotFound, format!("no executor session {session_id}")))))?;
-        let relayed = message.from.as_str() == EXECUTOR_RELAY;
+        let relayed = session.relayed && message.from.as_str() == EXECUTOR_RELAY;
         let peer = if relayed { session.admitted.check_relayed(message) } else { session.admitted.check_peer(message) };
         peer.map_err(BindingRefusal::Committee)?;
         let (wallet, operation) = (session.binding.binding().wallet, session.binding.binding().operation.clone());

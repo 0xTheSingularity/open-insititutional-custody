@@ -271,7 +271,7 @@ fn binding_for(r: &Registry, operation: &str, committed: &Candidate) -> Binding 
     let mut b = sample(h(0x55), NET, slot(r));
     b.wallet = root();
     b.operation = op(operation);
-    b.candidate_commitment = candidate_commitment(committed);
+    b.candidate_commitment = candidate_binding_commitment(committed);
     verifier().sign(b)
 }
 
@@ -416,7 +416,7 @@ fn each_changed_field_is_refused_before_any_ledger_write() {
     let mut digests = Vec::new();
     for (field, changed) in &matrix {
         assert_ne!(
-            candidate_commitment(changed),
+            candidate_binding_commitment(changed),
             binding.candidate_commitment,
             "{field}"
         );
@@ -437,7 +437,7 @@ fn each_changed_field_is_refused_before_any_ledger_write() {
         digests.push((
             field.to_string(),
             hex(&Keccak256::digest(changed.native_unsigned_bytes.as_slice())),
-            hex(&candidate_commitment(changed).0),
+            hex(&candidate_binding_commitment(changed).0),
         ));
     }
     // Even a binding the node recommitted to changed bytes cannot move value
