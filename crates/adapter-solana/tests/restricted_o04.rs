@@ -1201,3 +1201,74 @@ fn contradictory_failure_evidence_is_refused() {
     assert!(reconcile_nonce_attempt(&attempt, &failed, &balances(1_000_000, 500), &balances(995_000, 499)).is_err());
 }
 
+
+// ---------------------------------------------------------------------------
+// Review fixes: restricted profiles act only on rooted evidence
+// ---------------------------------------------------------------------------
+
+const UNROOTED: [&str; 2] = ["confirmed", "processed"];
+
+fn unrooted(e: &EvidenceBundle, commitment: &str) -> EvidenceBundle {
+    let mut e = e.clone();
+    e.state.commitment = commitment.into();
+    e
+}
+
+#[test]
+fn token_account_creation_refuses_unrooted_evidence() {
+    let c = creation();
+    let policy = SignerPolicy::payer_only(pk(1));
+    verify_token_account_creation(&authorized(&c), &c.auth, &policy, &LIMITS, &c.evidence).unwrap();
+    for commitment in UNROOTED {
+        let e = unrooted(&c.evidence, commitment);
+        assert_eq!(code(verify_token_account_creation(&authorized(&c), &c.auth, &policy, &LIMITS, &e)), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn cctp_receive_refuses_unrooted_evidence() {
+    let burn = Burn::synthetic();
+    let (bytes, e) = receive_tx(&burn, &receive_keys(&burn));
+    verify_cctp_receive(&bytes, &receive_expectation(), &relay_policy(), &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_cctp_receive(&bytes, &receive_expectation(), &relay_policy(), &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn spot_swap_refuses_unrooted_evidence_on_every_pool_type() {
+    for kind in RaydiumPoolKind::ALL {
+        let f = swap_fx(kind);
+        let bytes = good_swap(&f);
+        verify_swap(&f, &bytes).unwrap();
+        for commitment in UNROOTED {
+            let e = unrooted(&f.evidence, commitment);
+            assert_eq!(code(verify_spot_swap(&bytes, &f.exp, &owner_policy(), &LIMITS, &e)), ErrorCode::StaleEvidence, "{kind:?} {commitment}");
+        }
+    }
+}
+
+#[test]
+fn source_lock_refuses_unrooted_evidence() {
+    let a = terms(0xa0);
+    let bytes = lock_message(&a, &a);
+    let e = lock_evidence(&a);
+    verify_source_lock(&bytes, &a, &LOCK_PROGRAM, &spender_policy(), &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_source_lock(&bytes, &a, &LOCK_PROGRAM, &spender_policy(), &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
+#[test]
+fn settlement_refuses_unrooted_evidence() {
+    let t = terms(0xa0);
+    let policy = SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(1)), (SignerRole::Relay, pk(7))], shared: vec![] };
+    let mut e = ev();
+    e.items.insert(source_lock_key(&t.lock_account(&LOCK_PROGRAM).unwrap()), canon(&SourceLockEvidence { commitment: t.commitment().unwrap(), settled: None }));
+    let payout = settle_message(&t, "settle_payout", t.payout_destination);
+    verify_settlement(&payout, &t, Branch::Payout, &LOCK_PROGRAM, &policy, &LIMITS, &e).unwrap();
+    for commitment in UNROOTED {
+        assert_eq!(code(verify_settlement(&payout, &t, Branch::Payout, &LOCK_PROGRAM, &policy, &LIMITS, &unrooted(&e, commitment))), ErrorCode::StaleEvidence, "{commitment}");
+    }
+}
+
