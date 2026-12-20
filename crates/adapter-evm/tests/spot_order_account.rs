@@ -810,3 +810,43 @@ fn aerodrome_mandate_block_and_fee_above_one() {
     m.fee = 500;
     check_aerodrome_fee(&m).unwrap();
 }
+
+/// K02 07d7634fc reverts `NonCanonicalCalldata()` on all three entry points
+/// unless the calldata is the canonical encoding; the adapter refuses the
+/// same inputs before signing.
+#[test]
+fn non_canonical_outer_calldata_is_refused_for_all_three_calls() {
+    let (v, _) = k02_vector();
+    let swap = encode_execute_swap(order_account_scenario(Net::Ethereum).swap.as_ref().unwrap());
+    let burn = encode_execute_burn(&ExecuteBurn { mandate: vector_burn(&v), signature: hexv(&v["burn"]["signature"]) });
+    let (dm, data) = vector_deposit(&v);
+    let deposit = encode_execute_deposit(&ExecuteDeposit { mandate: dm, signature: hexv(&v["deposit"]["signature"]), data });
+    type Decode = fn(&[u8]) -> bool;
+    let cases: [(&str, Vec<u8>, Decode); 3] = [
+        ("executeSwap", swap, |d| decode_execute_swap(d).is_ok()),
+        ("executeBurn", burn, |d| decode_execute_burn(d).is_ok()),
+        ("executeDeposit", deposit, |d| decode_execute_deposit(d).is_ok()),
+    ];
+    for (what, good, ok) in cases {
+        assert!(ok(&good), "{what} canonical");
+        assert!(decode_header(&good).is_ok());
+        let trailing = [good.clone(), vec![0]].concat();
+        assert!(!ok(&trailing) && decode_header(&trailing).is_err(), "{what} trailing byte");
+        // The last byte is padding after the final dynamic `bytes` argument.
+        let mut dirty = good.clone();
+        *dirty.last_mut().unwrap() = 1;
+        assert!(!ok(&dirty) && decode_header(&dirty).is_err(), "{what} dirty padding");
+        // A non-standard offset for the signature (head word after the mandate).
+        let sig_off_word = 4 + 32 * match what { "executeSwap" => 22, "executeBurn" => 15, _ => 12 };
+        let mut offset = good.clone();
+        offset[sig_off_word + 31] = offset[sig_off_word + 31].wrapping_add(32);
+        assert!(!ok(&offset), "{what} shifted offset");
+    }
+    // End to end: the swap scenario's outer transaction with a trailing byte.
+    let s = order_account_scenario(Net::Ethereum);
+    let mut tx = s.tx.clone();
+    tx.data = [encode_execute_swap(s.swap.as_ref().unwrap()), vec![0]].concat();
+    let bytes = oic_adapter_evm::tx::EvmTx::Type2(tx).encode_unsigned();
+    let e = oic_adapter_evm::spot::verify_spot_action(&bytes, &s.chain, &s.enrolled, &s.key, &s.manifest, &s.order, &s.evidence, &s.policy).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnverifiableTransaction);
+}
