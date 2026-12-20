@@ -238,3 +238,57 @@ fn a_second_order_at_the_same_native_nonce_cannot_declare_another_slot() {
         );
     }
 }
+
+/// A slot a release0 validator already bound to a candidate digest
+/// (`claim_bound_nonce`) refuses the executor's generic claim. Every
+/// validator refuses at open, before its backend session starts, so no
+/// record is allocated and no share leaves; the coordinator opens nobody.
+#[test]
+fn a_slot_bound_by_release0_refuses_the_executor_claim_before_any_share() {
+    let client = Client::new();
+    let auth = authorities(1);
+    for (n, role) in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution].into_iter().enumerate() {
+        let operation = format!("op-o01-bound-{}", role_name(role));
+        let payloads = test_payloads(1, &operation);
+        let signed = client.sign(&order(&auth, &payloads, &operation)).unwrap();
+        let native = &payloads.1[&role];
+        // The release0 binding: the same slot, its own operation and the candidate digest.
+        let bound = BoundNonceClaim {
+            slot: native.slot.clone(),
+            operation: OperationFamilyId::unchecked(format!("release0-{operation}")),
+            candidate_digest: oic_cosign::release0::candidate_digest(&native.candidate),
+        };
+        let rig = Rig::new(role, 1, &client, 800 + 10 * n as u64);
+        for l in &rig.ledgers {
+            l.inner.claim_bound_nonce(&bound).unwrap();
+        }
+        let vs = rig.validators();
+        let p = payloads.get(role);
+        let err = rig
+            .coordinator()
+            .sign(&SigningSessionId::unchecked(format!("o01-bound-{n}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role))
+            .unwrap_err();
+        assert!(matches!(&err.abort, ExecutorAbort::SlotClaimed(e) if e.code == ErrorCode::ResourceConflict), "{:?}", err.abort);
+        assert_eq!(err.party, Some(pid("val-a")));
+        assert!(err.opened.is_empty(), "no validator opened a session");
+        for v in &vs {
+            let req = ExecutorRequest {
+                session_id: SigningSessionId::unchecked(format!("o01-bound-direct-{n}")),
+                role,
+                order: &signed,
+                payload: p,
+                native: payloads.native(role),
+                participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+            };
+            if req.participants.contains(&v.participant) {
+                assert!(matches!(v.open(&req).unwrap_err(), ExecutorAbort::SlotClaimed(_)), "{}", v.participant);
+            }
+        }
+        assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4], "no record, no share and no generic claim");
+        assert!(vs.iter().all(|v| v.open_sessions() == 0));
+        for l in &rig.ledgers {
+            assert_eq!(l.inner.bound_nonce(&bound.slot).unwrap().map(|r| r.claim), Some(bound.clone()), "the release0 binding is unchanged");
+        }
+        record("o01-bound-slot", json!({"role": role_name(role), "slot": bound.slot.account, "refusal": format!("{:?}", err.abort), "opened": 0, "ledgers": rig.ledger_state()}));
+    }
+}
