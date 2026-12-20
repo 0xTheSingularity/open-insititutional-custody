@@ -42,7 +42,7 @@
 //! Verify: `cargo test --locked -p oic-cosign --test o05_executor`
 
 use crate::finalized::{candidate_binding_commitment, Admitted, AuthenticatedOrder, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
-use crate::release0::{payload_digest, recover_order_signer, ROLE_EVM};
+use crate::release0::{candidate_digest, payload_digest, recover_order_signer, ROLE_EVM};
 use crate::{CosignAbort, CosignTarget, FinalizedReservation, Field, ReservationSource};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
 use oic_crypto_provider::*;
@@ -117,6 +117,14 @@ pub fn check_executor_candidate(
     binding.check_reservation(reservation)?;
     if candidate_binding_commitment(candidate) != binding.candidate_commitment {
         return Err(BindingRefusal::CandidateCommitment);
+    }
+    // The certified binding, not the requester's commitment, names the one
+    // candidate and the executor (D96).
+    if candidate_digest(candidate) != order.candidate_digest {
+        return Err(BindingRefusal::Order("candidate_digest"));
+    }
+    if ctx.wallet.address != order.executor {
+        return Err(BindingRefusal::Order("executor"));
     }
     if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
         return Err(BindingRefusal::Committee(CommitteeRefusal::WrongExecutor));
