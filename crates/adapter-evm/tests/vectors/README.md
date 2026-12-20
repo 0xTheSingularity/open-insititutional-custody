@@ -10,3 +10,10 @@
   OrderAccount fixture. `tests/spot_order_account.rs` checks that the file
   matches the encoder. Regenerate it with
   `O03_WRITE_VECTORS=1 cargo test --locked -p oic-adapter-evm --test spot_order_account`.
+- `o03_router_calls.json` holds one call per D47 router shape. Foundry's
+  `cast calldata` and `cast abi-encode` wrote it, so it shares no code with
+  this adapter. `tests/spot_routers.rs` decodes each call and requires the
+  adapter to re-encode the same bytes. The Universal Router inputs are
+  `cast abi-encode 'f(address,uint256,uint256,bytes,bool)' …` (V3) and
+  `'f(address,uint256,uint256,address[],bool)'` (V2), and the v3 path is
+  `cast concat-hex USDC 0x0001f4 WETH`.

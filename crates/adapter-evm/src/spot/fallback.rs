@@ -214,7 +214,8 @@ pub fn verify_portal_deposit(l1_action: &K02Action, venue: &VenueDeployment, pla
     Ok(d)
 }
 
-/// The Base caller the deposit executes as.
+/// The Base caller the deposit executes as: always the L1 funded
+/// contract under the OP Stack alias (D76, fixed).
 pub fn effective_base_caller(plan: &FallbackPlan) -> OicResult<Address> {
     Ok(apply_l1_to_l2_alias(&to_address(plan.l1_funded_contract.as_slice(), "L1 funded contract")?))
 }

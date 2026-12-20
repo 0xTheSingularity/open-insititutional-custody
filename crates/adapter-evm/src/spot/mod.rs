@@ -54,6 +54,7 @@ pub mod envelope;
 pub mod fallback;
 pub mod order_account;
 pub mod profile;
+pub mod routers;
 pub mod swap;
 
 use crate::address::Address;
@@ -64,6 +65,7 @@ use cctp::{BurnTerms, DepositForBurn};
 use envelope::{verify_envelope, EnvelopeExpectation};
 use oic_adapter_api::ChainProfile;
 use oic_domain_types::{EvidenceBundle, Hash32, KeyDescriptor, OicError, OicResult};
+use routers::RouterFamily;
 use profile::{select_profile, K02Abi, SpotActionKind, SpotPolicy, SpotProfile, SpotProfileRef, VenueDeployment};
 use swap::SwapTerms;
 
@@ -245,7 +247,13 @@ fn verify_legacy_batch(data: &[u8], spot: &SpotProfile, manifest: &UthManifest, 
     let funded = spot.funded_contract_address()?;
     let spender = match (&spot.venue, order.action) {
         (VenueDeployment::UniswapV3 { router, .. }, SpotActionKind::UniswapV3ExactInputSingle)
-        | (VenueDeployment::UniswapV2 { router, .. }, SpotActionKind::PancakeV2ExactTokensForTokens) => router,
+        | (VenueDeployment::UniswapV2 { router, .. }, SpotActionKind::PancakeV2ExactTokensForTokens)
+        | (VenueDeployment::Aerodrome { router, .. }, SpotActionKind::AerodromeExactTokensForTokens) => {
+            if spot.router_family == Some(RouterFamily::UniversalRouter) {
+                return Err(OicError::unsupported("the Universal Router pulls input through Permit2; the legacy batch grants no Permit2 allowance"));
+            }
+            router
+        }
         (VenueDeployment::CctpV2 { token_messenger, .. }, SpotActionKind::CctpV2DepositForBurn) => token_messenger,
         _ => return Err(OicError::unsupported(format!("{:?} is not an allowance-wrapped action for this profile's venue", order.action))),
     };
@@ -271,10 +279,8 @@ fn verify_legacy_batch(data: &[u8], spot: &SpotProfile, manifest: &UthManifest, 
                 fee_tier: *fee_tier,
                 sqrt_price_limit: *sqrt_price_limit,
             };
-            let pool = match order.action {
-                SpotActionKind::UniswapV3ExactInputSingle => swap::verify_uniswap_v3_call(use_call, &spot.venue, &terms, evidence, policy)?,
-                _ => swap::verify_pancake_v2_call(use_call, &spot.venue, &terms, evidence, policy)?,
-            };
+            let family = spot.router_family.ok_or_else(|| OicError::unsupported("spot profile names no router family"))?;
+            let pool = routers::verify_router_call(use_call, family, &spot.venue, &terms, evidence, policy)?;
             SpotEffect::Swap { pool, amount_in, min_amount_out: terms.min_amount_out }
         }
         SpotTerms::Burn(terms) => {
@@ -287,7 +293,8 @@ fn verify_legacy_batch(data: &[u8], spot: &SpotProfile, manifest: &UthManifest, 
             SpotEffect::Burn(cctp::verify_cctp_burn(use_call, &spot.venue, terms, policy)?)
         }
     };
-    if matches!(effect, SpotEffect::Swap { .. }) != matches!(order.action, SpotActionKind::UniswapV3ExactInputSingle | SpotActionKind::PancakeV2ExactTokensForTokens) {
+    let swap_action = matches!(order.action, SpotActionKind::UniswapV3ExactInputSingle | SpotActionKind::PancakeV2ExactTokensForTokens | SpotActionKind::AerodromeExactTokensForTokens);
+    if matches!(effect, SpotEffect::Swap { .. }) != swap_action {
         return Err(OicError::invalid_request("order terms do not match the order's action kind"));
     }
     Ok(effect)
@@ -345,6 +352,12 @@ fn verify_order_account(
     let VenueDeployment::UniswapV3 { router, factory, pool_init_code_hash } = &spot.venue else {
         return Err(OicError::scope("spot profile venue is not an exactInputSingle router"));
     };
+    if spot.router_family != Some(RouterFamily::SwapRouter02) {
+        return Err(OicError::unsupported(format!(
+            "K02 OrderAccount calls only the SwapRouter02 exactInputSingle shape; {:?} needs a K02 call for it",
+            spot.router_family
+        )));
+    }
     let router = to_address(router.as_slice(), "router")?;
     let funded = spot.funded_contract_address()?;
     let call = decode_execute_swap(data)?;

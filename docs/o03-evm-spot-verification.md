@@ -14,6 +14,7 @@ The spot verifier lives in `crates/adapter-evm/src/spot` and is separate from `E
 | O03.04 assets (#2450) | `spot/assets.rs` | `tests/spot_assets.rs` |
 | O03.05 allowances (#2451) | `spot/order_account.rs` (K02 `OrderAccount.executeSwap`, default); `spot/action.rs` (legacy batch) | `tests/spot_order_account.rs`, `contracts/test/OrderAccountCalldata.t.sol`, `scripts/o03-k02-order-account-check.sh`; legacy: `tests/spot_allowance.rs`, `contracts/test/SpotExecutor.t.sol` |
 | O03.06 Ethereum and Base swaps (#2452) | `spot/order_account.rs` + `spot/swap.rs` (Uniswap v3 SwapRouter02) | `tests/spot_order_account.rs`, `tests/spot_swaps.rs` |
+| D47 every swap router (#2452, #2453) | `spot/routers.rs`: Uniswap SwapRouter, SwapRouter02, Universal Router, PancakeSwap V3 and v2 routers, Aerodrome | `tests/spot_routers.rs` (`cast` vectors in `tests/vectors/o03_router_calls.json`) |
 | O03.07 BNB swaps (#2453) | `spot/order_account.rs` (PancakeSwap V3, default); `spot/swap.rs` (PancakeSwap v2, legacy) | `tests/spot_order_account.rs`, `tests/spot_swaps.rs::bnb_refusal_matrix` |
 | O03.08 CCTP burns (#2454) | `spot/cctp.rs` | `tests/spot_cctp.rs` (recorded Base burn 0xb759fff7…2b71) |
 | O03.09 paired delivery (#2455) | `spot/delivery.rs` | `tests/spot_delivery.rs` |
@@ -68,48 +69,47 @@ The token, router, factory, messenger and portal addresses are the mainnet deplo
 
 | Fixture | SHA-256 |
 | --- | --- |
-| OrderAccount profile, Ethereum | `b403399a6fd3f412bcf3cb1c7654f16118bc486bf2d6f8056ed7cdb67871b4fc` |
-| OrderAccount profile, Base | `487af1c0f8d785ee68d81b9168e5b07b02c64ec2f6d859976960372bfc719048` |
-| OrderAccount profile, BNB (PancakeSwap V3) | `0f9724b60db3d7298cf9e2c6c7602ca7457a200c7e89efc1f843a50eee6f2ea7` |
+| OrderAccount profile, Ethereum | `4c7030bca74a0111eec0973ec73069f85cadd19f54974a6684f599a31326d48a` |
+| OrderAccount profile, Base | `bab98a078c021b98f9eab6600c4c99fcdc5e180ba059cb292e16d89e2641dc20` |
+| OrderAccount profile, BNB (PancakeSwap V3) | `039fa1b359c317f8a88673103fea595a75e0594967adb6cdbec2662560e1a6be` |
 | OrderAccount candidate commitment, Ethereum | `77dab6dc90fe8f7caea575f5429098014f3363bf18869d5bc02224f286d3daec` |
 | OrderAccount candidate commitment, Base | `1e304e4b0a010ab4dc6cfeb1bfa0bb9aabd7587956dd961b22a2b38cbf3fba96` |
 | OrderAccount candidate commitment, BNB | `dfbe7d2b32fc682a170188256d41d460d18bbbb9c059d099db04176e6e69f982` |
 | Mandate digest, Ethereum | `4c0eadb3eaae05e249e56aeba8e25bce8dc5fc87330b54b97bfca8a858210957` |
-| legacy profile `ethereum-uniswapv3exactinputsingle-v1` | `d1d25789ada40aae617536dc5058b33ed1e4974d79b1c078bbda4e0c31164fc0` |
-| legacy profile `base-uniswapv3exactinputsingle-v1` | `e539f2d75ffb0d5a65f648c6727fc0691d1484b4d49887786f34989a20da6baf` |
-| legacy profile `bnb-pancakev2exacttokensfortokens-v1` | `de9edc516cadebf16d7af0b212dc7d5311562befa1492b3899249fddc12cefb8` |
-| legacy profile `base-cctpv2depositforburn-v1` | `805f94191d3359754bc98ee2042057243e4d1129df9b050c31d2bcceed614f76` |
-| legacy profile `ethereum-opportaldeposit-v1` | `cb7f716811b05836f3503c93fa74a127119f8089c0022b975f5ab607a7824df9` |
+| legacy profile `ethereum-uniswapv3exactinputsingle-v1` | `0fdd8158e1ed0a50a2a99fea1dc87919815eee506940537eb9ed75b36718ecd8` |
+| legacy profile `base-uniswapv3exactinputsingle-v1` | `c03c37863845d092f8deae4b5e95cf00e74b0c4d0fe785035155b35381f4e8d6` |
+| legacy profile `bnb-pancakev2exacttokensfortokens-v1` | `2b6695eb0f9fe1103925e6ab2a9919af9e48797f299ba77167eb01fef28a4c39` |
+| legacy profile `base-cctpv2depositforburn-v1` | `bfcad86d48318333b7c27fffa6f5262e482429d479aa5f93c79e6752d601ddac` |
+| legacy profile `ethereum-opportaldeposit-v1` | `6560c737bc3b325d38b5679fb4f43c5e73fb644e617bff344673217e3a76bdb9` |
 | UTH manifest (generation 4) | `8599d0a74bd57ef5686840c7786524bfae8e0d53fada2e6090bbc39c692041b9` |
 | legacy Ethereum swap candidate commitment | `e6de9f6c3b7310e06b0e8b44167b5f54a26c998b8f6028cc5cf7c70b293811ce` |
 | legacy Base swap candidate commitment | `6e6794aea9cb1223ec1c1f66df3273e2f398f407668d94ec5a8e6d70269eeb32` |
 | legacy BNB swap candidate commitment | `d030f69510ecc891dc898f8d53ba585f3225ff1775b9ec3018c9069ece00f1e2` |
 
-## Choices coded as defaults
+## Naman's rulings
 
-Each choice is a field of `spot::profile::SpotPolicy`. `SpotPolicy::default()` is the recommended setting, and tests cover both settings.
-
-| Switch | Default | Why |
+| Decision | Ruling | What the code does |
 | --- | --- | --- |
-| `allow_zero_cctp_caller` | `false` (pin the relay; board D14) | A zero caller lets a third party mint first. |
-| `allow_stricter_min_out` | `false` (the floor must equal the signed one) | Byte-equal limits are easier to audit; a higher floor only adds revert risk. |
-| `allow_starting_allowance` | `false` (refuse) | O03.05: refuse until the account policy defines safe handling. Legacy batch only: `OrderAccount` reverts on any starting allowance, so the adapter always refuses one there. |
-| `allow_split_delivery_credits` | `false` (one exact credit per asset) | One credit per asset makes "one wei short" and duplicates unambiguous. |
-| `k02_abi` (D75) | `OrderAccountExecuteSwap` | It is K02's contract. `LegacyExecuteBatch` keeps the PancakeSwap v2 and CCTP paths until K02 has a call for them. |
+| D14 | Pin the CCTP relay | `allow_zero_cctp_caller` defaults to `false`. The flag stays only because its tests cover the refusal. |
+| D15 | USDT on BNB | The BNB fixtures and the OrderAccount BNB route use USDT (`0x55d3…7955`, 18 decimals). |
+| D16 | Names from Naman | No code. |
+| D47 | Decode every swap router | `spot/routers.rs` decodes Uniswap SwapRouter (`exactInputSingle`, `exactInput`), SwapRouter02 (`exactInputSingle`, `exactInput`, v2 `swapExactTokensForTokens`), the Universal Router (`V3_SWAP_EXACT_IN`, `V2_SWAP_EXACT_IN`), PancakeSwap's V3 and v2 equivalents, and Aerodrome on Base. `SpotProfile::router_family` names the family. Only single-hop swaps from the order's input to its output verify. The Universal Router pulls input through Permit2, which neither K02 call grants, so it verifies but is not signed. |
+| D63 | Exact min out | `allow_stricter_min_out` defaults to `false`, matching `EXACT_MIN_OUT`. |
+| D73 | Refuse a starting allowance | `allow_starting_allowance` defaults to `false`; under `OrderAccount` it is always refused. |
+| D74 | One exact credit per asset | `allow_split_delivery_credits` defaults to `false`. |
+| D75 | K02 adds typed CCTP burn and portal calls; PancakeSwap v2 drops | `K02Abi::OrderAccountExecuteSwap` is the default. The CCTP and portal decoders still read the legacy batch until K02 publishes its typed calls on `r0/pkg-evm-order-account`; K02's head is still `193e43fb2`. `LegacyExecuteBatch` stays off by default, because removing it would delete the PancakeSwap v2, CCTP and fallback tests. |
+| D76 | Aliased contract sender | `fallback::effective_base_caller` always applies the OP Stack alias to the L1 funded contract. There is no switch. |
+| D85 | Entitlement = OIC reservation id | `verify_order_account` requires `mandate.entitlement == order.reservation_id`. |
+| D86 | Mapping digest pinned per venue | The profile's `OrderAccountVenue::mapping_digest` must hash into the mandate's venue id. |
 
-`allow_stricter_min_out` also stands in for K02's `EXACT_MIN_OUT = false`. The adapter mirrors `DESTINATION_MAY_RECEIVE = true` as `order_account::DESTINATION_MAY_RECEIVE`.
-
-Under `OrderAccount` the adapter also assumes the following until F01 decides:
-
-* The mandate's `entitlement` is the OIC reservation id. K02 calls entitlement ids synthetic until F01.07.
-* The mapping digest comes from the reservation and is pinned per venue in the profile. It is not derived from the UTH manifest digest, because K02 hashes it per route.
+`SpotPolicy::default()` is the ruled setting.
 
 ## Not done here
 
 * The uvm sidecar side of O03.02 (`wallet/eto-signer/src/protocol.rs`, `engine.rs`, `tests/sidecar.rs`) is off limits to this package; `mpc-reservations` owns `wallet/`. The cosign binding it needs is in place.
 * W01 must re-check the recovered sender on the assembled transaction and record profile digests (O03.03 and O03.01).
 * K02 owns the funded contract. The adapter matches `OrderAccount` at `193e43fb2`, and a new K02 revision needs this vector and script rerun.
-* `OrderAccount` has no PancakeSwap v2 path, no CCTP burn (O03.08) and no OP portal deposit (O03.10). Those stay on the legacy batch until K02 adds calls for them.
+* `OrderAccount` at `193e43fb2` has no CCTP burn (O03.08) or OP portal deposit (O03.10) call. D75 has K02 add them; the adapter decodes them once K02 pushes. PancakeSwap v2 drops from release 0.
 * K02's `DeliveryClaim` (K02.08) is an on-chain claim: an 11-field `Claim`, an id of `keccak256(abi.encode(TAG, chainid, contract, claim))`, provider-only staging and separate token and native beneficiaries. `spot/delivery.rs` (O03.09) is an off-chain state machine over credit evidence. It does not yet decode `DeliveryClaim` calls or events.
-* The Base fallback default (D76) has the L1 funded contract call the portal and arrive aliased. K02's Base-lane tests keep an L1 EOA's address and refuse an aliased contract sender. `spot/fallback.rs` follows D76 until Naman decides.
+* D76 ruled for the aliased contract sender. K02's Base-lane tests still refuse an aliased contract sender, so K02 must change them.
 * Staffing, independent review and the BNB issuer, backing, mint-control and desk decisions (O03.07) need Naman.
