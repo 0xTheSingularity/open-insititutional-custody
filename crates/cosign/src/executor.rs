@@ -15,12 +15,13 @@
 //!
 //! * [`ExecutorAuthorities`] holds the approved [`ExecutorBinding`] of each
 //!   role: key id, epoch, public key, roster, threshold, wallet and wallet
-//!   revision, and the approved mandate and UIH root. Construction refuses
+//!   revision, and the approved mandate. Construction refuses
 //!   a key shared between roles or with a C6, consensus or recovery key
 //!   ([`ProtectedKey`]), a key allowed on more than one network, and a
 //!   roster below [`AuthorityPolicy`].
-//! * [`SignedOrder`] is the user's one signature. It names the mandate, the
-//!   UIH root, the wallet revision, each role's binding digest and each
+//! * [`SignedOrder`] is the user's one signature and the desk ticket it
+//!   binds. It names the mandate, the UIH root (the ticket's order id,
+//!   D97), the wallet revision, each role's binding digest and each
 //!   action's payload digest. [`Eip712OrderVerifier`] checks its EIP-712
 //!   signature (D81); F01.02 pins the final typed data.
 //! * [`ExecutorValidator`] is one validator. At open it checks membership,
@@ -197,20 +198,18 @@ pub enum AuthorityRefusal {
     Encoding(OicError),
 }
 
-/// The approved bindings of the three roles, mandate and UIH root.
+/// The approved bindings of the three roles and the approved mandate.
 #[derive(Clone, Debug)]
 pub struct ExecutorAuthorities {
     /// Digest of the approved mandate an order must name.
     pub mandate: Hash32,
-    /// The approved root of the user's intent hierarchy an order must name.
-    pub uih_root: Hash32,
     bindings: BTreeMap<ExecutorRole, (ExecutorBinding, Hash32)>,
 }
 
 impl ExecutorAuthorities {
     /// Check and hold one binding per role. Refuses before any session can
     /// use them; see [`AuthorityRefusal`].
-    pub fn new(mandate: Hash32, uih_root: Hash32, bindings: Vec<ExecutorBinding>, protected: &[ProtectedKey], policy: AuthorityPolicy) -> Result<Self, AuthorityRefusal> {
+    pub fn new(mandate: Hash32, bindings: Vec<ExecutorBinding>, protected: &[ProtectedKey], policy: AuthorityPolicy) -> Result<Self, AuthorityRefusal> {
         let mut by_role = BTreeMap::new();
         for b in bindings {
             let role = b.role;
@@ -247,7 +246,7 @@ impl ExecutorAuthorities {
                 return Err(AuthorityRefusal::SharedKey { role, other: p.key_use });
             }
         }
-        Ok(ExecutorAuthorities { mandate, uih_root, bindings: by_role })
+        Ok(ExecutorAuthorities { mandate, bindings: by_role })
     }
 
     pub fn binding(&self, role: ExecutorRole) -> &ExecutorBinding {
@@ -283,7 +282,9 @@ pub struct ExecutorOrder {
     pub wallet_revision: u64,
     /// Digest of the mandate the order is under.
     pub mandate: Hash32,
-    /// Root of the user's intent hierarchy (UIH).
+    /// Root of the user's intent hierarchy (UIH). The order is the root,
+    /// so this is the desk ticket's order id ([`OrderTicket::order_id`],
+    /// D97).
     pub uih_root: Hash32,
     /// The grant that lets validators act; checked at open and every round.
     pub grant_id: String,
@@ -433,11 +434,35 @@ pub fn payload_digest(payload: &NativeSigningPayload) -> OicResult<Hash32> {
     domain_hash("oic-cosign/executor-payload/v1", payload)
 }
 
-/// An order and the user's one signature over [`ExecutorOrder::signing_bytes`].
+/// The desk ticket an order belongs to: the desk and its client order key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderTicket {
+    pub desk: String,
+    pub client_order_id: String,
+}
+
+impl OrderTicket {
+    /// The ticket's order id, as the desk and the gateway's ticket binding
+    /// derive it: `SHA-256("gateway-private-ticket-v1\0" ‖ u32le(len) ‖ desk ‖
+    /// u32le(len) ‖ client_order_id)`. The order names it as its UIH root
+    /// (D97); it cannot name the order digest, which hashes the order.
+    pub fn order_id(&self) -> Hash32 {
+        let mut b = b"gateway-private-ticket-v1\0".to_vec();
+        for part in [&self.desk, &self.client_order_id] {
+            b.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            b.extend_from_slice(part.as_bytes());
+        }
+        oic_canonical_encoding::sha256(&b)
+    }
+}
+
+/// An order, the user's one signature over [`ExecutorOrder::signing_bytes`],
+/// and the ticket whose order id the order's UIH root must be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedOrder {
     pub order: ExecutorOrder,
     pub signature: SignatureBytes,
+    pub ticket: OrderTicket,
 }
 
 /// Checks the user's order signature under the enrolled holder key.
@@ -496,6 +521,7 @@ pub enum OrderField {
     Wallet,
     WalletRevision,
     Mandate,
+    /// The order's UIH root is not its ticket's order id (D97).
     UihRoot,
     /// The order names another binding (an older epoch or roster).
     Executor(ExecutorRole),
@@ -669,7 +695,8 @@ pub fn check_order(
     if o.mandate != authorities.mandate {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Mandate));
     }
-    if o.uih_root != authorities.uih_root {
+    // D97: per order, the UIH root is the ticket's order id.
+    if o.uih_root != signed.ticket.order_id() {
         return Err(ExecutorAbort::OrderDiffers(OrderField::UihRoot));
     }
     let action = match o.actions.iter().filter(|a| a.role == role).collect::<Vec<_>>().as_slice() {

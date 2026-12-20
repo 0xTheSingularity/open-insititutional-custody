@@ -106,6 +106,11 @@ fn the_order_signature_is_eip712_and_matches_an_independent_vector() {
     for (name, out) in cases {
         assert_eq!(out.unwrap_err().code, ErrorCode::InvalidSignature, "{name}");
     }
+    // D97: the order id the UIH root must equal, as the desk's ticketBinding
+    // computes it (its test case "desk1"/"k1"), and length-prefixed.
+    let id = |d: &str, k: &str| hex(&OrderTicket { desk: d.into(), client_order_id: k.into() }.order_id().0);
+    assert_eq!(id("desk1", "k1"), "67456e30a80401b9b6a00a06869cf38750bb96f82e3f5b25f756af2a207adf98");
+    assert_eq!(id("desk1k", "1"), "4e9ed5023b2070ca4974c85e57dcbb260e4d3c3041238dd6b747cf017250d53e");
     record("d81-order", json!({"digest": v["digest"], "owner": v["owner"], "refused": ["high_s_twin", "v_0_or_1", "ed25519_scheme", "other_owner", "changed_order"]}));
 }
 
@@ -153,9 +158,10 @@ fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
     );
 }
 
-/// O01.01: a client party in the session, an order under another mandate,
-/// wallet revision or UIH root, and a changed order are refused before any ledger
-/// write, even when the user signed them.
+/// O01.01: a client party in the session, an order under another mandate
+/// or wallet revision, a UIH root that is not the ticket's order id (D97),
+/// and a changed order are refused before any ledger write, even when the
+/// user signed them.
 #[test]
 fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let client = Client::new();
@@ -166,9 +172,13 @@ fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     other_mandate.mandate = sha256(b"another mandate");
     let mut other_revision = base.clone();
     other_revision.wallet_revision += 1;
+    // D97: the UIH root is the ticket's order id. An order naming another
+    // root, and an order presented under another client order key.
     let mut other_uih = base.clone();
     other_uih.uih_root = sha256(b"another UIH root");
     let signed = [client.sign(&base).unwrap(), client.sign(&other_mandate).unwrap(), client.sign(&other_revision).unwrap(), client.sign(&other_uih).unwrap()];
+    let mut other_ticket = signed[0].clone();
+    other_ticket.ticket.client_order_id.push_str("-other");
     client.disconnect();
     let mut tampered = signed[0].clone();
     tampered.order.uih_root = sha256(b"swapped UIH root");
@@ -178,10 +188,11 @@ fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let vs = rig.validators();
     let p = payloads.get(role);
     let coordinator = rig.coordinator();
-    let cases: [(&str, &SignedOrder, ExecutorAbort); 4] = [
+    let cases: [(&str, &SignedOrder, ExecutorAbort); 5] = [
         ("mandate", &signed[1], ExecutorAbort::OrderDiffers(OrderField::Mandate)),
         ("wallet_revision", &signed[2], ExecutorAbort::OrderDiffers(OrderField::WalletRevision)),
         ("uih_root", &signed[3], ExecutorAbort::OrderDiffers(OrderField::UihRoot)),
+        ("other_ticket", &other_ticket, ExecutorAbort::OrderDiffers(OrderField::UihRoot)),
         ("tampered_after_signing", &tampered, ExecutorAbort::OrderSignature(OicError::invalid_signature("order signature: not the enrolled owner"))),
     ];
     for (name, o, want) in cases {
@@ -228,7 +239,7 @@ fn the_three_authorities_are_separate_and_every_substitution_is_refused() {
             "fingerprint": hex(&b.key_fingerprint().0), "membership": hex(&b.membership_digest().unwrap().0), "network": b.key.networks[0].as_str()}),
         );
     }
-    let build = |bs: Vec<ExecutorBinding>| ExecutorAuthorities::new(mandate(), uih_root(), bs, &protected(), AuthorityPolicy::REHEARSAL).err();
+    let build = |bs: Vec<ExecutorBinding>| ExecutorAuthorities::new(mandate(), bs, &protected(), AuthorityPolicy::REHEARSAL).err();
     assert!(build(bindings.clone()).is_none(), "the approved bindings pass");
 
     let mut matrix = Vec::new();

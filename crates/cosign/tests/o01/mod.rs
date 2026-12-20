@@ -79,8 +79,13 @@ pub fn mandate() -> Hash32 {
     sha256(b"o01 synthetic mandate: one order, three actions")
 }
 
-pub fn uih_root() -> Hash32 {
-    sha256(b"o01 synthetic UIH root")
+/// The desk that places every test order.
+pub const DESK: &str = "o01-desk";
+
+/// The ticket of the order for `operation`: the operation is the client
+/// order key.
+pub fn ticket(operation: &str) -> OrderTicket {
+    OrderTicket { desk: DESK.into(), client_order_id: operation.into() }
 }
 
 /// The test print of one piece of evidence: sanitized public values only.
@@ -195,7 +200,7 @@ pub fn protected() -> Vec<ProtectedKey> {
 
 /// The approved authorities with every role at `epoch`.
 pub fn authorities(epoch: u64) -> ExecutorAuthorities {
-    ExecutorAuthorities::new(mandate(), uih_root(), ExecutorRole::ALL.iter().map(|r| binding(*r, epoch)).collect(), &protected(), AuthorityPolicy::REHEARSAL).unwrap()
+    ExecutorAuthorities::new(mandate(), ExecutorRole::ALL.iter().map(|r| binding(*r, epoch)).collect(), &protected(), AuthorityPolicy::REHEARSAL).unwrap()
 }
 
 /// Fresh providers of the four members for `role`, member `i` holding its
@@ -260,7 +265,8 @@ impl Client {
         }
     }
 
-    /// The owner's EIP-712 signature `r || s || v` (v 27 or 28, low s).
+    /// The owner's EIP-712 signature `r || s || v` (v 27 or 28, low s),
+    /// with the ticket of the order's operation.
     pub fn sign(&self, order: &ExecutorOrder) -> OicResult<SignedOrder> {
         if !self.connected.load(Ordering::SeqCst) {
             self.calls_after_disconnect.fetch_add(1, Ordering::SeqCst);
@@ -270,7 +276,11 @@ impl Client {
         let (sig, recid) = self.key.sign_prehash_recoverable(&order.digest()?.0).map_err(|_| OicError::internal("signing failed"))?;
         let mut bytes = sig.to_bytes().to_vec();
         bytes.push(27 + recid.to_byte());
-        Ok(SignedOrder { order: order.clone(), signature: SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) } })
+        Ok(SignedOrder {
+            order: order.clone(),
+            signature: SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) },
+            ticket: ticket(order.operation.as_str()),
+        })
     }
 
     pub fn disconnect(&self) {
@@ -361,7 +371,7 @@ pub fn order(authorities: &ExecutorAuthorities, payloads: &Payloads, operation: 
         wallet: root(),
         wallet_revision: WALLET_REVISION,
         mandate: mandate(),
-        uih_root: uih_root(),
+        uih_root: ticket(operation).order_id(),
         grant_id: GRANT.into(),
         action_expiry_height: ACTION_EXPIRY,
         actions: ExecutorRole::ALL
