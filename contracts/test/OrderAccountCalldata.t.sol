@@ -11,7 +11,7 @@ pragma solidity 0.8.30;
 /// rebuilds the EIP-712 digest from K02's type string and domain, recovers
 /// the desk owner with `ecrecover`, and repeats the account's
 /// `_checkVenueCall` on the venue call. The struct and interface below copy
-/// uvm `contracts/evm/src/OrderAccount.sol` at `193e43fb2`; K02 owns that
+/// uvm `contracts/evm/src/OrderAccount.sol` at `a9eff9757`; K02 owns that
 /// contract. `scripts/o03-k02-order-account-check.sh` runs the same
 /// calldata through K02's real contract.
 ///
@@ -35,6 +35,7 @@ struct Mandate {
     bytes32 entitlement;
     bytes32 branch;
     uint64 orderNonce;
+    uint8 venueKind;
     bytes32 mappingDigest;
     address router;
     address spender;
@@ -92,12 +93,12 @@ contract OrderAccountCalldataTest {
 
     bytes32 constant MANDATE_TYPEHASH = keccak256(
         "Mandate(uint256 network,address account,uint64 grantId,bytes32 entitlement,bytes32 branch,uint64 orderNonce,"
-        "bytes32 mappingDigest,address router,address spender,address pool,address tokenIn,address tokenOut,uint24 fee,"
-        "address recipient,uint256 maxIn,uint256 maxFee,address feeRecipient,uint256 minOut,uint256 netMinOut,"
-        "uint256 maxOutsideCost,uint64 deadline)"
+        "uint8 venueKind,bytes32 mappingDigest,address router,address spender,address pool,address tokenIn,"
+        "address tokenOut,uint24 fee,address recipient,uint256 maxIn,uint256 maxFee,address feeRecipient,uint256 minOut,"
+        "uint256 netMinOut,uint256 maxOutsideCost,uint64 deadline)"
     );
     /// The value K02 publishes in `order_account_mandate_v0.json`.
-    bytes32 constant K02_TYPEHASH = 0xff6b17822791bd1094c5fcf23d961796235d0c05354c09841feb892d2b73edf6;
+    bytes32 constant K02_TYPEHASH = 0x2f6da7cd81ccc6741675bf59bbd74f2a03920ce0bc9cf1622f8e2dbee19694db;
 
     string json;
     CalldataDecoder dec = new CalldataDecoder();
@@ -107,7 +108,7 @@ contract OrderAccountCalldataTest {
     }
 
     function test_selector_and_typehash_are_k02s() public pure {
-        require(IOrderAccount.executeSwap.selector == bytes4(0xce44788b), "executeSwap selector");
+        require(IOrderAccount.executeSwap.selector == bytes4(0x166693d4), "executeSwap selector");
         require(MANDATE_TYPEHASH == K02_TYPEHASH, "mandate typehash");
         require(IExactInputSingleRouter.exactInputSingle.selector == bytes4(0x04e45aaf), "exactInputSingle selector");
     }
@@ -148,7 +149,7 @@ contract OrderAccountCalldataTest {
         require(ecrecover(digest, v, r, s) == vm.parseJsonAddress(json, ".owner"), "recovered owner");
     }
 
-    /// K02 `_checkVenueCall` with EXACT_MIN_OUT, on the adapter's call.
+    /// K02 `_checkVenueCall` (amountOutMinimum == floor, D63), on the adapter's call.
     function test_venue_call_passes_the_accounts_check() public view {
         bytes memory data = vm.parseJsonBytes(json, ".calldata");
         (Mandate memory m,, uint256 fee, bytes memory venueCall) = dec.decodeExecuteSwap(data);
@@ -159,8 +160,9 @@ contract OrderAccountCalldataTest {
         uint256 floor = net > m.minOut ? net : m.minOut;
         require(floor == vm.parseUint(vm.parseJsonString(json, ".floor")), "floor");
         require(p.tokenIn == m.tokenIn && p.tokenOut == m.tokenOut && p.fee == m.fee, "route");
+        require(m.venueKind == 1, "venue kind 1: SwapRouter02");
         require(p.recipient == m.recipient && p.recipient == m.account, "recipient");
-        require(p.amountOutMinimum == floor, "EXACT_MIN_OUT");
+        require(p.amountOutMinimum == floor, "floor (D63)");
         require(p.sqrtPriceLimitX96 == 0, "price limit");
         require(p.amountIn != 0 && p.amountIn <= m.maxIn, "input");
         require(fee <= m.maxFee, "fee");

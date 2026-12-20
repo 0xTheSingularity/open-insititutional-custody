@@ -17,10 +17,11 @@
 //! Router commands other than the two exact-input swaps, the allow-revert
 //! flag and sentinel recipients (`address(1)`, `address(2)`) are refused.
 //!
-//! The Universal Router pulls input through Permit2, so its spender is
-//! Permit2, not the router. Neither K02's `OrderAccount` nor the legacy
-//! batch grants a Permit2 allowance, so a Universal Router call verifies
-//! here but no funded-contract path signs it yet.
+//! K02's `OrderAccount` never grants Permit2: for the Universal Router it
+//! transfers exactly `amountIn` to the router and sends `payerIsUser =
+//! false`. [`verify_router_call`] accepts only that shape and refuses
+//! `payerIsUser = true`. The legacy batch cannot make the transfer, so only
+//! K02 signs a Universal Router call.
 
 use super::abi::{require_canonical, split_selector, word_addr, word_u128, Args, Enc, Tok};
 use super::action::ExecutorCall;
@@ -125,9 +126,10 @@ pub struct RouterSwap {
     pub deadline: Option<u64>,
     /// `sqrtPriceLimitX96` word (only `exactInputSingle` has one; zero otherwise).
     pub sqrt_price_limit: [u8; 32],
-    /// Universal Router `payerIsUser`: input pulled from the caller through
-    /// Permit2. `true` for every other family (pulled by `transferFrom`).
-    pub payer_is_caller: bool,
+    /// Universal Router `payerIsUser`: `true` pulls input from the caller
+    /// through Permit2, `false` spends what the caller already transferred
+    /// to the router (the K02 shape). Always `false` for other families.
+    pub payer_is_user: bool,
 }
 
 fn v3_path(hops: &[Hop]) -> OicResult<Vec<u8>> {
@@ -205,7 +207,7 @@ fn ur_input(s: &RouterSwap) -> OicResult<Vec<u8>> {
         CallShape::UniversalV3ExactIn(_) => Tok::Bytes(v3_path(&s.hops)?),
         _ => Tok::Array(v2_path(&s.hops)?.iter().map(ad).collect()),
     };
-    Ok(Enc::tuple(&[ad(&s.recipient), u(s.amount_in), u(s.min_out), path, u(u128::from(s.payer_is_caller))]))
+    Ok(Enc::tuple(&[ad(&s.recipient), u(s.amount_in), u(s.min_out), path, u(u128::from(s.payer_is_user))]))
 }
 
 /// Canonical calldata of `s`. Refuses hops that do not chain, which a
@@ -260,7 +262,7 @@ pub fn encode_router_call(s: &RouterSwap) -> OicResult<Vec<u8>> {
 }
 
 fn swap(shape: CallShape, hops: Vec<Hop>, recipient: Address, amount_in: u128, min_out: u128, deadline: Option<u64>) -> RouterSwap {
-    RouterSwap { shape, hops, recipient, amount_in, min_out, deadline, sqrt_price_limit: [0; 32], payer_is_caller: true }
+    RouterSwap { shape, hops, recipient, amount_in, min_out, deadline, sqrt_price_limit: [0; 32], payer_is_user: false }
 }
 
 fn decode_universal(a: &Args<'_>, with_deadline: bool) -> OicResult<RouterSwap> {
@@ -280,7 +282,7 @@ fn decode_universal(a: &Args<'_>, with_deadline: bool) -> OicResult<RouterSwap> 
         c => return Err(OicError::unsupported(format!("Universal Router command 0x{c:02x} is not an exact-input swap (the allow-revert flag is refused too)"))),
     };
     let mut s = swap(shape, hops, input.address(0)?, input.uint(1)?, input.uint(2)?, deadline);
-    s.payer_is_caller = input.boolean(4)?;
+    s.payer_is_user = input.boolean(4)?;
     // The inner input must itself be canonical.
     require_canonical(input.0, &ur_input(&s)?, "Universal Router swap input")?;
     Ok(s)
@@ -384,7 +386,7 @@ pub fn venue_router(venue: &VenueDeployment) -> OicResult<Address> {
 /// value, more than one hop, another token pair or direction, fee tier,
 /// stable flag or factory, recipient, exact input, price limit, router
 /// deadline, a weaker (by default, any other) minimum output, a Universal
-/// Router payer other than the caller, and a derived pool with no code
+/// Router `payerIsUser = true`, and a derived pool with no code
 /// (`UnverifiableTransaction`); missing pool evidence (`StaleEvidence`).
 pub fn verify_router_call(call: &ExecutorCall, family: RouterFamily, venue: &VenueDeployment, terms: &SwapTerms, evidence: &EvidenceBundle, policy: &SpotPolicy) -> OicResult<Address> {
     if call.target != venue_router(venue)? || call.value != 0 {
@@ -428,8 +430,8 @@ pub fn verify_router_call(call: &ExecutorCall, family: RouterFamily, venue: &Ven
             return Err(OicError::unverifiable(format!("router deadline {d} is not the signed deadline {}", terms.deadline)));
         }
     }
-    if !s.payer_is_caller {
-        return Err(OicError::unverifiable("Universal Router input must be paid by the caller, not from the router's balance"));
+    if s.payer_is_user {
+        return Err(OicError::unverifiable("Universal Router payerIsUser must be false: K02 transfers exactly amountIn and never grants Permit2"));
     }
     check_min_out(s.min_out, terms.min_amount_out, policy)?;
     require_code(evidence, &pool, "derived pool")?;

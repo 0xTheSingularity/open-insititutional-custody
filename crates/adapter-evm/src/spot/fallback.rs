@@ -214,6 +214,92 @@ pub fn verify_portal_deposit(l1_action: &K02Action, venue: &VenueDeployment, pla
     Ok(d)
 }
 
+/// The mandate references a K02 deposit commits to beside the plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositRefs {
+    /// Grant the deposit mandate was signed under.
+    pub grant_id: u64,
+    /// Its X02 branch.
+    pub branch: [u8; 32],
+    /// Its order nonce on the L1 account.
+    pub order_nonce: u64,
+}
+
+/// Verify the L1 funded account's K02 `executeDeposit` as the authorized
+/// operation deposit (D75); returns the decoded call.
+///
+/// `l1` is the L1 profile (OP portal venue, the L1 account's record) and
+/// `base_account` is the Base account's record. Refuses: a plan that does
+/// not validate, a venue that is not the OP portal into the plan's L2, or
+/// a Base account that does not admit the L1 alias as a caller, so the
+/// deposit would revert there (`ScopeMismatch`); a mandate for another
+/// network, account, grant, branch, order nonce, deadline or lane
+/// reservation, another portal or L2 target, any value, another gas
+/// limit, data other than the authorized payload or not hashing to
+/// `dataHash`, and a payload that is not a K02 call for the direct lane on
+/// the Base account (`UnverifiableTransaction`); a signature other than the
+/// L1 desk owner's (`InvalidSignature`).
+pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_account: &super::profile::OrderAccountDeployment, plan: &FallbackPlan, refs: &DepositRefs) -> OicResult<super::order_account::ExecuteDeposit> {
+    use super::order_account as oa;
+    plan.validate()?;
+    let VenueDeployment::OpPortal { portal, l2_chain_id } = &l1.venue else {
+        return Err(OicError::scope("spot profile venue is not the OP Stack portal"));
+    };
+    if *l2_chain_id != plan.base_chain_id {
+        return Err(OicError::scope("portal deposits into another L2"));
+    }
+    let record = l1.order_account.as_ref().ok_or_else(|| OicError::unsupported("L1 spot profile has no K02 OrderAccount record"))?;
+    let l1_funded = to_address(plan.l1_funded_contract.as_slice(), "L1 funded contract")?;
+    if l1.funded_contract_address()? != l1_funded {
+        return Err(OicError::scope("the L1 profile's funded contract is not the plan's"));
+    }
+    let admits = base_account.l1_counterpart.as_ref().map(|c| c.as_slice() == l1_funded.as_slice()).unwrap_or(false);
+    if !admits {
+        return Err(OicError::scope("the Base account does not admit the L1 account's alias as a caller (l1Counterpart, D76)"));
+    }
+    let call = oa::decode_execute_deposit(data)?;
+    let m = &call.mandate;
+    super::check_mandate_authority(
+        &m.header(),
+        l1.chain_id,
+        l1_funded,
+        record,
+        plan.lane(Lane::OperationDeposit).reservation_id.0,
+        plan.deadline,
+        (refs.grant_id, refs.branch, refs.order_nonce),
+        &m.digest(),
+        &call.signature,
+    )?;
+    if m.portal != to_address(portal.as_slice(), "portal")? {
+        return Err(OicError::unverifiable("deposit mandate names another portal than the profile's"));
+    }
+    let base_funded = to_address(plan.base_funded_contract.as_slice(), "Base funded contract")?;
+    if m.to != base_funded || m.value != 0 {
+        return Err(OicError::unverifiable("deposit must call the Base funded contract with zero value"));
+    }
+    let id = m.route_id();
+    let enrolled = record.portals.iter().try_fold(false, |found, r| -> OicResult<bool> {
+        Ok(found || oa::portal_route_id(&to_address(r.portal.as_slice(), "route portal")?, &to_address(r.to.as_slice(), "route target")?) == id)
+    })?;
+    if !enrolled {
+        return Err(OicError::scope(format!("portal route 0x{} is not one of the account's constructor routes", hex::encode(id))));
+    }
+    if m.gas_limit != plan.deposit_gas_limit {
+        return Err(OicError::unverifiable(format!("deposit gas limit {} is not the planned {}", m.gas_limit, plan.deposit_gas_limit)));
+    }
+    if call.data != plan.authorized_payload.as_slice() {
+        return Err(OicError::unverifiable("nested Base payload differs from the authorized payload"));
+    }
+    if crate::address::keccak256(&call.data) != m.data_hash {
+        return Err(OicError::unverifiable("deposit data does not hash to the signed dataHash; the account would revert"));
+    }
+    let nested = oa::decode_header(&call.data)?;
+    if nested.network != plan.base_chain_id || nested.account != base_funded || nested.deadline != plan.deadline || nested.entitlement != plan.lane(Lane::Direct).reservation_id.0 {
+        return Err(OicError::unverifiable("nested payload is not the direct lane's K02 call on the Base account"));
+    }
+    Ok(call)
+}
+
 /// The Base caller the deposit executes as: always the L1 funded
 /// contract under the OP Stack alias (D76, fixed).
 pub fn effective_base_caller(plan: &FallbackPlan) -> OicResult<Address> {

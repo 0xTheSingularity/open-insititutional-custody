@@ -19,17 +19,18 @@
 //!    with decimals checked against `decimals:` evidence, amounts in
 //!    checked integer base units ([`assets`], O03.04);
 //! 4. the K02 funded-contract call, per [`profile::K02Abi`] in the policy:
-//!    * default, K02 `OrderAccount.executeSwap` ([`order_account`]): the
-//!      desk-signed mandate (network, account, grant, entitlement, branch,
-//!      order nonce, venue record, recipient, ceilings, floors, deadline)
-//!      against the reservation and the profile's account record, the
-//!      recovered desk owner, the enrolled venue id, and the account's own
-//!      `exactInputSingle` check, from a zero starting allowance (O03.05,
-//!      O03.06 on Ethereum and Base, O03.07 on BNB via PancakeSwap V3);
-//!    * legacy `execute` batch ([`action`]): reservation id, deadline, and
-//!      exactly approve, use, clear with one spender and exact units, then
-//!      Uniswap v3, PancakeSwap v2 ([`swap`]) or the CCTP v2 burn
-//!      ([`cctp`], O03.08), none of which `OrderAccount` calls.
+//!    * default, K02 `OrderAccount` ([`order_account`], D75):
+//!      `executeSwap` on venue kinds 0 to 3 (Uniswap and PancakeSwap V3
+//!      SwapRouter, SwapRouter02 and SmartRouter, the Universal Routers
+//!      with `payerIsUser = false`, Aerodrome), or `executeBurn` for the
+//!      CCTP v2 burn. The desk-signed mandate is checked against the
+//!      reservation and the profile's account record, the recovered desk
+//!      owner, the enrolled venue or burn route, and the exact call the
+//!      account makes, from a zero starting allowance (O03.05-O03.08). The
+//!      L1 portal deposit is [`fallback::verify_k02_deposit`] (O03.10);
+//!    * legacy `execute` batch ([`action`]), a rejected path kept for its
+//!      tests: approve, use, clear around a [`routers`] call or the CCTP
+//!      burn ([`cctp`]).
 //!
 //! Paired delivery ([`delivery`], O03.09) and the Base fallback lanes
 //! ([`fallback`], O03.10) are state checks around these calls. Choices
@@ -122,7 +123,8 @@ pub struct SpotOrder {
 }
 
 /// What the reservation says about the K02 mandate, beyond [`SpotOrder`].
-/// The mandate's `entitlement` must equal [`SpotOrder::reservation_id`],
+/// A burn uses only `grant_id`, `branch` and `order_nonce`.
+/// The mandate's `entitlement` must equal [`SpotOrder::reservation_id`] (D85),
 /// `maxIn` the reserved input, `minOut` the signed floor and `deadline` the
 /// signed deadline. Amounts are UTH units of the input (fees) or output
 /// (floors) asset; zero is allowed here.
@@ -162,6 +164,13 @@ pub enum SpotEffect {
     },
     /// A burn.
     Burn(DepositForBurn),
+    /// A K02 `OrderAccount.executeBurn`.
+    OrderBurn {
+        /// The `depositForBurn` the account makes.
+        burn: DepositForBurn,
+        /// The EIP-712 burn mandate digest the account records as consumed.
+        mandate_digest: [u8; 32],
+    },
     /// A K02 `OrderAccount.executeSwap`.
     OrderSwap {
         /// Pool traded against.
@@ -250,7 +259,7 @@ fn verify_legacy_batch(data: &[u8], spot: &SpotProfile, manifest: &UthManifest, 
         | (VenueDeployment::UniswapV2 { router, .. }, SpotActionKind::PancakeV2ExactTokensForTokens)
         | (VenueDeployment::Aerodrome { router, .. }, SpotActionKind::AerodromeExactTokensForTokens) => {
             if spot.router_family == Some(RouterFamily::UniversalRouter) {
-                return Err(OicError::unsupported("the Universal Router pulls input through Permit2; the legacy batch grants no Permit2 allowance"));
+                return Err(OicError::unsupported("the legacy batch cannot transfer input to the Universal Router; only K02 OrderAccount (venue kind 2) signs it"));
             }
             router
         }
@@ -315,16 +324,40 @@ fn require_field<T: PartialEq + std::fmt::Debug>(got: T, want: T, what: &str) ->
     Ok(())
 }
 
-/// The K02 `OrderAccount.executeSwap` call ([`K02Abi::OrderAccountExecuteSwap`]).
-///
-/// Refuses: an action other than `exactInputSingle` or a profile without
-/// an account record (`UnsupportedCapability`); a mandate for another
-/// network, account, grant, deadline, entitlement, branch, order nonce,
-/// route, recipient, ceiling or floor (`UnverifiableTransaction`); a
-/// signature that does not recover the enrolled owner (`InvalidSignature`);
-/// a route not in the account's constructor venues or whose pool is not
-/// the derived pool with code; a venue call the account would revert; an
-/// outer fee other than the reserved one; and an outstanding allowance.
+/// The account's `_authorize` checks the adapter can make: network,
+/// account, grant, deadline, entitlement, branch and order nonce against
+/// the reservation, and the desk owner's signature over `digest`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_mandate_authority(
+    h: &order_account::MandateHeader,
+    chain_id: u64,
+    account: Address,
+    record: &profile::OrderAccountDeployment,
+    entitlement: [u8; 32],
+    deadline: u64,
+    refs: (u64, [u8; 32], u64),
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> OicResult<()> {
+    let (grant_id, branch, order_nonce) = refs;
+    require_field(h.network, chain_id, "network")?;
+    require_field(h.account, account, "account")?;
+    require_field(h.grant_id, grant_id, "grant id")?;
+    require_field(h.deadline, deadline, "deadline")?;
+    let owner = crate::address::to_address(record.owner.as_slice(), "order account owner")?;
+    if order_account::recover_signer(digest, signature)? != owner {
+        return Err(OicError::invalid_signature("mandate is not signed by the account's enrolled desk owner"));
+    }
+    require_field(h.entitlement, entitlement, "entitlement")?;
+    require_field(h.branch, branch, "branch")?;
+    require_field(h.order_nonce, order_nonce, "order nonce")?;
+    Ok(())
+}
+
+/// K02 `OrderAccount` ([`K02Abi::OrderAccountExecuteSwap`]): `executeSwap`
+/// for the swap actions, `executeBurn` for the CCTP burn. The portal
+/// deposit is [`fallback::verify_k02_deposit`]; PancakeSwap v2 dropped
+/// (D75).
 #[allow(clippy::too_many_arguments)]
 fn verify_order_account(
     data: &[u8],
@@ -336,49 +369,62 @@ fn verify_order_account(
     evidence: &EvidenceBundle,
     policy: &SpotPolicy,
 ) -> OicResult<SpotEffect> {
-    use crate::address::to_address;
-    use order_account::{check_venue_call, decode_execute_swap, recover_mandate_signer, venue_id, DESTINATION_MAY_RECEIVE};
-    if order.action != SpotActionKind::UniswapV3ExactInputSingle {
+    if !matches!(order.action, SpotActionKind::UniswapV3ExactInputSingle | SpotActionKind::AerodromeExactTokensForTokens | SpotActionKind::CctpV2DepositForBurn) {
         return Err(OicError::unsupported(format!(
-            "K02 OrderAccount only calls exactInputSingle; {:?} needs K02Abi::LegacyExecuteBatch",
+            "K02 OrderAccount has no {:?} call here: PancakeSwap v2 dropped from release 0 (D75) and only K02Abi::LegacyExecuteBatch decodes it; portal deposits go through fallback::verify_k02_deposit",
             order.action
         )));
     }
     let account = spot.order_account.as_ref().ok_or_else(|| OicError::unsupported("spot profile has no K02 OrderAccount record"))?;
     let terms = order.order_account.as_ref().ok_or_else(|| OicError::invalid_request("order has no K02 OrderAccount terms"))?;
-    let SpotTerms::Swap { output, min_output_units, recipient, fee_tier, sqrt_price_limit } = &order.terms else {
-        return Err(OicError::invalid_request("K02 OrderAccount orders are swaps"));
-    };
-    let VenueDeployment::UniswapV3 { router, factory, pool_init_code_hash } = &spot.venue else {
-        return Err(OicError::scope("spot profile venue is not an exactInputSingle router"));
-    };
-    if spot.router_family != Some(RouterFamily::SwapRouter02) {
-        return Err(OicError::unsupported(format!(
-            "K02 OrderAccount calls only the SwapRouter02 exactInputSingle shape; {:?} needs a K02 call for it",
-            spot.router_family
-        )));
+    match order.action {
+        SpotActionKind::UniswapV3ExactInputSingle | SpotActionKind::AerodromeExactTokensForTokens => verify_order_swap(data, spot, account, terms, manifest, order, input, amount_in, evidence),
+        SpotActionKind::CctpV2DepositForBurn => verify_order_burn(data, spot, account, terms, order, amount_in, evidence, policy),
+        _ => unreachable!("checked above"),
     }
-    let router = to_address(router.as_slice(), "router")?;
+}
+
+/// `executeSwap` on venue kinds 0 to 3.
+///
+/// Refuses: a router family K02 does not call or an action that does not
+/// match it (`UnsupportedCapability`); a mandate for another network,
+/// account, grant, deadline, entitlement, branch, order nonce, venue kind,
+/// route, recipient, ceiling or floor (`UnverifiableTransaction`); a
+/// signature that does not recover the enrolled owner
+/// (`InvalidSignature`); a route not in the account's constructor venues
+/// (`ScopeMismatch`) or whose pool is not the derived pool with code; a
+/// venue call other than the one the mandate permits; an outer fee other
+/// than the reserved one; and an outstanding allowance.
+#[allow(clippy::too_many_arguments)]
+fn verify_order_swap(
+    data: &[u8],
+    spot: &SpotProfile,
+    account: &profile::OrderAccountDeployment,
+    terms: &OrderAccountTerms,
+    manifest: &UthManifest,
+    order: &SpotOrder,
+    input: &UthAssetEntry,
+    amount_in: u128,
+    evidence: &EvidenceBundle,
+) -> OicResult<SpotEffect> {
+    use crate::address::to_address;
+    use order_account::{check_venue_call, decode_execute_swap, family_kind, venue_id, KIND_AERODROME};
+    let family = spot.router_family.ok_or_else(|| OicError::unsupported("spot profile names no router family"))?;
+    let kind = family_kind(family).ok_or_else(|| OicError::unsupported(format!("K02 OrderAccount never calls a {family:?} router (D75)")))?;
+    if (kind == KIND_AERODROME) != (order.action == SpotActionKind::AerodromeExactTokensForTokens) {
+        return Err(OicError::unsupported(format!("{:?} does not match the profile's {family:?} router", order.action)));
+    }
+    let SpotTerms::Swap { output, min_output_units, recipient, fee_tier, sqrt_price_limit } = &order.terms else {
+        return Err(OicError::invalid_request("K02 swap orders carry swap terms"));
+    };
+    let router = routers::venue_router(&spot.venue)?;
     let funded = spot.funded_contract_address()?;
     let call = decode_execute_swap(data)?;
     let m = &call.mandate;
+    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, (terms.grant_id, terms.branch, terms.order_nonce), &m.digest(), &call.signature)?;
 
-    // Authority, in the account's order: network, account, grant, deadline, desk key.
-    require_field(m.network, spot.chain_id, "network")?;
-    require_field(m.account, funded, "account")?;
-    require_field(m.grant_id, terms.grant_id, "grant id")?;
-    require_field(m.deadline, order.deadline, "deadline")?;
-    let owner = to_address(account.owner.as_slice(), "order account owner")?;
-    if recover_mandate_signer(m, &call.signature)? != owner {
-        return Err(OicError::invalid_signature("mandate is not signed by the account's enrolled desk owner"));
-    }
-
-    // Consumption: the reservation is the entitlement.
-    require_field(m.entitlement, order.reservation_id, "entitlement")?;
-    require_field(m.branch, terms.branch, "branch")?;
-    require_field(m.order_nonce, terms.order_nonce, "order nonce")?;
-
-    // Route: the profile's router, the order's pair and tier, a constructor venue, the derived pool.
+    // Route: the profile's kind and router, the order's pair and tier, a constructor venue, the derived pool.
+    require_field(m.venue_kind, kind, "venue kind")?;
     require_field(m.router, router, "router")?;
     require_field(m.spender, router, "spender")?;
     require_field(m.token_in, order.input.contract, "tokenIn")?;
@@ -388,20 +434,32 @@ fn verify_order_account(
     let id = m.venue_id();
     let enrolled = account.venues.iter().try_fold(false, |found, v| -> OicResult<bool> {
         let a = |b: &oic_domain_types::Bytes, w: &str| to_address(b.as_slice(), w);
-        let vid = venue_id(&a(&v.router, "venue router")?, &a(&v.spender, "venue spender")?, &a(&v.pool, "venue pool")?, &a(&v.token_in, "venue tokenIn")?, &a(&v.token_out, "venue tokenOut")?, v.fee, &v.mapping_digest.0);
+        let vid = venue_id(v.kind, &a(&v.router, "venue router")?, &a(&v.spender, "venue spender")?, &a(&v.pool, "venue pool")?, &a(&v.token_in, "venue tokenIn")?, &a(&v.token_out, "venue tokenOut")?, v.fee, &v.mapping_digest.0);
         Ok(found || vid == id)
     })?;
     if !enrolled {
         return Err(OicError::scope(format!("route 0x{} is not one of the account's constructor venues", hex::encode(id))));
     }
-    let pool = swap::uniswap_v3_pool(&to_address(factory.as_slice(), "factory")?, &pool_init_code_hash.0, &m.token_in, &m.token_out, m.fee)?;
-    require_field(m.pool, pool, "pool")?;
+    let pool = match &spot.venue {
+        VenueDeployment::UniswapV3 { factory, pool_init_code_hash, .. } if kind != KIND_AERODROME => {
+            let pool = swap::uniswap_v3_pool(&to_address(factory.as_slice(), "factory")?, &pool_init_code_hash.0, &m.token_in, &m.token_out, m.fee)?;
+            require_field(m.pool, pool, "pool")?;
+            pool
+        }
+        VenueDeployment::Aerodrome { factory, pool_implementation, stable, .. } if kind == KIND_AERODROME => {
+            let factory = to_address(factory.as_slice(), "factory")?;
+            require_field(m.pool, factory, "pool factory")?;
+            require_field(m.fee, u32::from(*stable), "stable flag")?;
+            routers::aerodrome_pool(&factory, &to_address(pool_implementation.as_slice(), "pool implementation")?, &m.token_in, &m.token_out, *stable)?
+        }
+        _ => return Err(OicError::scope("spot profile venue does not match its router family")),
+    };
     swap::require_code(evidence, &pool, "derived pool")?;
 
     // Recipient: the account, or its enrolled destination.
     require_field(m.recipient, *recipient, "recipient")?;
     let destination = to_address(account.destination.as_slice(), "order account destination")?;
-    if m.recipient != funded && !(DESTINATION_MAY_RECEIVE && m.recipient == destination) {
+    if m.recipient != funded && m.recipient != destination {
         return Err(OicError::unverifiable("proceeds must go to the account or its enrolled destination"));
     }
 
@@ -415,7 +473,7 @@ fn verify_order_account(
         return Err(OicError::unsupported("K02 OrderAccount requires a zero price limit"));
     }
     let floor = m.output_floor()?;
-    let p = check_venue_call(m, floor, &call.venue_call, policy)?;
+    let p = check_venue_call(m, floor, &call.venue_call)?;
     if p.amount_in != amount_in {
         return Err(OicError::unverifiable(format!("venue call input {} is not the reserved {amount_in}", p.amount_in)));
     }
@@ -434,4 +492,51 @@ fn verify_order_account(
     // The account reverts on any starting allowance; refuse it here first.
     crate::check_allowances(evidence, &funded)?;
     Ok(SpotEffect::OrderSwap { pool, amount_in, min_amount_out: floor, fee, mandate_digest: m.digest() })
+}
+
+/// `executeBurn`: the mandate against the reservation, an enrolled burn
+/// route, and the `depositForBurn` call the account builds, checked by
+/// [`cctp::verify_cctp_burn`] against the order's burn terms.
+#[allow(clippy::too_many_arguments)]
+fn verify_order_burn(
+    data: &[u8],
+    spot: &SpotProfile,
+    account: &profile::OrderAccountDeployment,
+    terms: &OrderAccountTerms,
+    order: &SpotOrder,
+    amount_in: u128,
+    evidence: &EvidenceBundle,
+    policy: &SpotPolicy,
+) -> OicResult<SpotEffect> {
+    use crate::address::to_address;
+    let SpotTerms::Burn(burn_terms) = &order.terms else {
+        return Err(OicError::invalid_request("burn orders carry burn terms"));
+    };
+    if burn_terms.amount != amount_in {
+        return Err(OicError::invalid_request("burn terms amount differs from the reserved input"));
+    }
+    let VenueDeployment::CctpV2 { token_messenger, .. } = &spot.venue else {
+        return Err(OicError::scope("spot profile venue is not CCTP v2"));
+    };
+    let funded = spot.funded_contract_address()?;
+    let call = order_account::decode_execute_burn(data)?;
+    let m = &call.mandate;
+    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, (terms.grant_id, terms.branch, terms.order_nonce), &m.digest(), &call.signature)?;
+    require_field(m.burn_token, order.input.contract, "burnToken")?;
+    require_field(m.amount, amount_in, "amount")?;
+    let id = m.route_id();
+    let enrolled = account.burns.iter().try_fold(false, |found, r| -> OicResult<bool> {
+        let rid = order_account::burn_route_id(&to_address(r.messenger.as_slice(), "route messenger")?, &to_address(r.burn_token.as_slice(), "route burn token")?, r.destination_domain, &r.mint_recipient.0, &r.destination_caller.0);
+        Ok(found || rid == id)
+    })?;
+    if !enrolled {
+        return Err(OicError::scope(format!("burn route 0x{} is not one of the account's constructor routes", hex::encode(id))));
+    }
+    let built = action::ExecutorCall { target: m.messenger, value: 0, data: order_account::burn_call(m) };
+    if m.messenger != to_address(token_messenger.as_slice(), "token messenger")? {
+        return Err(OicError::unverifiable("burn mandate names another messenger than the profile's TokenMessengerV2"));
+    }
+    let burn = cctp::verify_cctp_burn(&built, &spot.venue, burn_terms, policy)?;
+    crate::check_allowances(evidence, &funded)?;
+    Ok(SpotEffect::OrderBurn { burn, mandate_digest: m.digest() })
 }

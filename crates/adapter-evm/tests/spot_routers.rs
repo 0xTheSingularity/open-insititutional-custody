@@ -43,19 +43,21 @@ fn every_cast_vector_decodes_to_its_fields_and_re_encodes_byte_for_byte() {
     use RouterFamily as F;
     let aero = Hop::Aerodrome { token_in: addr(BASE_USDC), token_out: addr(BASE_WETH), stable: false, factory: addr(AERODROME_FACTORY) };
     let cases = [
-        ("v1_exact_input_single", F::UniswapSwapRouter, S::V1ExactInputSingle, v3(ETH_USDC, ETH_WETH), Some(DL), true),
-        ("v1_exact_input", F::UniswapSwapRouter, S::V1ExactInput, v3(ETH_USDC, ETH_WETH), Some(DL), true),
-        ("r02_exact_input", F::SwapRouter02, S::ExactInput02, v3(ETH_USDC, ETH_WETH), None, true),
-        ("r02_v2_swap", F::SwapRouter02, S::V2Swap02, v2(ETH_USDC, ETH_WETH), None, true),
+        // payerIsUser exists only on the Universal Router; these cast
+        // vectors set it to true (the Permit2 shape K02 refuses).
+        ("v1_exact_input_single", F::UniswapSwapRouter, S::V1ExactInputSingle, v3(ETH_USDC, ETH_WETH), Some(DL), false),
+        ("v1_exact_input", F::UniswapSwapRouter, S::V1ExactInput, v3(ETH_USDC, ETH_WETH), Some(DL), false),
+        ("r02_exact_input", F::SwapRouter02, S::ExactInput02, v3(ETH_USDC, ETH_WETH), None, false),
+        ("r02_v2_swap", F::SwapRouter02, S::V2Swap02, v2(ETH_USDC, ETH_WETH), None, false),
         ("ur_v3_exact_in", F::UniversalRouter, S::UniversalV3ExactIn(true), v3(ETH_USDC, ETH_WETH), Some(DL), true),
         ("ur_v3_exact_in_no_deadline", F::UniversalRouter, S::UniversalV3ExactIn(false), v3(ETH_USDC, ETH_WETH), None, true),
         ("ur_v2_exact_in", F::UniversalRouter, S::UniversalV2ExactIn(true), v2(ETH_USDC, ETH_WETH), Some(DL), true),
-        ("aerodrome_swap", F::AerodromeRouter, S::AerodromeSwap, aero, Some(DL), true),
+        ("aerodrome_swap", F::AerodromeRouter, S::AerodromeSwap, aero, Some(DL), false),
     ];
     for (name, family, shape, hop, deadline, payer) in cases {
         let data = vector(name);
         let s = decode_router_call(family, &data).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let want = RouterSwap { shape, hops: vec![hop], recipient: R, amount_in: IN, min_out: OUT, deadline, sqrt_price_limit: [0; 32], payer_is_caller: payer };
+        let want = RouterSwap { shape, hops: vec![hop], recipient: R, amount_in: IN, min_out: OUT, deadline, sqrt_price_limit: [0; 32], payer_is_user: payer };
         assert_eq!(s, want, "{name}");
         assert_eq!(encode_router_call(&s).unwrap(), data, "{name} re-encoding");
 
@@ -115,9 +117,10 @@ fn universal_router_commands_are_narrow() {
     // Two commands: decode, edit and re-encode through the adapter would
     // need two inputs; one command with two inputs is refused.
     let mut s = decode_router_call(RouterFamily::UniversalRouter, &base).unwrap();
-    s.payer_is_caller = false;
-    let from_router = encode_router_call(&s).unwrap();
-    assert!(!decode_router_call(RouterFamily::UniversalRouter, &from_router).unwrap().payer_is_caller);
+    assert!(s.payer_is_user);
+    s.payer_is_user = false;
+    let k02_shape = encode_router_call(&s).unwrap();
+    assert!(!decode_router_call(RouterFamily::UniversalRouter, &k02_shape).unwrap().payer_is_user);
 }
 
 #[test]
@@ -187,13 +190,13 @@ fn swaprouter_v1_and_02_exact_input_verify_with_their_deadlines() {
 }
 
 #[test]
-fn universal_router_verifies_but_no_funded_path_signs_it() {
+fn universal_router_admits_only_the_k02_transfer_shape() {
     let ur = RouterSwap { deadline: Some(DEADLINE), ..decode_router_call(RouterFamily::UniversalRouter, &vector("ur_v3_exact_in")).unwrap() };
     let s = ethereum_with(RouterFamily::UniversalRouter, ETH_UNIVERSAL_ROUTER, &ur);
-    // The call itself checks out against the order and the derived pool.
     let mut call = ur.clone();
     call.recipient = Net::Ethereum.funded();
     call.min_out = u128::from(SWAP_MIN_OUT_UNITS);
+    call.payer_is_user = false;
     let terms = oic_adapter_evm::spot::swap::SwapTerms {
         token_in: addr(ETH_USDC),
         token_out: addr(ETH_WETH),
@@ -204,19 +207,18 @@ fn universal_router_verifies_but_no_funded_path_signs_it() {
         fee_tier: 500,
         sqrt_price_limit: [0; 32],
     };
+    // payerIsUser = false: the router spends what K02 transferred to it.
     let ec = ExecutorCall { target: addr(ETH_UNIVERSAL_ROUTER), value: 0, data: encode_router_call(&call).unwrap() };
     let pool = verify_router_call(&ec, RouterFamily::UniversalRouter, &s.enrolled[0].venue, &terms, &s.evidence, &s.policy).unwrap();
     assert_eq!(pool, addr(ETH_USDC_WETH_500));
-    // Paying from the router's own balance is refused.
-    call.payer_is_caller = false;
+    // payerIsUser = true would pull through Permit2, which K02 never grants.
+    call.payer_is_user = true;
     let ec = ExecutorCall { data: encode_router_call(&call).unwrap(), ..ec };
-    assert!(verify_router_call(&ec, RouterFamily::UniversalRouter, &s.enrolled[0].venue, &terms, &s.evidence, &s.policy).is_err());
-    // It pulls through Permit2, which neither funded-contract path grants.
+    let e = verify_router_call(&ec, RouterFamily::UniversalRouter, &s.enrolled[0].venue, &terms, &s.evidence, &s.policy).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UnverifiableTransaction);
+    assert!(e.detail.contains("payerIsUser"), "{}", e.detail);
+    // The legacy batch cannot transfer to the router, so it never signs one.
     assert_eq!(s.verify().unwrap_err().code, ErrorCode::UnsupportedCapability);
-    let mut oa = order_account_scenario(Net::Ethereum);
-    oa.enrolled[0].router_family = Some(RouterFamily::UniversalRouter);
-    repin(&mut oa);
-    assert_eq!(oa.verify().unwrap_err().code, ErrorCode::UnsupportedCapability);
 }
 
 #[test]
@@ -259,7 +261,7 @@ fn aerodrome_on_base_derives_the_known_pool_and_refuses_the_stable_one() {
     build(&factory, &mut s);
     assert_eq!(s.verify().unwrap_err().code, ErrorCode::UnverifiableTransaction, "other factory");
 
-    // The Aerodrome profile grants nothing to K02's OrderAccount.
+    // Under the K02 default this legacy-shaped profile has no account record.
     build(&call, &mut s);
     s.policy = oic_adapter_evm::spot::profile::SpotPolicy::default();
     assert_eq!(s.verify().unwrap_err().code, ErrorCode::UnsupportedCapability);

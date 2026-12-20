@@ -1,6 +1,7 @@
 //! O03.05-O03.07 (0xTheSingularity/uvm#2451, #2452, #2453) under K02's
-//! `OrderAccount.executeSwap` (uvm `contracts/evm/src/OrderAccount.sol` at
-//! `193e43fb2`), the default `K02Abi`.
+//! `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `a9eff9757`),
+//! the default `K02Abi`: `executeSwap` on venue kinds 0 to 3, `executeBurn`
+//! and `executeDeposit` (D47, D75).
 //!
 //! The mandate encoding is checked against K02's own `cast`-generated
 //! vector, which shares no code with this adapter. Every other expected
@@ -49,6 +50,7 @@ fn k02_vector() -> (serde_json::Value, Mandate) {
         entitlement: h(j["entitlement"].as_str().unwrap()),
         branch: h(j["branch"].as_str().unwrap()),
         order_nonce: n("orderNonce"),
+        venue_kind: n("venueKind") as u8,
         mapping_digest: h(j["mappingDigest"].as_str().unwrap()),
         router: a("router"),
         spender: a("spender"),
@@ -83,7 +85,7 @@ fn k02_mandate_vector_matches_typehash_domain_digest_and_owner() {
     // K02's floor rule on the vector's figures: 0.032850 + 0.000120 < 0.033.
     assert_eq!(m.output_floor().unwrap(), 33_000_000_000_000_000);
 
-    // Every one of the 21 fields is in the digest: changing any one of
+    // Every one of the 22 fields is in the digest: changing any one of
     // them leaves the K02 signature recovering someone other than the owner.
     let edits: Vec<MandateEdit> = vec![
         Box::new(|m| m.network = 8453),
@@ -92,6 +94,7 @@ fn k02_mandate_vector_matches_typehash_domain_digest_and_owner() {
         Box::new(|m| m.entitlement[0] ^= 1),
         Box::new(|m| m.branch[0] ^= 1),
         Box::new(|m| m.order_nonce += 1),
+        Box::new(|m| m.venue_kind = 2),
         Box::new(|m| m.mapping_digest[0] ^= 1),
         Box::new(|m| m.router[19] ^= 1),
         Box::new(|m| m.spender[19] ^= 1),
@@ -108,7 +111,7 @@ fn k02_mandate_vector_matches_typehash_domain_digest_and_owner() {
         Box::new(|m| m.max_outside_cost += 1),
         Box::new(|m| m.deadline += 1),
     ];
-    assert_eq!(edits.len(), 21);
+    assert_eq!(edits.len(), 22);
     for (i, edit) in edits.iter().enumerate() {
         let mut changed = m.clone();
         edit(&mut changed);
@@ -163,9 +166,9 @@ fn order_account_swaps_pass_on_ethereum_base_and_bnb() {
         assert_eq!((a, min_amount_out, f), (amount_in, floor, fee), "{net:?}");
         assert_eq!(mandate_digest, s.swap.as_ref().unwrap().mandate.digest());
         let data = encode_execute_swap(s.swap.as_ref().unwrap());
-        assert_eq!(data[..4], [0xce, 0x44, 0x78, 0x8b]);
-        // 4 + 24 head words + signature (32 + 96) + venue call (32 + 256).
-        assert_eq!(data.len(), 4 + 24 * 32 + 128 + 288);
+        assert_eq!(data[..4], [0x16, 0x66, 0x93, 0xd4]);
+        // 4 + 25 head words + signature (32 + 96) + venue call (32 + 256).
+        assert_eq!(data.len(), 4 + 25 * 32 + 128 + 288);
         assert_eq!(&decode_execute_swap(&data).unwrap(), s.swap.as_ref().unwrap());
     }
 }
@@ -304,12 +307,13 @@ fn venue_calls_the_account_would_revert_are_refused() {
     selector.venue_call()[0] ^= 1;
     assert!(selector.verify().is_err(), "another router function");
 
-    // EXACT_MIN_OUT: a stricter minimum only under the matching switch.
+    // D63: K02 now requires amountOutMinimum == floor with no switch, so a
+    // stricter minimum is refused even when the legacy flag admits one.
     let mut stricter = base.clone();
     edit_call(&mut stricter, |p| p.amount_out_minimum += 1);
     assert_eq!(code(&stricter, "stricter min out"), ErrorCode::UnverifiableTransaction);
     stricter.policy = SpotPolicy { allow_stricter_min_out: true, ..SpotPolicy::default() };
-    stricter.verify().expect("EXACT_MIN_OUT = false");
+    assert_eq!(code(&stricter, "stricter min out, legacy flag on"), ErrorCode::UnverifiableTransaction);
 }
 
 #[test]
@@ -370,7 +374,7 @@ fn the_switch_selects_exactly_one_abi() {
     v2.policy = SpotPolicy::default();
     let e = v2.verify().unwrap_err();
     assert_eq!(e.code, ErrorCode::UnsupportedCapability);
-    assert!(e.detail.contains("LegacyExecuteBatch"), "{}", e.detail);
+    assert!(e.detail.contains("LegacyExecuteBatch") && e.detail.contains("D75"), "{}", e.detail);
     assert_eq!(SpotPolicy::default().k02_abi, K02Abi::OrderAccountExecuteSwap);
 }
 
@@ -406,4 +410,371 @@ fn the_foundry_calldata_vector_matches_the_encoder() {
         std::fs::write(path, &text).unwrap();
     }
     assert_eq!(std::fs::read_to_string(path).expect("vector file; see tests/vectors/README.md"), text);
+}
+
+// ---------------------------------------------------------------- K02 a9eff9757 vectors
+
+fn hexv(v: &serde_json::Value) -> Vec<u8> {
+    hex::decode(v.as_str().unwrap().trim_start_matches("0x")).unwrap()
+}
+
+fn vector_burn(v: &serde_json::Value) -> BurnMandate {
+    let (m, b) = (&v["mandate"], &v["burn"]);
+    BurnMandate {
+        network: m["network"].as_u64().unwrap(),
+        account: addr(v["account"].as_str().unwrap()),
+        grant_id: m["grantId"].as_u64().unwrap(),
+        entitlement: h(m["entitlement"].as_str().unwrap()),
+        branch: h(m["branch"].as_str().unwrap()),
+        order_nonce: b["orderNonce"].as_u64().unwrap(),
+        messenger: addr(b["messenger"].as_str().unwrap()),
+        burn_token: addr(b["burnToken"].as_str().unwrap()),
+        amount: u128::from(b["amount"].as_u64().unwrap()),
+        destination_domain: b["destinationDomain"].as_u64().unwrap() as u32,
+        mint_recipient: h(b["mintRecipient"].as_str().unwrap()),
+        destination_caller: h(b["destinationCaller"].as_str().unwrap()),
+        max_fee: u128::from(b["maxFee"].as_u64().unwrap()),
+        min_finality_threshold: b["minFinalityThreshold"].as_u64().unwrap() as u32,
+        deadline: m["deadline"].as_u64().unwrap(),
+    }
+}
+
+fn vector_deposit(v: &serde_json::Value) -> (DepositMandate, Vec<u8>) {
+    let (m, d) = (&v["mandate"], &v["deposit"]);
+    let dm = DepositMandate {
+        network: m["network"].as_u64().unwrap(),
+        account: addr(v["account"].as_str().unwrap()),
+        grant_id: m["grantId"].as_u64().unwrap(),
+        entitlement: h(m["entitlement"].as_str().unwrap()),
+        branch: h(m["branch"].as_str().unwrap()),
+        order_nonce: d["orderNonce"].as_u64().unwrap(),
+        portal: addr(d["portal"].as_str().unwrap()),
+        to: addr(d["to"].as_str().unwrap()),
+        value: u128::from(d["value"].as_u64().unwrap()),
+        gas_limit: d["gasLimit"].as_u64().unwrap(),
+        data_hash: h(d["dataHash"].as_str().unwrap()),
+        deadline: m["deadline"].as_u64().unwrap(),
+    };
+    (dm, hexv(&d["data"]))
+}
+
+#[test]
+fn k02_burn_and_deposit_mandates_match_the_vector() {
+    let (v, _) = k02_vector();
+    let owner = addr(v["owner"].as_str().unwrap());
+    let b = vector_burn(&v);
+    let bv = &v["burn"];
+    assert_eq!(oic_adapter_evm::address::keccak256(BURN_MANDATE_TYPE.as_bytes()), h(bv["typehash"].as_str().unwrap()));
+    assert_eq!(b.struct_hash(), h(bv["structHash"].as_str().unwrap()));
+    assert_eq!(b.digest(), h(bv["digest"].as_str().unwrap()));
+    assert_eq!(recover_signer(&b.digest(), &hexv(&bv["signature"])).unwrap(), owner);
+
+    let (d, data) = vector_deposit(&v);
+    let dv = &v["deposit"];
+    assert_eq!(oic_adapter_evm::address::keccak256(&data), d.data_hash);
+    assert_eq!(oic_adapter_evm::address::keccak256(DEPOSIT_MANDATE_TYPE.as_bytes()), h(dv["typehash"].as_str().unwrap()));
+    assert_eq!(d.struct_hash(), h(dv["structHash"].as_str().unwrap()));
+    assert_eq!(d.digest(), h(dv["digest"].as_str().unwrap()));
+    assert_eq!(recover_signer(&d.digest(), &hexv(&dv["signature"])).unwrap(), owner);
+
+    // The calls the account builds from these mandates, byte for byte.
+    assert_eq!(burn_call(&b), hexv(&v["calls"]["depositForBurn"]));
+    assert_eq!(deposit_call(&d, &data), hexv(&v["calls"]["depositTransaction"]));
+
+    // The three outer calls round-trip and expose one header shape.
+    let burn = ExecuteBurn { mandate: b.clone(), signature: hexv(&bv["signature"]) };
+    let enc = encode_execute_burn(&burn);
+    assert_eq!(enc[..4], [0xbe, 0x74, 0x66, 0xa9]);
+    assert_eq!(decode_execute_burn(&enc).unwrap(), burn);
+    assert_eq!(decode_header(&enc).unwrap(), b.header());
+    let dep = ExecuteDeposit { mandate: d.clone(), signature: hexv(&dv["signature"]), data };
+    let enc = encode_execute_deposit(&dep);
+    assert_eq!(enc[..4], [0xde, 0xa3, 0xd6, 0xc6]);
+    assert_eq!(decode_execute_deposit(&enc).unwrap(), dep);
+    assert!(decode_execute_deposit(&[enc.clone(), vec![0]].concat()).is_err(), "trailing byte");
+    assert_eq!(decode_execute_burn(&enc).unwrap_err().code, ErrorCode::UnsupportedCapability, "deposit sent as burn");
+}
+
+#[test]
+fn route_ids_match_cast() {
+    // `cast keccak $(cast abi-encode ...)` over the vector's routes.
+    let (v, m) = k02_vector();
+    assert_eq!(m.venue_id(), h("0xae8f136f2de3c4d9280175bf139fb0b201fb3b627f1db5ba5dcfc152e4c81499"));
+    assert_eq!(vector_burn(&v).route_id(), h("0xa4f5ff229052c5bdbaffca73430ce7259c49f0ee380596231b1150527feb01da"));
+    assert_eq!(vector_deposit(&v).0.route_id(), h("0x3af6ff430065f65d1813337ce77d758e8f122431fde18e44c0291a65ce6bdcc9"));
+}
+
+#[test]
+fn every_venue_kind_builds_and_accepts_the_vector_call() {
+    let (v, base) = k02_vector();
+    let calls = &v["calls"];
+    let floor = base.output_floor().unwrap();
+    let amount_in = u128::from(calls["amountIn"].as_u64().unwrap());
+    for (kind, name) in [(KIND_SWAP_ROUTER, "swapRouter"), (KIND_SWAP_ROUTER_02, "swapRouter02"), (KIND_UNIVERSAL_ROUTER, "universalRouter"), (KIND_AERODROME, "aerodrome")] {
+        let mut m = base.clone();
+        m.venue_kind = kind;
+        if kind == KIND_AERODROME {
+            m.fee = 0; // volatile; `pool` carries the factory
+        }
+        let want = hexv(&calls[name]);
+        assert_eq!(venue_call(&m, floor, amount_in).unwrap(), want, "{name}");
+        let s = check_venue_call(&m, floor, &want).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(s.amount_in, amount_in);
+        // A one-unit-lower floor and a trailing byte are refused.
+        assert!(check_venue_call(&m, floor, &venue_call(&m, floor - 1, amount_in).unwrap()).is_err(), "{name} floor");
+        assert!(check_venue_call(&m, floor, &[want.clone(), vec![0]].concat()).is_err(), "{name} trailing");
+        // Another kind's call for the same mandate is refused.
+        let mut other = m.clone();
+        other.venue_kind = (kind + 1) % 4;
+        other.fee = if other.venue_kind == KIND_AERODROME { 0 } else { 500 };
+        assert!(check_venue_call(&other, floor, &want).is_err(), "{name} under kind {}", other.venue_kind);
+    }
+    // Universal Router: payerIsUser = true (Permit2) is refused.
+    let mut m = base.clone();
+    m.venue_kind = KIND_UNIVERSAL_ROUTER;
+    let mut s = oic_adapter_evm::spot::routers::decode_router_call(oic_adapter_evm::spot::routers::RouterFamily::UniversalRouter, &hexv(&calls["universalRouter"])).unwrap();
+    s.payer_is_user = true;
+    let permit2 = oic_adapter_evm::spot::routers::encode_router_call(&s).unwrap();
+    let e = check_venue_call(&m, floor, &permit2).unwrap_err();
+    assert!(e.detail.contains("payerIsUser"), "{}", e.detail);
+    // Aerodrome stable flag outside 0 or 1.
+    let mut m = base.clone();
+    m.venue_kind = KIND_AERODROME;
+    m.fee = 2;
+    assert!(venue_call(&m, floor, amount_in).is_err());
+}
+
+/// The Ethereum OrderAccount scenario moved to another venue kind.
+fn ethereum_kind(kind: u8, family: oic_adapter_evm::spot::routers::RouterFamily, router: &str) -> Scenario {
+    let mut s = order_account_scenario(Net::Ethereum);
+    let p = &mut s.enrolled[0];
+    p.router_family = Some(family);
+    if let oic_adapter_evm::spot::profile::VenueDeployment::UniswapV3 { router: r, .. } = &mut p.venue {
+        *r = Bytes(addr(router).to_vec());
+    }
+    let rec = p.order_account.as_mut().unwrap();
+    rec.venues[0].kind = kind;
+    rec.venues[0].router = Bytes(addr(router).to_vec());
+    rec.venues[0].spender = Bytes(addr(router).to_vec());
+    repin(&mut s);
+    let m = s.mandate();
+    m.venue_kind = kind;
+    m.router = addr(router);
+    m.spender = addr(router);
+    let floor = m.output_floor().unwrap();
+    let call = venue_call(m, floor, m.max_in).unwrap();
+    *s.venue_call() = call;
+    s.resign();
+    s
+}
+
+#[test]
+fn swaprouter_and_universal_router_kinds_verify_end_to_end() {
+    use oic_adapter_evm::spot::routers::RouterFamily as F;
+    for (kind, family, router) in [(KIND_SWAP_ROUTER, F::UniswapSwapRouter, ETH_SWAP_ROUTER_V1), (KIND_UNIVERSAL_ROUTER, F::UniversalRouter, ETH_UNIVERSAL_ROUTER)] {
+        let s = ethereum_kind(kind, family, router);
+        let SpotEffect::OrderSwap { pool, .. } = s.verify().unwrap_or_else(|e| panic!("kind {kind}: {e:?}")).effect else { panic!() };
+        assert_eq!(pool, addr(ETH_USDC_WETH_500));
+        // The mandate's kind must be the profile's.
+        let mut wrong = s.clone();
+        wrong.mandate().venue_kind = KIND_SWAP_ROUTER_02;
+        wrong.resign();
+        assert!(wrong.verify().is_err(), "kind {kind} mandate under another kind");
+        // A router deadline one second later.
+        let mut later = s.clone();
+        let mut m = later.mandate().clone();
+        m.deadline += 1;
+        *later.venue_call() = venue_call(&m, m.output_floor().unwrap(), m.max_in).unwrap();
+        assert_eq!(code(&later, "router deadline"), ErrorCode::UnverifiableTransaction, "kind {kind}");
+    }
+    // Universal Router with payerIsUser = true.
+    let mut s = ethereum_kind(KIND_UNIVERSAL_ROUTER, F::UniversalRouter, ETH_UNIVERSAL_ROUTER);
+    let mut r = oic_adapter_evm::spot::routers::decode_router_call(F::UniversalRouter, s.venue_call()).unwrap();
+    r.payer_is_user = true;
+    *s.venue_call() = oic_adapter_evm::spot::routers::encode_router_call(&r).unwrap();
+    assert_eq!(code(&s, "payerIsUser"), ErrorCode::UnverifiableTransaction);
+    // A PancakeSwap v2 profile never reaches K02 (D75).
+    let mut v2 = order_account_scenario(Net::Ethereum);
+    v2.enrolled[0].router_family = Some(F::UniswapV2Router02);
+    repin(&mut v2);
+    assert_eq!(code(&v2, "v2 family"), ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn aerodrome_kind_verifies_on_base() {
+    use oic_adapter_evm::spot::profile::{SpotActionKind, VenueDeployment};
+    let mut s = order_account_scenario(Net::Base);
+    let p = &mut s.enrolled[0];
+    p.actions = vec![SpotActionKind::AerodromeExactTokensForTokens];
+    p.router_family = Some(oic_adapter_evm::spot::routers::RouterFamily::AerodromeRouter);
+    p.venue = VenueDeployment::Aerodrome {
+        router: Bytes(addr(AERODROME_ROUTER).to_vec()),
+        factory: Bytes(addr(AERODROME_FACTORY).to_vec()),
+        pool_implementation: Bytes(addr(AERODROME_POOL_IMPL).to_vec()),
+        stable: false,
+    };
+    let v = &mut p.order_account.as_mut().unwrap().venues[0];
+    v.kind = KIND_AERODROME;
+    v.router = Bytes(addr(AERODROME_ROUTER).to_vec());
+    v.spender = v.router.clone();
+    v.pool = Bytes(addr(AERODROME_FACTORY).to_vec());
+    v.fee = 0;
+    repin(&mut s);
+    s.order.action = SpotActionKind::AerodromeExactTokensForTokens;
+    if let SpotTerms::Swap { fee_tier, .. } = &mut s.order.terms {
+        *fee_tier = 0;
+    }
+    let m = s.mandate();
+    m.venue_kind = KIND_AERODROME;
+    m.router = addr(AERODROME_ROUTER);
+    m.spender = m.router;
+    m.pool = addr(AERODROME_FACTORY);
+    m.fee = 0;
+    let call = venue_call(m, m.output_floor().unwrap(), m.max_in).unwrap();
+    *s.venue_call() = call;
+    s.resign();
+    let SpotEffect::OrderSwap { pool, .. } = s.verify().unwrap().effect else { panic!() };
+    assert_eq!(pool, addr(AERODROME_USDC_WETH_VOLATILE));
+
+    // The stable pool is another route.
+    let mut stable = s.clone();
+    stable.mandate().fee = 1;
+    stable.resign();
+    assert!(stable.verify().is_err());
+    // An Aerodrome mandate under a Uniswap action kind.
+    let mut action = s.clone();
+    action.order.action = SpotActionKind::UniswapV3ExactInputSingle;
+    action.enrolled[0].actions = vec![SpotActionKind::UniswapV3ExactInputSingle];
+    repin(&mut action);
+    assert_eq!(code(&action, "action"), ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn k02_burn_verifies_and_refuses_each_change() {
+    let base = order_account_burn_scenario();
+    let v = base.verify().unwrap();
+    let SpotEffect::OrderBurn { burn, mandate_digest } = v.effect else { panic!() };
+    assert_eq!((burn.amount, burn.mint_recipient, burn.destination_caller), (99_400_000, [0x27; 32], RELAY));
+    assert_eq!(mandate_digest, base.burn.as_ref().unwrap().mandate.digest());
+
+    type BurnEdit = Box<dyn Fn(&mut BurnMandate)>;
+    let cases: Vec<(&str, BurnEdit, ErrorCode)> = vec![
+        ("amount", Box::new(|m| m.amount += 1), ErrorCode::UnverifiableTransaction),
+        ("entitlement", Box::new(|m| m.entitlement = [0x53; 32]), ErrorCode::UnverifiableTransaction),
+        ("network", Box::new(|m| m.network = 1), ErrorCode::UnverifiableTransaction),
+        ("burn token", Box::new(|m| m.burn_token = addr(BASE_USDBC)), ErrorCode::UnverifiableTransaction),
+        // Route fields: refused as unenrolled routes before the call checks.
+        ("mint recipient", Box::new(|m| m.mint_recipient = [0x28; 32]), ErrorCode::ScopeMismatch),
+        ("zero caller", Box::new(|m| m.destination_caller = [0; 32]), ErrorCode::ScopeMismatch),
+        ("domain", Box::new(|m| m.destination_domain = 6), ErrorCode::ScopeMismatch),
+        ("messenger", Box::new(|m| m.messenger = [0x28; 20]), ErrorCode::ScopeMismatch),
+        // Outside the route: the order's burn terms.
+        ("max fee above the ceiling", Box::new(|m| m.max_fee = BURN_MAX_FEE + 1), ErrorCode::UnverifiableTransaction),
+        ("finality threshold", Box::new(|m| m.min_finality_threshold = 2000), ErrorCode::UnverifiableTransaction),
+    ];
+    for (what, edit, want) in cases {
+        let mut s = base.clone();
+        edit(s.burn_mandate());
+        s.resign();
+        assert_eq!(code(&s, what), want, "{what}");
+    }
+    let mut unsigned = base.clone();
+    unsigned.burn_mandate().amount -= 1;
+    assert_eq!(code(&unsigned, "edited after signing"), ErrorCode::InvalidSignature);
+
+    // The account reverts on a starting allowance to the messenger.
+    let mut allowance = base.clone();
+    let funded = Net::Base.funded();
+    let inv = AllowanceInventory {
+        owner: Bytes(funded.to_vec()),
+        as_of_height: 2000,
+        as_of_hash: Bytes(vec![9; 32]),
+        entries: vec![AllowanceEntry { token: Bytes(addr(BASE_USDC).to_vec()), spender: Bytes(addr(TOKEN_MESSENGER_V2).to_vec()), amount: Bytes([1u8; 32].to_vec()), permit2: false }],
+    };
+    allowance.evidence.items.insert(allowances_key(&funded), Bytes(oic_canonical_encoding::canonical_bytes(&inv).unwrap()));
+    assert!(allowance.verify().is_err());
+
+    // executeBurn under the legacy switch is not a legacy batch.
+    let mut legacy = base.clone();
+    legacy.policy.k02_abi = K02Abi::LegacyExecuteBatch;
+    assert_eq!(code(&legacy, "legacy switch"), ErrorCode::UnsupportedCapability);
+}
+
+#[test]
+fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
+    use oic_adapter_evm::spot::fallback::*;
+    use oic_adapter_evm::spot::profile::{OrderAccountDeployment, OrderAccountPortalRoute, SpotActionKind};
+    let base_s = order_account_scenario(Net::Base);
+    let base_record = base_s.enrolled[0].order_account.clone().unwrap();
+    let payload = encode_execute_swap(base_s.swap.as_ref().unwrap());
+    let deposit_lane = [0x53; 32];
+    let lane = |l, id| LaneReservation { lane: l, reservation_id: Hash32(id), parent: Hash32([0x50; 32]), fee_budget: Amount(10u128.pow(16)) };
+    let plan = FallbackPlan {
+        parent: Hash32([0x50; 32]),
+        principal_units: Amount(99_400_000),
+        lanes: vec![lane(Lane::Direct, RESERVATION), lane(Lane::NonceBurn, [0x51; 32]), lane(Lane::OperationDeposit, deposit_lane)],
+        base_executor: Bytes(executor(Net::Base).to_vec()),
+        base_chain_id: 8453,
+        disputed_nonce: NONCE,
+        base_funded_contract: Bytes(Net::Base.funded().to_vec()),
+        l1_funded_contract: Bytes(Net::Ethereum.funded().to_vec()),
+        authorized_payload: Bytes(payload.clone()),
+        deadline: DEADLINE,
+        deposit_gas_limit: 300_000,
+    };
+    let mut l1 = spot_profile(Net::Ethereum, SpotActionKind::OpPortalDeposit);
+    l1.order_account = Some(OrderAccountDeployment {
+        owner: Bytes(desk().to_vec()),
+        destination: Bytes(destination(Net::Ethereum).to_vec()),
+        l1_counterpart: None,
+        venues: vec![],
+        burns: vec![],
+        portals: vec![OrderAccountPortalRoute { portal: Bytes(addr(BASE_PORTAL_ON_L1).to_vec()), to: Bytes(Net::Base.funded().to_vec()) }],
+    });
+    let refs = DepositRefs { grant_id: GRANT_ID, branch: BRANCH, order_nonce: 9 };
+    let mandate = DepositMandate {
+        network: 1,
+        account: Net::Ethereum.funded(),
+        grant_id: GRANT_ID,
+        entitlement: deposit_lane,
+        branch: BRANCH,
+        order_nonce: 9,
+        portal: addr(BASE_PORTAL_ON_L1),
+        to: Net::Base.funded(),
+        value: 0,
+        gas_limit: 300_000,
+        data_hash: oic_adapter_evm::address::keccak256(&payload),
+        deadline: DEADLINE,
+    };
+    let build = |m: &DepositMandate, data: &[u8]| {
+        let sig = signature_bytes(&sign(&desk_sk(), &m.digest()));
+        encode_execute_deposit(&ExecuteDeposit { mandate: m.clone(), signature: sig, data: data.to_vec() })
+    };
+    let ok = verify_k02_deposit(&build(&mandate, &payload), &l1, &base_record, &plan, &refs).unwrap();
+    assert_eq!(deposit_call(&ok.mandate, &ok.data)[..4], [0xe9, 0xe0, 0x5c, 0x42]);
+    // The Base account admits exactly this alias (D76).
+    assert_eq!(effective_base_caller(&plan).unwrap(), apply_l1_to_l2_alias(&Net::Ethereum.funded()));
+
+    let check = |m: &DepositMandate, data: &[u8], what: &str| verify_k02_deposit(&build(m, data), &l1, &base_record, &plan, &refs).expect_err(what).code;
+    assert_eq!(check(&DepositMandate { value: 1, ..mandate.clone() }, &payload, "value"), ErrorCode::UnverifiableTransaction);
+    assert_eq!(check(&DepositMandate { to: [0x0b; 20], ..mandate.clone() }, &payload, "target"), ErrorCode::UnverifiableTransaction);
+    assert_eq!(check(&DepositMandate { gas_limit: 300_001, ..mandate.clone() }, &payload, "gas"), ErrorCode::UnverifiableTransaction);
+    assert_eq!(check(&DepositMandate { entitlement: RESERVATION, ..mandate.clone() }, &payload, "direct lane id"), ErrorCode::UnverifiableTransaction);
+    assert_eq!(check(&DepositMandate { data_hash: [0; 32], ..mandate.clone() }, &payload, "data hash"), ErrorCode::UnverifiableTransaction);
+    assert_eq!(check(&DepositMandate { portal: [0x0a; 20], ..mandate.clone() }, &payload, "portal"), ErrorCode::UnverifiableTransaction);
+    let mut other = payload.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let other_hash = DepositMandate { data_hash: oic_adapter_evm::address::keccak256(&other), ..mandate.clone() };
+    assert!(verify_k02_deposit(&build(&other_hash, &other), &l1, &base_record, &plan, &refs).is_err(), "other payload");
+    // A Base account that does not admit the alias would revert the deposit.
+    let no_alias = OrderAccountDeployment { l1_counterpart: None, ..base_record.clone() };
+    assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1, &no_alias, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
+    // An unenrolled portal route.
+    let mut l1_none = l1.clone();
+    l1_none.order_account.as_mut().unwrap().portals.clear();
+    assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1_none, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
+    // Signed by the executor instead of the desk.
+    let sig = signature_bytes(&sign(&executor_sk(Net::Ethereum), &mandate.digest()));
+    let bad = encode_execute_deposit(&ExecuteDeposit { mandate: mandate.clone(), signature: sig, data: payload.clone() });
+    assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::InvalidSignature);
 }
