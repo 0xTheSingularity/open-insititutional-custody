@@ -14,7 +14,7 @@
 # temporary directory and changes nothing in either repository.
 set -euo pipefail
 
-UVM_REF="${UVM_REF:-a9eff9757}"
+UVM_REF="${UVM_REF:-07d7634fc}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -102,11 +102,20 @@ contract AdapterCalldataTest is Test {
         assertEq(account.consumedBy(m.entitlement), account.mandateDigest(m));
     }
 
-    /// The adapter refuses outer calldata with a trailing byte; does the account?
-    function test_trailingByteOnOuterCalldata() public {
-        vm.prank(executor);
-        (bool ok,) = m.account.call(bytes.concat(data, hex"00"));
-        emit log_named_string("account accepts a trailing byte", ok ? "yes" : "no");
+    /// K02 07d7634fc: non-canonical outer calldata reverts NonCanonicalCalldata(),
+    /// as the adapter refuses it. Nothing is consumed.
+    function test_nonCanonicalOuterCalldataReverts() public {
+        bytes[2] memory bad;
+        bad[0] = bytes.concat(data, hex"00"); // trailing byte
+        bad[1] = data;
+        bad[1][bad[1].length - 1] = 0x01; // dirty padding after the venue call
+        for (uint256 i; i < 2; ++i) {
+            vm.prank(executor);
+            (bool ok, bytes memory ret) = m.account.call(bad[i]);
+            assertFalse(ok, i == 0 ? "trailing byte accepted" : "dirty padding accepted");
+            assertEq(bytes4(ret), bytes4(keccak256("NonCanonicalCalldata()")));
+        }
+        assertEq(account.consumedBy(m.entitlement), bytes32(0));
     }
 
     /// A replay of the same calldata is refused by the account.
