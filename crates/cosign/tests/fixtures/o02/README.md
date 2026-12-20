@@ -18,7 +18,8 @@ and otherwise fails when a file differs.
 | `evm-reference.txt` | O02.07 (#2343) | Unsigned type-2 bytes (chain 11155111, nonce 5, amount 1000000, fee ceiling 10^16), keccak256 payload and candidate digest. |
 | `evm-refusals.txt` | O02.07 | Digest-only input and each changed field, refused before any claim. |
 | `quorum-trace.txt` | O02.09 (#2345) | 3-of-4 executor key: ABC, ABD, ACD, BCD sign and recover the executor address with `k256`; singletons and pairs are refused; a claim failure emits no share. |
-| `recovery-boundaries.txt` | O02.10 (#2346) | Crash after claim, after shares, after signature and after delivery; two reopens each; ledger sequences and the single recorded signature. |
+| `recovery-boundaries.txt` | O02.10 (#2346) | Crash after claim, after shares, after signature and after delivery; two reopens each; ledger sequences, the single signature the completing validator recorded, and which validator answered a reopen from its ledger. |
+| `round-rechecks.txt` | O02.09 review | Each per-round check: a bad sender, session, key or epoch is refused and the session stays open; a revoked authority, advanced revision, revoked or settled grant, rotated epoch, settled reservation, reached expiry, changed binding or missing record aborts the session with no write. |
 
 The ledger side of O02.08 (#2344) lives in
 `crates/one-time-state-ledger/tests/o02_bound_claims.rs`, with the v1 log

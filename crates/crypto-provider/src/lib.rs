@@ -270,7 +270,11 @@ pub trait OneTimeStateLedger: Send + Sync {
     /// * a different operation at an already claimed slot:
     ///   [`ErrorCode::ResourceConflict`];
     /// * an already claimed operation at any other slot, on any chain:
-    ///   [`ErrorCode::ResourceConflict`].
+    ///   [`ErrorCode::ResourceConflict`];
+    /// * a slot bound to a candidate digest by [`Self::claim_bound_nonce`],
+    ///   even for the same operation: [`ErrorCode::ResourceConflict`]. This
+    ///   claim carries no digest; claim such a slot with
+    ///   [`Self::claim_bound_nonce`] and the same digest (decision D96).
     ///
     /// On an error the caller aborts without releasing a share.
     ///
