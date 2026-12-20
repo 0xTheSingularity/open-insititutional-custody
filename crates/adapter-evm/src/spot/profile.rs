@@ -13,6 +13,7 @@
 //! transfer path ([`crate::EvmAdapter`]) is available, so installing this
 //! code or supplying a candidate grants no new authority.
 
+use super::routers::RouterFamily;
 use crate::address::Address;
 use oic_domain_types::{Bytes, Hash32, NetworkId, OicError, OicResult};
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,8 @@ pub enum SpotActionKind {
     OpPortalDeposit,
     /// The zero-value self-call that only consumes a Base nonce (O03.10).
     NonceBurnNoop,
+    /// Aerodrome `swapExactTokensForTokens` on Base (D47).
+    AerodromeExactTokensForTokens,
 }
 
 /// Where a profile's venue lives. Each network gets its own deployment
@@ -47,6 +50,9 @@ pub enum VenueDeployment {
     UniswapV2 { router: Bytes, factory: Bytes, pair_init_code_hash: Hash32, fee_bps: u32 },
     /// Circle CCTP v2: TokenMessengerV2 and the token it burns.
     CctpV2 { token_messenger: Bytes, burn_token: Bytes },
+    /// Aerodrome on Base: router, pool factory, the pool implementation the
+    /// factory clones, and whether the route uses the stable pool.
+    Aerodrome { router: Bytes, factory: Bytes, pool_implementation: Bytes, stable: bool },
     /// OP Stack: the L1 portal and the L2 chain id it deposits into.
     OpPortal { portal: Bytes, l2_chain_id: u64 },
     /// No venue (nonce burn).
@@ -74,6 +80,9 @@ pub struct SpotProfile {
     pub funded_contract_code_hash: Hash32,
     /// Venue deployment on this network.
     pub venue: VenueDeployment,
+    /// The ABI the venue's router speaks (D47); `None` for profiles that
+    /// do not swap.
+    pub router_family: Option<RouterFamily>,
     /// Permitted action kinds.
     pub actions: Vec<SpotActionKind>,
     /// Largest gas limit the outer transaction may carry.
@@ -192,7 +201,8 @@ pub fn select_profile<'a>(enrolled: &'a [SpotProfile], reserved: Option<&SpotPro
     Ok(profile)
 }
 
-/// Choices that wait on Naman, coded as their recommended defaults. Every
+/// Naman's rulings (D14, D63, D73-D75), on by default. Each non-default
+/// setting is a rejected path kept only so its tests keep running. Every
 /// verifier takes one; [`SpotPolicy::default`] is the reviewed setting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpotPolicy {

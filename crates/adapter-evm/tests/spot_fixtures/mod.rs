@@ -59,6 +59,17 @@ pub const PANCAKE_V3_POOL_DEPLOYER: &str = "0x41ff9AA7e16B8B1a8a8dc4f0eFacd93D02
 /// The known USDT/WBNB 0.05% PancakeSwap V3 pool.
 pub const PANCAKE_V3_USDT_WBNB_500: &str = "0x36696169C63e42cd08ce11f5deeBbCeBae652050";
 
+/// Uniswap v3 SwapRouter (the original, with a deadline in its structs).
+pub const ETH_SWAP_ROUTER_V1: &str = "0xE592427A0AEce92De3Edee1F18E0157C05861564";
+/// Uniswap Universal Router on Ethereum.
+pub const ETH_UNIVERSAL_ROUTER: &str = "0x66a9893cC07D91D95644AEDD05D03f95e1dBA8Af";
+/// Aerodrome router, pool factory and pool implementation on Base.
+pub const AERODROME_ROUTER: &str = "0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43";
+pub const AERODROME_FACTORY: &str = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da";
+pub const AERODROME_POOL_IMPL: &str = "0xA4e46b4f701c62e14DF11B48dCe76A7d793CD6d7";
+/// The known Aerodrome USDC/WETH volatile pool on Base.
+pub const AERODROME_USDC_WETH_VOLATILE: &str = "0xcDAC0d6c6C59727a65F871236188350531885C43";
+
 pub const UNISWAP_V3_POOL_INIT_CODE_HASH: &str = "e34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54";
 pub const PANCAKE_V2_PAIR_INIT_CODE_HASH: &str = "00fb7f630766e6a796048ea87d01acd3068e8ff67d078148a3fa3f4a84f69bd5";
 pub const PANCAKE_V3_POOL_INIT_CODE_HASH: &str = "6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2";
@@ -202,6 +213,11 @@ pub fn spot_profile(net: Net, action: SpotActionKind) -> SpotProfile {
         funded_contract: Bytes(net.funded().to_vec()),
         funded_contract_code_hash: Hash32(oic_adapter_evm::code_hash(FUNDED_CODE)),
         venue: venue(net, action),
+        router_family: match venue(net, action) {
+            VenueDeployment::UniswapV3 { .. } => Some(oic_adapter_evm::spot::routers::RouterFamily::SwapRouter02),
+            VenueDeployment::UniswapV2 { .. } => Some(oic_adapter_evm::spot::routers::RouterFamily::UniswapV2Router02),
+            _ => None,
+        },
         actions: vec![action],
         max_gas_limit: 500_000,
         enabled: true,
@@ -274,7 +290,7 @@ pub fn evidence(net: Net) -> EvidenceBundle {
         let a: Address = e.contract.as_slice().try_into().unwrap();
         put(&mut items, token_decimals_key(&a), vec![e.decimals]);
     }
-    for pool in [ETH_USDC_WETH_500, BASE_USDC_WETH_500, PANCAKE_WBNB_USDT, PANCAKE_V3_USDT_WBNB_500] {
+    for pool in [ETH_USDC_WETH_500, BASE_USDC_WETH_500, PANCAKE_WBNB_USDT, PANCAKE_V3_USDT_WBNB_500, AERODROME_USDC_WETH_VOLATILE] {
         put(&mut items, code_key(&addr(pool)), oic_adapter_evm::code_hash(POOL_CODE));
     }
     if net == Net::Base {

@@ -110,6 +110,11 @@ pub enum Tok {
     Words(Vec<[u8; 32]>),
     /// Dynamic array of dynamic tuples.
     Tuples(Vec<Vec<Tok>>),
+    /// A tuple: inline in the head when every member is static, otherwise
+    /// behind an offset.
+    Tuple(Vec<Tok>),
+    /// Dynamic array of any element type (`T[]`).
+    Array(Vec<Tok>),
 }
 
 /// Canonical ABI encoder over [`Tok`]s.
@@ -124,20 +129,35 @@ impl Enc {
     }
 
     fn is_dynamic(t: &Tok) -> bool {
-        !matches!(t, Tok::Word(_))
+        match t {
+            Tok::Word(_) => false,
+            Tok::Tuple(inner) => inner.iter().any(Self::is_dynamic),
+            _ => true,
+        }
+    }
+
+    fn head_size(t: &Tok) -> usize {
+        match t {
+            Tok::Tuple(inner) if !Self::is_dynamic(t) => inner.iter().map(Self::head_size).sum(),
+            _ => 32,
+        }
     }
 
     /// Head/tail encoding of a tuple.
     pub fn tuple(tokens: &[Tok]) -> Vec<u8> {
-        let head_len = 32 * tokens.len();
+        let head_len: usize = tokens.iter().map(Self::head_size).sum();
         let mut head = Vec::with_capacity(head_len);
         let mut tail = Vec::new();
         for t in tokens {
             if Self::is_dynamic(t) {
                 head.extend(word_u128((head_len + tail.len()) as u128));
                 tail.extend(Self::dynamic(t));
-            } else if let Tok::Word(w) = t {
-                head.extend(w);
+            } else {
+                match t {
+                    Tok::Word(w) => head.extend(w),
+                    Tok::Tuple(inner) => head.extend(Self::tuple(inner)),
+                    _ => unreachable!("static tokens are words or static tuples"),
+                }
             }
         }
         head.extend(tail);
@@ -167,6 +187,12 @@ impl Enc {
                     off += e.len();
                 }
                 encoded.iter().for_each(|e| out.extend(e));
+                out
+            }
+            Tok::Tuple(inner) => Self::tuple(inner),
+            Tok::Array(items) => {
+                let mut out = word_u128(items.len() as u128).to_vec();
+                out.extend(Self::tuple(items));
                 out
             }
         }
