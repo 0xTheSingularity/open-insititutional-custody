@@ -1,10 +1,12 @@
 //! O03.05-O03.07 (0xTheSingularity/uvm#2451, #2452, #2453) under K02's
-//! `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `a9eff9757`),
+//! `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `4a5332209`),
 //! the default `K02Abi`: `executeSwap` on venue kinds 0 to 3, `executeBurn`
-//! and `executeDeposit` (D47, D75).
+//! and `executeDeposit` (D47, D75), each under the owner-signed
+//! `ExecutorOrder` (D97).
 //!
 //! The mandate encoding is checked against K02's own `cast`-generated
-//! vector, which shares no code with this adapter. Every other expected
+//! vector, and the order against K02's copy of OIC's eth-account order
+//! vector; neither shares code with this adapter. Every other expected
 //! value is written out here from the fixture figures, not taken from the
 //! encoder.
 //!
@@ -166,9 +168,11 @@ fn order_account_swaps_pass_on_ethereum_base_and_bnb() {
         assert_eq!((a, min_amount_out, f), (amount_in, floor, fee), "{net:?}");
         assert_eq!(mandate_digest, s.swap.as_ref().unwrap().mandate.digest());
         let data = encode_execute_swap(s.swap.as_ref().unwrap());
-        assert_eq!(data[..4], [0x16, 0x66, 0x93, 0xd4]);
-        // 4 + 25 head words + signature (32 + 96) + venue call (32 + 256).
-        assert_eq!(data.len(), 4 + 25 * 32 + 128 + 288);
+        assert_eq!(data[..4], [0x38, 0x94, 0x04, 0xb2]);
+        // 4 + 26 head words + order (8 head words, operation 32 + 32,
+        // grantId 32 + 32, one action 32 + 128) + signature (32 + 96) +
+        // venue call (32 + 256).
+        assert_eq!(data.len(), 4 + 26 * 32 + (8 * 32 + 64 + 64 + 160) + 128 + 288);
         assert_eq!(&decode_execute_swap(&data).unwrap(), s.swap.as_ref().unwrap());
     }
 }
@@ -224,14 +228,17 @@ fn each_mandate_field_must_match_the_reservation() {
         assert!(unsigned.verify().is_err(), "{what} unsigned");
     }
 
+    // D97: the signed order still names the old mandate digest (K02 MandateMismatch).
     let mut unsigned = base.clone();
     unsigned.mandate().max_in -= 1;
-    assert_eq!(code(&unsigned, "edited after signing"), ErrorCode::InvalidSignature);
+    let e = unsigned.verify().expect_err("edited after signing");
+    assert_eq!(e.code, ErrorCode::UnverifiableTransaction);
+    assert!(e.detail.contains("MandateMismatch"), "{}", e.detail);
 
     let mut other_key = base.clone();
-    let digest = other_key.mandate().digest();
-    other_key.swap.as_mut().unwrap().signature = signature_bytes(&sign(&executor_sk(Net::Ethereum), &digest));
-    assert_eq!(code(&other_key, "signed by the executor"), ErrorCode::InvalidSignature);
+    let order = other_key.executor_order().clone();
+    *other_key.order_signature() = sign_order(&executor_sk(Net::Ethereum), &order);
+    assert_eq!(code(&other_key, "order signed by the executor"), ErrorCode::InvalidSignature);
 }
 
 #[test]
@@ -387,7 +394,8 @@ fn appended_account_calldata_is_refused() {
 }
 
 /// The Foundry project re-encodes this calldata with solc's ABI encoder and
-/// recovers its signer (`contracts/test/OrderAccountCalldata.t.sol`).
+/// recovers the order's signer (`contracts/test/OrderAccountCalldata.t.sol`);
+/// `scripts/o03-k02-order-account-check.sh` runs it through K02's account.
 #[test]
 fn the_foundry_calldata_vector_matches_the_encoder() {
     let s = order_account_scenario(Net::Ethereum);
@@ -395,21 +403,62 @@ fn the_foundry_calldata_vector_matches_the_encoder() {
     let m = &call.mandate;
     let hx = |b: &[u8]| format!("0x{}", hex::encode(b));
     let vector = serde_json::json!({
-        "note": "O03 executeSwap calldata for the Ethereum OrderAccount fixture (0xTheSingularity/uvm#2451). Synthetic; desk key keccak256(\"k02-desk\"). Regenerate: O03_WRITE_VECTORS=1 cargo test --locked -p oic-adapter-evm --test spot_order_account",
+        "note": "O03 executeSwap calldata for the Ethereum OrderAccount fixture (0xTheSingularity/uvm#2451). Synthetic; owner key keccak256(\"k02-desk\") signs the ExecutorOrder (D97, K02 4a5332209). Regenerate: O03_WRITE_VECTORS=1 cargo test --locked -p oic-adapter-evm --test spot_order_account",
         "chainId": m.network,
         "account": hx(&m.account),
         "owner": hx(&desk()),
         "digest": hx(&m.digest()),
+        "orderDigest": hx(&call.order.digest()),
         "floor": m.output_floor().unwrap().to_string(),
         "calldata": hx(&encode_execute_swap(call)),
     });
-    let text = serde_json::to_string_pretty(&vector).unwrap() + "\n";
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/test/vectors/o03_order_account_execute_swap.json");
+    check_vector("o03_order_account_execute_swap.json", &vector);
+
+    // executeBurn: the adapter's Base burn fixture, which verify_spot_action passes.
+    let b = order_account_burn_scenario();
+    let burn = b.burn.as_ref().unwrap();
+    check_vector(
+        "o03_order_account_execute_burn.json",
+        &serde_json::json!({
+            "note": "O03 executeBurn calldata for the Base OrderAccount burn fixture (0xTheSingularity/uvm#2454). Synthetic; owner key keccak256(\"k02-desk\") signs the ExecutorOrder (D97, K02 4a5332209). Regenerate: O03_WRITE_VECTORS=1 cargo test --locked -p oic-adapter-evm --test spot_order_account",
+            "chainId": burn.mandate.network,
+            "account": hx(&burn.mandate.account),
+            "owner": hx(&desk()),
+            "digest": hx(&burn.mandate.digest()),
+            "orderDigest": hx(&burn.order.digest()),
+            "calldata": hx(&encode_execute_burn(burn)),
+        }),
+    );
+
+    // executeDeposit: K02's own deposit mandate from its cast vector, wrapped in the fixture order.
+    let (kv, _) = k02_vector();
+    let (dm, data) = vector_deposit(&kv);
+    let order = k02_order(dm.digest());
+    let dep = ExecuteDeposit { signature: sign_order(&desk_sk(), &order), order, mandate: dm.clone(), data };
+    check_vector(
+        "o03_order_account_execute_deposit.json",
+        &serde_json::json!({
+            "note": "O03 executeDeposit calldata over K02's vector deposit mandate (0xTheSingularity/uvm#2456). Synthetic; owner key keccak256(\"k02-desk\") signs the ExecutorOrder (D97, K02 4a5332209). Regenerate: O03_WRITE_VECTORS=1 cargo test --locked -p oic-adapter-evm --test spot_order_account",
+            "chainId": dm.network,
+            "account": hx(&dm.account),
+            "owner": hx(&desk()),
+            "digest": hx(&dm.digest()),
+            "orderDigest": hx(&dep.order.digest()),
+            "calldata": hx(&encode_execute_deposit(&dep)),
+        }),
+    );
+}
+
+/// Write `contracts/test/vectors/<name>` under `O03_WRITE_VECTORS`, then
+/// require the file to equal `vector`.
+fn check_vector(name: &str, vector: &serde_json::Value) {
+    let text = serde_json::to_string_pretty(vector).unwrap() + "\n";
+    let path = format!("{}/../../contracts/test/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
     if std::env::var_os("O03_WRITE_VECTORS").is_some() {
-        std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
-        std::fs::write(path, &text).unwrap();
+        std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
     }
-    assert_eq!(std::fs::read_to_string(path).expect("vector file; see tests/vectors/README.md"), text);
+    assert_eq!(std::fs::read_to_string(&path).expect("vector file; see tests/vectors/README.md"), text, "{name}");
 }
 
 // ---------------------------------------------------------------- K02 a9eff9757 vectors
@@ -482,14 +531,16 @@ fn k02_burn_and_deposit_mandates_match_the_vector() {
     assert_eq!(deposit_call(&d, &data), hexv(&v["calls"]["depositTransaction"]));
 
     // The three outer calls round-trip and expose one header shape.
-    let burn = ExecuteBurn { mandate: b.clone(), signature: hexv(&bv["signature"]) };
+    let order = k02_order(b.digest());
+    let burn = ExecuteBurn { signature: sign_order(&desk_sk(), &order), order, mandate: b.clone() };
     let enc = encode_execute_burn(&burn);
-    assert_eq!(enc[..4], [0xbe, 0x74, 0x66, 0xa9]);
+    assert_eq!(enc[..4], [0x43, 0x84, 0x20, 0xc0]);
     assert_eq!(decode_execute_burn(&enc).unwrap(), burn);
     assert_eq!(decode_header(&enc).unwrap(), b.header());
-    let dep = ExecuteDeposit { mandate: d.clone(), signature: hexv(&dv["signature"]), data };
+    let order = k02_order(d.digest());
+    let dep = ExecuteDeposit { signature: sign_order(&desk_sk(), &order), order, mandate: d.clone(), data };
     let enc = encode_execute_deposit(&dep);
-    assert_eq!(enc[..4], [0xde, 0xa3, 0xd6, 0xc6]);
+    assert_eq!(enc[..4], [0x2c, 0xf0, 0x0e, 0x62]);
     assert_eq!(decode_execute_deposit(&enc).unwrap(), dep);
     assert!(decode_execute_deposit(&[enc.clone(), vec![0]].concat()).is_err(), "trailing byte");
     assert_eq!(decode_execute_burn(&enc).unwrap_err().code, ErrorCode::UnsupportedCapability, "deposit sent as burn");
@@ -678,9 +729,12 @@ fn k02_burn_verifies_and_refuses_each_change() {
         s.resign();
         assert_eq!(code(&s, what), want, "{what}");
     }
+    // D97: the signed order still names the old burn mandate (K02 MandateMismatch).
     let mut unsigned = base.clone();
     unsigned.burn_mandate().amount -= 1;
-    assert_eq!(code(&unsigned, "edited after signing"), ErrorCode::InvalidSignature);
+    let e = unsigned.verify().expect_err("edited after signing");
+    assert_eq!(e.code, ErrorCode::UnverifiableTransaction);
+    assert!(e.detail.contains("MandateMismatch"), "{}", e.detail);
 
     // The account reverts on a starting allowance to the messenger.
     let mut allowance = base.clone();
@@ -731,7 +785,9 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
         burns: vec![],
         portals: vec![OrderAccountPortalRoute { portal: Bytes(addr(BASE_PORTAL_ON_L1).to_vec()), to: Bytes(Net::Base.funded().to_vec()) }],
     });
-    let refs = DepositRefs { grant_id: GRANT_ID, branch: BRANCH, order_nonce: 9 };
+    let refs = DepositRefs { order_digest: [0; 32], grant_id: GRANT_ID, branch: BRANCH, order_nonce: 9 };
+    // The reservation authorizes the order that names the mandate under test.
+    let refs_for = |m: &DepositMandate| DepositRefs { order_digest: k02_order(m.digest()).digest(), ..refs.clone() };
     let mandate = DepositMandate {
         network: 1,
         account: Net::Ethereum.funded(),
@@ -747,15 +803,16 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
         deadline: DEADLINE,
     };
     let build = |m: &DepositMandate, data: &[u8]| {
-        let sig = signature_bytes(&sign(&desk_sk(), &m.digest()));
-        encode_execute_deposit(&ExecuteDeposit { mandate: m.clone(), signature: sig, data: data.to_vec() })
+        let order = k02_order(m.digest());
+        encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&desk_sk(), &order), order, mandate: m.clone(), data: data.to_vec() })
     };
+    let refs = refs_for(&mandate);
     let ok = verify_k02_deposit(&build(&mandate, &payload), &l1, &base_record, &plan, &refs).unwrap();
     assert_eq!(deposit_call(&ok.mandate, &ok.data)[..4], [0xe9, 0xe0, 0x5c, 0x42]);
     // The Base account admits exactly this alias (D76).
     assert_eq!(effective_base_caller(&plan).unwrap(), apply_l1_to_l2_alias(&Net::Ethereum.funded()));
 
-    let check = |m: &DepositMandate, data: &[u8], what: &str| verify_k02_deposit(&build(m, data), &l1, &base_record, &plan, &refs).expect_err(what).code;
+    let check = |m: &DepositMandate, data: &[u8], what: &str| verify_k02_deposit(&build(m, data), &l1, &base_record, &plan, &refs_for(m)).expect_err(what).code;
     assert_eq!(check(&DepositMandate { value: 1, ..mandate.clone() }, &payload, "value"), ErrorCode::UnverifiableTransaction);
     assert_eq!(check(&DepositMandate { to: [0x0b; 20], ..mandate.clone() }, &payload, "target"), ErrorCode::UnverifiableTransaction);
     assert_eq!(check(&DepositMandate { gas_limit: 300_001, ..mandate.clone() }, &payload, "gas"), ErrorCode::UnverifiableTransaction);
@@ -765,7 +822,7 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
     let mut other = payload.clone();
     *other.last_mut().unwrap() ^= 1;
     let other_hash = DepositMandate { data_hash: oic_adapter_evm::address::keccak256(&other), ..mandate.clone() };
-    assert!(verify_k02_deposit(&build(&other_hash, &other), &l1, &base_record, &plan, &refs).is_err(), "other payload");
+    assert!(verify_k02_deposit(&build(&other_hash, &other), &l1, &base_record, &plan, &refs_for(&other_hash)).is_err(), "other payload");
     // A Base account that does not admit the alias would revert the deposit.
     let no_alias = OrderAccountDeployment { l1_counterpart: None, ..base_record.clone() };
     assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1, &no_alias, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
@@ -773,10 +830,15 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
     let mut l1_none = l1.clone();
     l1_none.order_account.as_mut().unwrap().portals.clear();
     assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1_none, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
-    // Signed by the executor instead of the desk.
-    let sig = signature_bytes(&sign(&executor_sk(Net::Ethereum), &mandate.digest()));
-    let bad = encode_execute_deposit(&ExecuteDeposit { mandate: mandate.clone(), signature: sig, data: payload.clone() });
+    // The order signed by the executor instead of the owner.
+    let order = k02_order(mandate.digest());
+    let bad = encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&executor_sk(Net::Ethereum), &order), order, mandate: mandate.clone(), data: payload.clone() });
     assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::InvalidSignature);
+    // An owner-signed order that is not the one the reservation authorizes.
+    let mut stray = k02_order(mandate.digest());
+    stray.action_expiry_height += 1;
+    let bad = encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&desk_sk(), &stray), order: stray, mandate: mandate.clone(), data: payload.clone() });
+    assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::UnverifiableTransaction);
 }
 
 /// K02 `fcda29af9`: a kind-3 mandate's fee is the stable flag. The vector's
@@ -811,16 +873,17 @@ fn aerodrome_mandate_block_and_fee_above_one() {
     check_aerodrome_fee(&m).unwrap();
 }
 
-/// K02 07d7634fc reverts `NonCanonicalCalldata()` on all three entry points
+/// K02 07d7634fc (kept at 4a5332209) reverts `NonCanonicalCalldata()` on all three entry points
 /// unless the calldata is the canonical encoding; the adapter refuses the
 /// same inputs before signing.
 #[test]
 fn non_canonical_outer_calldata_is_refused_for_all_three_calls() {
     let (v, _) = k02_vector();
     let swap = encode_execute_swap(order_account_scenario(Net::Ethereum).swap.as_ref().unwrap());
-    let burn = encode_execute_burn(&ExecuteBurn { mandate: vector_burn(&v), signature: hexv(&v["burn"]["signature"]) });
-    let (dm, data) = vector_deposit(&v);
-    let deposit = encode_execute_deposit(&ExecuteDeposit { mandate: dm, signature: hexv(&v["deposit"]["signature"]), data });
+    let (bm, (dm, data)) = (vector_burn(&v), vector_deposit(&v));
+    let (bo, dor) = (k02_order(bm.digest()), k02_order(dm.digest()));
+    let burn = encode_execute_burn(&ExecuteBurn { signature: sign_order(&desk_sk(), &bo), order: bo, mandate: bm });
+    let deposit = encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&desk_sk(), &dor), order: dor, mandate: dm, data });
     type Decode = fn(&[u8]) -> bool;
     let cases: [(&str, Vec<u8>, Decode); 3] = [
         ("executeSwap", swap, |d| decode_execute_swap(d).is_ok()),
@@ -836,11 +899,14 @@ fn non_canonical_outer_calldata_is_refused_for_all_three_calls() {
         let mut dirty = good.clone();
         *dirty.last_mut().unwrap() = 1;
         assert!(!ok(&dirty) && decode_header(&dirty).is_err(), "{what} dirty padding");
-        // A non-standard offset for the signature (head word after the mandate).
-        let sig_off_word = 4 + 32 * match what { "executeSwap" => 22, "executeBurn" => 15, _ => 12 };
-        let mut offset = good.clone();
-        offset[sig_off_word + 31] = offset[sig_off_word + 31].wrapping_add(32);
-        assert!(!ok(&offset), "{what} shifted offset");
+        // A non-standard offset for the signature (head word after the
+        // order offset and the inline mandate), and for the order (word 0).
+        let sig_off_word = 4 + 32 * (1 + match what { "executeSwap" => 22, "executeBurn" => 15, _ => 12 });
+        for word in [sig_off_word, 4] {
+            let mut offset = good.clone();
+            offset[word + 31] = offset[word + 31].wrapping_add(32);
+            assert!(!ok(&offset), "{what} shifted offset at byte {word}");
+        }
     }
     // End to end: the swap scenario's outer transaction with a trailing byte.
     let s = order_account_scenario(Net::Ethereum);
@@ -849,4 +915,160 @@ fn non_canonical_outer_calldata_is_refused_for_all_three_calls() {
     let bytes = oic_adapter_evm::tx::EvmTx::Type2(tx).encode_unsigned();
     let e = oic_adapter_evm::spot::verify_spot_action(&bytes, &s.chain, &s.enrolled, &s.key, &s.manifest, &s.order, &s.evidence, &s.policy).unwrap_err();
     assert_eq!(e.code, ErrorCode::UnverifiableTransaction);
+}
+
+// ---------------------------------------------------------------- K02 4a5332209 ExecutorOrder (D97)
+
+/// The vector's order, parsed field by field.
+fn oic_order_vector() -> (serde_json::Value, ExecutorOrder) {
+    let v: serde_json::Value = serde_json::from_str(include_str!("vectors/k02_oic_executor_order_v0.json")).unwrap();
+    let o = &v["order"];
+    let order = ExecutorOrder {
+        operation: o["operation"].as_str().unwrap().into(),
+        wallet: h(o["wallet"].as_str().unwrap()),
+        wallet_revision: o["walletRevision"].as_u64().unwrap(),
+        mandate: h(o["mandate"].as_str().unwrap()),
+        uih_root: h(o["uihRoot"].as_str().unwrap()),
+        grant_id: o["grantId"].as_str().unwrap().into(),
+        action_expiry_height: o["actionExpiryHeight"].as_u64().unwrap(),
+        actions: o["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| ExecutorAction { role: a["role"].as_u64().unwrap() as u8, executor: h(a["executor"].as_str().unwrap()), payload_digest: h(a["payloadDigest"].as_str().unwrap()), nonce_slot: h(a["nonceSlot"].as_str().unwrap()) })
+            .collect(),
+    };
+    (v, order)
+}
+
+/// `(r, n - s, v flipped)`: the same signer through `ecrecover`, refused by OpenZeppelin.
+fn high_s_twin(sig: &[u8]) -> Vec<u8> {
+    let n = h("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    let mut out = sig.to_vec();
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let d = i16::from(n[i]) - i16::from(sig[32 + i]) - borrow;
+        out[32 + i] = d.rem_euclid(256) as u8;
+        borrow = i16::from(d < 0);
+    }
+    out[64] = if sig[64] == 27 { 28 } else { 27 };
+    out
+}
+
+/// K02 `OrderAccountExecutorOrder.t.sol` checks the same vector on chain:
+/// domain, digest, owner; refuses the high-s twin, a bare `v`, a changed
+/// order. It is OIC's O01 eth-account vector, so the adapter, K02 and
+/// `oic_cosign::release0::ExecutorOrder` agree on one digest.
+#[test]
+fn k02_executor_order_vector_matches_domain_digest_and_owner() {
+    let (v, order) = oic_order_vector();
+    assert_eq!(order_domain_separator(), h(v["domain_separator"].as_str().unwrap()));
+    assert_eq!(order.struct_hash(), h(v["struct_hash"].as_str().unwrap()));
+    assert_eq!(order.digest(), h(v["digest"].as_str().unwrap()));
+    assert_eq!(order.digest(), h("2de48b139b5310f3568b96a90ed229957ae380201a3f026f6ff58196faacd470"), "the digest D97 names");
+    let o01: serde_json::Value = serde_json::from_str(include_str!("../../cosign/tests/fixtures/o01_order_eip712_vector.json")).unwrap();
+    assert_eq!(order.digest(), h(o01["digest"].as_str().unwrap()), "K02's copy is OIC's O01 vector");
+    assert_eq!(order.grant_id, o01["grant_id"].as_str().unwrap());
+
+    let sig = hexv(&v["signature"]);
+    let owner = addr(v["owner"].as_str().unwrap());
+    assert_eq!(recover_order_signer(&order, &sig).unwrap(), owner);
+    assert_eq!(recover_order_signer(&order, &high_s_twin(&sig)).unwrap_err().code, ErrorCode::InvalidSignature);
+    let mut bare_v = sig.clone();
+    bare_v[64] -= 27;
+    assert_eq!(recover_order_signer(&order, &bare_v).unwrap_err().code, ErrorCode::InvalidSignature);
+    // Every field and every action field is in the digest.
+    type OrderEdit = Box<dyn Fn(&mut ExecutorOrder)>;
+    let edits: Vec<OrderEdit> = vec![
+        Box::new(|o| o.operation.push('x')),
+        Box::new(|o| o.wallet[0] ^= 1),
+        Box::new(|o| o.wallet_revision += 1),
+        Box::new(|o| o.mandate[0] ^= 1),
+        Box::new(|o| o.uih_root[0] ^= 1),
+        Box::new(|o| o.grant_id.push('0')),
+        Box::new(|o| o.action_expiry_height += 1),
+        Box::new(|o| o.actions[1].role = 2),
+        Box::new(|o| o.actions[1].executor[0] ^= 1),
+        Box::new(|o| o.actions[1].payload_digest[0] ^= 1),
+        Box::new(|o| o.actions[1].nonce_slot[0] ^= 1),
+        Box::new(|o| o.actions.swap(0, 2)),
+        Box::new(|o| {
+            o.actions.pop();
+        }),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut changed = order.clone();
+        edit(&mut changed);
+        assert_ne!(recover_order_signer(&changed, &sig).ok(), Some(owner), "edit {i}");
+    }
+
+    // The vector's three-action order inside executeSwap round-trips canonically.
+    let mut call = order_account_scenario(Net::Ethereum).swap.unwrap();
+    (call.order, call.signature) = (order.clone(), sig.clone());
+    let enc = encode_execute_swap(&call);
+    assert_eq!(enc[..4], [0x38, 0x94, 0x04, 0xb2]);
+    assert_eq!(decode_execute_swap(&enc).unwrap(), call);
+}
+
+#[test]
+fn orders_with_more_actions_than_the_bound_are_refused() {
+    let mut call = order_account_scenario(Net::Ethereum).swap.unwrap();
+    let action = call.order.actions[0].clone();
+    call.order.actions = vec![action; oic_adapter_evm::spot::abi::MAX_ARRAY + 1];
+    assert_eq!(decode_execute_swap(&encode_execute_swap(&call)).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+}
+
+/// D97 on both swap and burn: the owner signs the order, the order names
+/// the executed mandate, and the order is the one the reservation
+/// authorizes. Each refusal is decided before any nonce claim.
+#[test]
+fn the_order_must_be_owner_signed_name_the_mandate_and_be_reserved() {
+    for base in [order_account_scenario(Net::Ethereum), order_account_burn_scenario()] {
+        base.verify().unwrap();
+        let what = if base.swap.is_some() { "swap" } else { "burn" };
+
+        // An owner-signed, reserved order that names another mandate.
+        let mut other = base.clone();
+        let mut o = other.executor_order().clone();
+        o.mandate[0] ^= 1;
+        o.actions[0].payload_digest = o.mandate;
+        *other.order_signature() = sign_order(&desk_sk(), &o);
+        other.oa_terms().order_digest = o.digest();
+        *other.executor_order() = o;
+        let e = other.verify().expect_err(what);
+        assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what}");
+        assert!(e.detail.contains("MandateMismatch"), "{what}: {}", e.detail);
+
+        // An owner-signed order naming the right mandate that the reservation does not authorize.
+        let mut stray = base.clone();
+        let mut o = stray.executor_order().clone();
+        o.wallet_revision += 1;
+        *stray.order_signature() = sign_order(&desk_sk(), &o);
+        *stray.executor_order() = o;
+        let e = stray.verify().expect_err(what);
+        assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what}");
+        assert!(e.detail.contains("reserved signed order"), "{what}: {}", e.detail);
+
+        // The order changed after signing, or signed by the executor, or high-s.
+        let mut edited = base.clone();
+        edited.executor_order().action_expiry_height += 1;
+        assert_eq!(code(&edited, what), ErrorCode::InvalidSignature, "{what} edited");
+        let mut by_executor = base.clone();
+        let o = by_executor.executor_order().clone();
+        *by_executor.order_signature() = sign_order(&executor_sk(Net::Ethereum), &o);
+        assert_eq!(code(&by_executor, what), ErrorCode::InvalidSignature, "{what} executor");
+        let mut malleable = base.clone();
+        let twin = high_s_twin(malleable.order_signature());
+        *malleable.order_signature() = twin;
+        assert_eq!(code(&malleable, what), ErrorCode::InvalidSignature, "{what} high s");
+        // Signing the mandate digest directly (pre-D97) no longer authorizes.
+        let mut pre_d97 = base.clone();
+        let digest = match (&pre_d97.swap, &pre_d97.burn) {
+            (Some(c), _) => c.mandate.digest(),
+            (_, Some(c)) => c.mandate.digest(),
+            _ => unreachable!(),
+        };
+        *pre_d97.order_signature() = signature_bytes(&sign(&desk_sk(), &digest));
+        assert_eq!(code(&pre_d97, what), ErrorCode::InvalidSignature, "{what} mandate-signed");
+    }
 }

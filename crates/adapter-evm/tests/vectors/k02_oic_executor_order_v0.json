@@ -1,0 +1,37 @@
+{
+  "source": "Copied from 0xTheSingularity/open-insititutional-custody fc420953e crates/cosign/tests/fixtures/o01_order_eip712_vector.json; order fields from crates/cosign/tests/o01_disconnected.rs. Do not edit; regenerate from OIC.",
+  "order": {
+    "operation": "op-o01-eip712",
+    "wallet": "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "walletRevision": 7,
+    "mandate": "0x2222222222222222222222222222222222222222222222222222222222222222",
+    "uihRoot": "0x3333333333333333333333333333333333333333333333333333333333333333",
+    "grantId": "6f30312d6772616e742d73796e7468657469632d6f6e6c79000000000000a001",
+    "actionExpiryHeight": 500,
+    "actions": [
+      {
+        "role": 0,
+        "executor": "0xa0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
+        "payloadDigest": "0xb0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+        "nonceSlot": "0x0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "role": 1,
+        "executor": "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "payloadDigest": "0xb1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+        "nonceSlot": "0x3513961908ac50abcd771759940d793d123254259669322f09048fef03e5cb17"
+      },
+      {
+        "role": 2,
+        "executor": "0xa2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        "payloadDigest": "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+        "nonceSlot": "0xfa555154949d0af6b0f55173a87ed83da3f8fe5a48a67a47c61705d28c3430f9"
+      }
+    ]
+  },
+  "digest": "0x2de48b139b5310f3568b96a90ed229957ae380201a3f026f6ff58196faacd470",
+  "domain_separator": "0x4455d630a13178d5fa8c25bee410833fd4ba514947413224782b0cb679f82464",
+  "struct_hash": "0xe7ae447fefdcb8e61faa3576de8900c5be68b0605787c5f0a99cf9199ea78e2e",
+  "owner": "0xe1fae9b4fab2f5726677ecfa912d96b0b683e6a9",
+  "signature": "0x026dad52cfc375fae9e77e18e38aeba37b1ec36e02619c3a12c642e6617708e065950bb940e4676f6a24b6a8aee660d46dd0aa010b24e81d9bc8ebe3b380835d1c"
+}

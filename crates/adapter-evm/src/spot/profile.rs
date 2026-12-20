@@ -170,7 +170,7 @@ pub struct OrderAccountDeployment {
 pub enum K02Abi {
     /// K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at
     /// `a9eff9757`): `executeSwap` over venue kinds 0 to 3, `executeBurn`
-    /// and `executeDeposit`, each with a desk-signed mandate. The ruled
+    /// and `executeDeposit`, each with an owner-signed `ExecutorOrder` naming its mandate (D97). The ruled
     /// default (D75).
     #[default]
     OrderAccountExecuteSwap,

@@ -23,9 +23,9 @@
 //!      `executeSwap` on venue kinds 0 to 3 (Uniswap and PancakeSwap V3
 //!      SwapRouter, SwapRouter02 and SmartRouter, the Universal Routers
 //!      with `payerIsUser = false`, Aerodrome), or `executeBurn` for the
-//!      CCTP v2 burn. The desk-signed mandate is checked against the
-//!      reservation and the profile's account record, the recovered desk
-//!      owner, the enrolled venue or burn route, and the exact call the
+//!      CCTP v2 burn. The mandate and the owner-signed `ExecutorOrder`
+//!      that names its digest (D97) are checked against the reservation
+//!      and the profile's account record, the recovered owner, the enrolled venue or burn route, and the exact call the
 //!      account makes, from a zero starting allowance (O03.05-O03.08). The
 //!      L1 portal deposit is [`fallback::verify_k02_deposit`] (O03.10);
 //!    * legacy `execute` batch ([`action`]), a rejected path kept for its
@@ -123,13 +123,16 @@ pub struct SpotOrder {
 }
 
 /// What the reservation says about the K02 mandate, beyond [`SpotOrder`].
-/// A burn uses only `grant_id`, `branch` and `order_nonce`.
+/// A burn uses only `order_digest`, `grant_id`, `branch` and `order_nonce`.
 /// The mandate's `entitlement` must equal [`SpotOrder::reservation_id`] (D85),
 /// `maxIn` the reserved input, `minOut` the signed floor and `deadline` the
 /// signed deadline. Amounts are UTH units of the input (fees) or output
 /// (floors) asset; zero is allowed here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrderAccountTerms {
+    /// EIP-712 digest of the owner-signed `ExecutorOrder` the reservation
+    /// authorizes (D97; `oic_cosign::release0::ExecutorOrder::digest`).
+    pub order_digest: [u8; 32],
     /// The grant the mandate was signed under.
     pub grant_id: u64,
     /// The X02 branch.
@@ -191,8 +194,9 @@ pub enum SpotEffect {
 pub struct VerifiedSpot {
     /// Digest of the profile used.
     pub profile_digest: Hash32,
-    /// SHA-256 of the unsigned candidate bytes (O03.02's candidate commitment).
-    pub candidate_commitment: Hash32,
+    /// [`candidate_digest`] of the unsigned candidate bytes, the digest
+    /// O03.02's spot binding compares (D96).
+    pub candidate_digest: Hash32,
     /// The digest the executor signs.
     pub signing_digest: [u8; 32],
     /// Executor nonce spent.
@@ -211,6 +215,22 @@ fn resolve_checked<'m>(manifest: &'m UthManifest, digest: &Hash32, want: &AssetE
         [d] => Err(OicError::scope(format!("token reports {d} decimals; the mapping assumes {}", entry.decimals))),
         _ => Err(OicError::stale_evidence("decimals evidence must be one byte")),
     }
+}
+
+/// Domain of [`candidate_digest`]; equals `oic_cosign::release0::CANDIDATE_DOMAIN`.
+pub const CANDIDATE_DOMAIN: &str = "OIC/R0/CANDIDATE/v1";
+
+/// `SHA256(u32be(len(CANDIDATE_DOMAIN)) || CANDIDATE_DOMAIN || bytes)`:
+/// the release-0 candidate digest (D96), computed here because this crate
+/// does not depend on `oic-cosign`. It equals
+/// `oic_cosign::release0::candidate_digest` for a candidate with these
+/// native unsigned bytes; `oic-cosign`'s `o03_spot_binding` test checks it.
+pub fn candidate_digest(bytes: &[u8]) -> Hash32 {
+    let mut buf = Vec::with_capacity(4 + CANDIDATE_DOMAIN.len() + bytes.len());
+    buf.extend_from_slice(&(CANDIDATE_DOMAIN.len() as u32).to_be_bytes());
+    buf.extend_from_slice(CANDIDATE_DOMAIN.as_bytes());
+    buf.extend_from_slice(bytes);
+    oic_canonical_encoding::sha256(&buf)
 }
 
 /// Verify unsigned spot candidate `bytes` against `order`.
@@ -242,7 +262,7 @@ pub fn verify_spot_action(
     };
     Ok(VerifiedSpot {
         profile_digest: spot.digest()?,
-        candidate_commitment: oic_canonical_encoding::sha256(bytes),
+        candidate_digest: candidate_digest(bytes),
         signing_digest: env.signing_digest,
         nonce: env.tx.nonce,
         worst_case_fee: env.worst_case_fee,
@@ -324,9 +344,21 @@ fn require_field<T: PartialEq + std::fmt::Debug>(got: T, want: T, what: &str) ->
     Ok(())
 }
 
-/// The account's `_authorize` checks the adapter can make: network,
-/// account, grant, deadline, entitlement, branch and order nonce against
-/// the reservation, and the desk owner's signature over `digest`.
+/// The reservation's references for one K02 mandate: the signed order's
+/// digest, grant, branch and order nonce.
+pub(crate) struct MandateRefs {
+    pub order_digest: [u8; 32],
+    pub grant_id: u64,
+    pub branch: [u8; 32],
+    pub order_nonce: u64,
+}
+
+/// The account's `_authorize` and `_verifyOrder` checks the adapter can
+/// make, in the account's order: network, account, grant and deadline
+/// against the reservation; the owner's signature over the order (D97);
+/// the order's `mandate` equal to `mandate_digest` (`MandateMismatch`).
+/// Then, beyond the account, the order must be the one the reservation
+/// authorizes, and entitlement, branch and order nonce must match.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_mandate_authority(
     h: &order_account::MandateHeader,
@@ -335,19 +367,26 @@ pub(crate) fn check_mandate_authority(
     record: &profile::OrderAccountDeployment,
     entitlement: [u8; 32],
     deadline: u64,
-    refs: (u64, [u8; 32], u64),
-    digest: &[u8; 32],
+    refs: MandateRefs,
+    order: &order_account::ExecutorOrder,
+    mandate_digest: &[u8; 32],
     signature: &[u8],
 ) -> OicResult<()> {
-    let (grant_id, branch, order_nonce) = refs;
     require_field(h.network, chain_id, "network")?;
     require_field(h.account, account, "account")?;
-    require_field(h.grant_id, grant_id, "grant id")?;
+    require_field(h.grant_id, refs.grant_id, "grant id")?;
     require_field(h.deadline, deadline, "deadline")?;
     let owner = crate::address::to_address(record.owner.as_slice(), "order account owner")?;
-    if order_account::recover_signer(digest, signature)? != owner {
-        return Err(OicError::invalid_signature("mandate is not signed by the account's enrolled desk owner"));
+    if order_account::recover_order_signer(order, signature)? != owner {
+        return Err(OicError::invalid_signature("order is not signed by the account's enrolled owner"));
     }
+    if order.mandate != *mandate_digest {
+        return Err(OicError::unverifiable(format!("order names mandate 0x{}, not the executed 0x{} (K02 MandateMismatch)", hex::encode(order.mandate), hex::encode(mandate_digest))));
+    }
+    if order.digest() != refs.order_digest {
+        return Err(OicError::unverifiable(format!("order 0x{} is not the reserved signed order 0x{}", hex::encode(order.digest()), hex::encode(refs.order_digest))));
+    }
+    let (branch, order_nonce) = (refs.branch, refs.order_nonce);
     require_field(h.entitlement, entitlement, "entitlement")?;
     require_field(h.branch, branch, "branch")?;
     require_field(h.order_nonce, order_nonce, "order nonce")?;
@@ -389,9 +428,10 @@ fn verify_order_account(
 /// Refuses: a router family K02 does not call or an action that does not
 /// match it (`UnsupportedCapability`); a mandate for another network,
 /// account, grant, deadline, entitlement, branch, order nonce, venue kind,
-/// route, recipient, ceiling or floor (`UnverifiableTransaction`); a
-/// signature that does not recover the enrolled owner
-/// (`InvalidSignature`); a route not in the account's constructor venues
+/// route, recipient, ceiling or floor (`UnverifiableTransaction`); an
+/// order signature that does not recover the enrolled owner
+/// (`InvalidSignature`); an order that names another mandate or is not
+/// the reserved order; a route not in the account's constructor venues
 /// (`ScopeMismatch`) or whose pool is not the derived pool with code; a
 /// venue call other than the one the mandate permits; an outer fee other
 /// than the reserved one; and an outstanding allowance.
@@ -421,7 +461,7 @@ fn verify_order_swap(
     let funded = spot.funded_contract_address()?;
     let call = decode_execute_swap(data)?;
     let m = &call.mandate;
-    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, (terms.grant_id, terms.branch, terms.order_nonce), &m.digest(), &call.signature)?;
+    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, MandateRefs { order_digest: terms.order_digest, grant_id: terms.grant_id, branch: terms.branch, order_nonce: terms.order_nonce }, &call.order, &m.digest(), &call.signature)?;
 
     // Route: the profile's kind and router, the order's pair and tier, a constructor venue, the derived pool.
     require_field(m.venue_kind, kind, "venue kind")?;
@@ -522,7 +562,7 @@ fn verify_order_burn(
     let funded = spot.funded_contract_address()?;
     let call = order_account::decode_execute_burn(data)?;
     let m = &call.mandate;
-    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, (terms.grant_id, terms.branch, terms.order_nonce), &m.digest(), &call.signature)?;
+    check_mandate_authority(&m.header(), spot.chain_id, funded, account, order.reservation_id, order.deadline, MandateRefs { order_digest: terms.order_digest, grant_id: terms.grant_id, branch: terms.branch, order_nonce: terms.order_nonce }, &call.order, &m.digest(), &call.signature)?;
     require_field(m.burn_token, order.input.contract, "burnToken")?;
     require_field(m.amount, amount_in, "amount")?;
     let id = m.route_id();

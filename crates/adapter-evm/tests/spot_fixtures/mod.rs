@@ -13,7 +13,7 @@ use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::spot::action::{encode_approve, encode_k02_action, ExecutorCall, K02Action};
 use oic_adapter_evm::spot::assets::{AssetExpectation, Representation, UthAssetEntry, UthManifest, UTH_MANIFEST_SCHEMA_VERSION};
 use oic_adapter_evm::spot::envelope::{native_balance_key, EnvelopeExpectation};
-use oic_adapter_evm::spot::order_account::{encode_execute_burn, encode_execute_swap, signature_bytes, BurnMandate, ExecuteBurn, ExecuteSwap, Mandate, KIND_SWAP_ROUTER_02};
+use oic_adapter_evm::spot::order_account::{encode_execute_burn, encode_execute_swap, signature_bytes, BurnMandate, ExecuteBurn, ExecuteSwap, ExecutorAction, ExecutorOrder, Mandate, KIND_SWAP_ROUTER_02};
 use oic_adapter_evm::spot::profile::*;
 use oic_adapter_evm::spot::swap::{encode_exact_input_single, encode_swap_exact_tokens_for_tokens, ExactInputSingle, SwapExactTokensForTokens};
 use oic_adapter_evm::spot::*;
@@ -400,13 +400,41 @@ impl Scenario {
         &mut self.swap.as_mut().expect("an OrderAccount scenario").venue_call
     }
 
-    /// Re-sign the mandate with the desk key.
+    /// Wrap the (edited) mandate in a fresh [`k02_order`], sign it with the
+    /// owner key, and reserve that order (D97).
     pub fn resign(&mut self) {
-        if let Some(call) = self.swap.as_mut() {
-            call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+        let digest = match (&self.swap, &self.burn) {
+            (Some(call), _) => call.mandate.digest(),
+            (None, Some(call)) => call.mandate.digest(),
+            (None, None) => return,
+        };
+        let order = k02_order(digest);
+        let signature = sign_order(&desk_sk(), &order);
+        if let Some(terms) = self.order.order_account.as_mut() {
+            terms.order_digest = order.digest();
         }
-        if let Some(call) = self.burn.as_mut() {
-            call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+        if let Some(call) = self.swap.as_mut() {
+            (call.order, call.signature) = (order, signature);
+        } else if let Some(call) = self.burn.as_mut() {
+            (call.order, call.signature) = (order, signature);
+        }
+    }
+
+    /// The order the call carries, for edits; it is not re-signed.
+    pub fn executor_order(&mut self) -> &mut ExecutorOrder {
+        match (self.swap.as_mut(), self.burn.as_mut()) {
+            (Some(call), _) => &mut call.order,
+            (None, Some(call)) => &mut call.order,
+            (None, None) => panic!("an OrderAccount scenario"),
+        }
+    }
+
+    /// The order signature the call carries.
+    pub fn order_signature(&mut self) -> &mut Vec<u8> {
+        match (self.swap.as_mut(), self.burn.as_mut()) {
+            (Some(call), _) => &mut call.signature,
+            (None, Some(call)) => &mut call.signature,
+            (None, None) => panic!("an OrderAccount scenario"),
         }
     }
 
@@ -690,6 +718,7 @@ pub fn order_account_scenario(net: Net) -> Scenario {
         input_units: f.input,
         terms: SpotTerms::Swap { output, min_output_units: f.min_out, recipient: net.funded(), fee_tier: 500, sqrt_price_limit: [0; 32] },
         order_account: Some(OrderAccountTerms {
+            order_digest: [0; 32],
             grant_id: GRANT_ID,
             branch: BRANCH,
             order_nonce: ORDER_NONCE,
@@ -712,11 +741,33 @@ pub fn order_account_scenario(net: Net) -> Scenario {
         action: K02Action { reservation_id: RESERVATION, deadline: DEADLINE, calls: vec![] },
         tx: outer_tx(net, vec![]),
         policy: SpotPolicy::default(),
-        swap: Some(ExecuteSwap { mandate, signature: vec![], fee, venue_call }),
+        swap: Some(ExecuteSwap { order: k02_order([0; 32]), mandate, signature: vec![], fee, venue_call }),
         burn: None,
     };
     s.resign();
     s
+}
+
+/// K02's synthetic order for one action (`OrderAccountFixture._orderWith`
+/// at uvm `4a5332209`): one EVM action whose payload digest is the
+/// mandate digest, `uihRoot` the order id (the reservation).
+pub fn k02_order(mandate: [u8; 32]) -> ExecutorOrder {
+    use oic_adapter_evm::address::keccak256;
+    ExecutorOrder {
+        operation: "op-k02-order-account".into(),
+        wallet: keccak256(b"k02 synthetic wallet"),
+        wallet_revision: 1,
+        mandate,
+        uih_root: RESERVATION,
+        grant_id: "k02-grant-synthetic".into(),
+        action_expiry_height: 1000,
+        actions: vec![ExecutorAction { role: 1, executor: keccak256(b"k02 evm executor"), payload_digest: mandate, nonce_slot: [0; 32] }],
+    }
+}
+
+/// `r || s || v` (v 27 or 28) over the order digest.
+pub fn sign_order(sk: &SigningKey, order: &ExecutorOrder) -> Vec<u8> {
+    signature_bytes(&sign(sk, &order.digest()))
 }
 
 /// Re-pin the scenario's reservation to its (edited) first profile.
@@ -771,6 +822,7 @@ pub fn order_account_burn_scenario() -> Scenario {
     });
     repin(&mut s);
     s.order.order_account = Some(OrderAccountTerms {
+        order_digest: [0; 32],
         grant_id: GRANT_ID,
         branch: BRANCH,
         order_nonce: ORDER_NONCE,
@@ -798,7 +850,7 @@ pub fn order_account_burn_scenario() -> Scenario {
         min_finality_threshold: 1000,
         deadline: DEADLINE,
     };
-    s.burn = Some(ExecuteBurn { mandate, signature: vec![] });
+    s.burn = Some(ExecuteBurn { order: k02_order([0; 32]), mandate, signature: vec![] });
     s.resign();
     s
 }

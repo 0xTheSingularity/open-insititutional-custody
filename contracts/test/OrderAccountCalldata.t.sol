@@ -6,13 +6,14 @@ pragma solidity 0.8.30;
 ///
 /// `test/vectors/o03_order_account_execute_swap.json` is written by
 /// `crates/adapter-evm/tests/spot_order_account.rs` from the Ethereum
-/// OrderAccount fixture. This test decodes it into K02's `Mandate` layout,
-/// re-encodes it with `abi.encodeCall` and requires the same bytes. It then
-/// rebuilds the EIP-712 digest from K02's type string and domain, recovers
-/// the desk owner with `ecrecover`, and repeats the account's
-/// `_checkVenueCall` on the venue call. The struct and interface below copy
-/// uvm `contracts/evm/src/OrderAccount.sol` at `a9eff9757`; K02 owns that
-/// contract. `scripts/o03-k02-order-account-check.sh` runs the same
+/// OrderAccount fixture. This test decodes it into K02's `ExecutorOrder` and
+/// `Mandate` layouts, re-encodes it with `abi.encodeCall` and requires the
+/// same bytes. It then rebuilds the mandate's EIP-712 digest from K02's type
+/// string and domain, requires the order to name it (D97), rebuilds the
+/// order's digest, recovers the owner with `ecrecover`, and repeats the
+/// account's `_checkVenueCall` on the venue call. The structs and interface
+/// below copy uvm `contracts/evm/src/OrderAccount.sol` at `4a5332209`; K02
+/// owns that contract. `scripts/o03-k02-order-account-check.sh` runs the same
 /// calldata through K02's real contract.
 ///
 /// Run: `forge test --root contracts --match-contract OrderAccountCalldata`
@@ -25,6 +26,25 @@ interface VmJson {
     function parseJsonUint(string calldata, string calldata) external pure returns (uint256);
     function parseJsonString(string calldata, string calldata) external pure returns (string memory);
     function parseUint(string calldata) external pure returns (uint256);
+}
+
+/// K02's `ExecutorAction` and `ExecutorOrder` (D97), field for field.
+struct ExecutorAction {
+    uint8 role;
+    bytes32 executor;
+    bytes32 payloadDigest;
+    bytes32 nonceSlot;
+}
+
+struct ExecutorOrder {
+    string operation;
+    bytes32 wallet;
+    uint64 walletRevision;
+    bytes32 mandate;
+    bytes32 uihRoot;
+    string grantId;
+    uint64 actionExpiryHeight;
+    ExecutorAction[] actions;
 }
 
 /// K02's `Mandate`, field for field.
@@ -64,9 +84,13 @@ struct ExactInputSingleParams {
 }
 
 interface IOrderAccount {
-    function executeSwap(Mandate calldata m, bytes calldata signature, uint256 fee, bytes calldata venueCall)
-        external
-        returns (uint256);
+    function executeSwap(
+        ExecutorOrder calldata order,
+        Mandate calldata m,
+        bytes calldata signature,
+        uint256 fee,
+        bytes calldata venueCall
+    ) external returns (uint256);
 }
 
 interface IExactInputSingleRouter {
@@ -80,7 +104,13 @@ contract CalldataDecoder {
         pure
         returns (Mandate memory, bytes memory, uint256, bytes memory)
     {
-        return abi.decode(data[4:], (Mandate, bytes, uint256, bytes));
+        (, Mandate memory m, bytes memory sig, uint256 fee, bytes memory call) =
+            abi.decode(data[4:], (ExecutorOrder, Mandate, bytes, uint256, bytes));
+        return (m, sig, fee, call);
+    }
+
+    function decodeOrder(bytes calldata data) external pure returns (ExecutorOrder memory o) {
+        (o,,,,) = abi.decode(data[4:], (ExecutorOrder, Mandate, bytes, uint256, bytes));
     }
 
     function decodeVenueCall(bytes calldata data) external pure returns (bytes4, ExactInputSingleParams memory) {
@@ -97,6 +127,13 @@ contract OrderAccountCalldataTest {
         "address tokenOut,uint24 fee,address recipient,uint256 maxIn,uint256 maxFee,address feeRecipient,uint256 minOut,"
         "uint256 netMinOut,uint256 maxOutsideCost,uint64 deadline)"
     );
+    bytes32 constant EXECUTOR_ACTION_TYPEHASH =
+        keccak256("ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)");
+    bytes32 constant EXECUTOR_ORDER_TYPEHASH = keccak256(
+        "ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,"
+        "string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)"
+        "ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)"
+    );
     /// The value K02 publishes in `order_account_mandate_v0.json`.
     bytes32 constant K02_TYPEHASH = 0x2f6da7cd81ccc6741675bf59bbd74f2a03920ce0bc9cf1622f8e2dbee19694db;
 
@@ -108,7 +145,7 @@ contract OrderAccountCalldataTest {
     }
 
     function test_selector_and_typehash_are_k02s() public pure {
-        require(IOrderAccount.executeSwap.selector == bytes4(0x166693d4), "executeSwap selector");
+        require(IOrderAccount.executeSwap.selector == bytes4(0x389404b2), "executeSwap selector");
         require(MANDATE_TYPEHASH == K02_TYPEHASH, "mandate typehash");
         require(IExactInputSingleRouter.exactInputSingle.selector == bytes4(0x04e45aaf), "exactInputSingle selector");
     }
@@ -116,11 +153,37 @@ contract OrderAccountCalldataTest {
     function test_solc_reencodes_the_adapter_calldata_byte_for_byte() public view {
         bytes memory data = vm.parseJsonBytes(json, ".calldata");
         (Mandate memory m, bytes memory sig, uint256 fee, bytes memory venueCall) = dec.decodeExecuteSwap(data);
-        bytes memory again = abi.encodeCall(IOrderAccount.executeSwap, (m, sig, fee, venueCall));
+        bytes memory again = abi.encodeCall(IOrderAccount.executeSwap, (dec.decodeOrder(data), m, sig, fee, venueCall));
         require(keccak256(again) == keccak256(data), "solc encoding differs from the adapter's");
     }
 
-    function test_mandate_digest_recovers_the_desk_owner() public view {
+    function _orderDigest(ExecutorOrder memory o) internal pure returns (bytes32) {
+        bytes32[] memory hashes = new bytes32[](o.actions.length);
+        for (uint256 i; i < hashes.length; ++i) {
+            ExecutorAction memory a = o.actions[i];
+            hashes[i] = keccak256(abi.encode(EXECUTOR_ACTION_TYPEHASH, a.role, a.executor, a.payloadDigest, a.nonceSlot));
+        }
+        bytes32 structHash = keccak256(
+            abi.encode(
+                EXECUTOR_ORDER_TYPEHASH,
+                keccak256(bytes(o.operation)),
+                o.wallet,
+                o.walletRevision,
+                o.mandate,
+                o.uihRoot,
+                keccak256(bytes(o.grantId)),
+                o.actionExpiryHeight,
+                keccak256(abi.encodePacked(hashes))
+            )
+        );
+        bytes32 domain = keccak256(
+            abi.encode(keccak256("EIP712Domain(string name,string version)"), keccak256("UVM Executor Order"), keccak256("0-provisional"))
+        );
+        return keccak256(abi.encodePacked(hex"1901", domain, structHash));
+    }
+
+    /// D97: the order names the mandate digest, and the owner signed the order.
+    function test_order_names_the_mandate_and_recovers_the_owner() public view {
         bytes memory data = vm.parseJsonBytes(json, ".calldata");
         (Mandate memory m, bytes memory sig,,) = dec.decodeExecuteSwap(data);
         require(m.network == vm.parseJsonUint(json, ".chainId"), "network");
@@ -136,6 +199,10 @@ contract OrderAccountCalldataTest {
         );
         bytes32 digest = keccak256(abi.encodePacked(hex"1901", domain, keccak256(abi.encode(MANDATE_TYPEHASH, m))));
         require(digest == vm.parseJsonBytes32(json, ".digest"), "digest");
+        ExecutorOrder memory o = dec.decodeOrder(data);
+        require(o.mandate == digest, "order names the executed mandate");
+        digest = _orderDigest(o);
+        require(digest == vm.parseJsonBytes32(json, ".orderDigest"), "order digest");
         require(sig.length == 65, "signature length");
         bytes32 r;
         bytes32 s;
