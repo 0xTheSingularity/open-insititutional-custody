@@ -13,7 +13,10 @@
 //! `--nocapture` to keep them.
 #![allow(dead_code)]
 
-use oic_canonical_encoding::sha256;
+use crate::common::{destination, wallet, Registry, AMOUNT};
+use k256::elliptic_curve::sec1::ToEncodedPoint;
+use oic_adapter_api::{AuthorizationTarget, ChainAdapter, ChainProfile};
+use oic_canonical_encoding::{canonical_bytes, sha256};
 use oic_cosign::executor::*;
 use oic_crypto_provider::*;
 use oic_crypto_provider_cggmp24_secp256k1::{Cggmp24Secp256k1Provider, Primes};
@@ -74,6 +77,15 @@ pub fn network(role: ExecutorRole) -> NetworkId {
 
 pub fn mandate() -> Hash32 {
     sha256(b"o01 synthetic mandate: one order, three actions")
+}
+
+/// The desk that places every test order.
+pub const DESK: &str = "o01-desk";
+
+/// The ticket of the order for `operation`: the operation is the client
+/// order key.
+pub fn ticket(operation: &str) -> OrderTicket {
+    OrderTicket { desk: DESK.into(), client_order_id: operation.into() }
 }
 
 /// The test print of one piece of evidence: sanitized public values only.
@@ -253,7 +265,8 @@ impl Client {
         }
     }
 
-    /// The owner's EIP-712 signature `r || s || v` (v 27 or 28, low s).
+    /// The owner's EIP-712 signature `r || s || v` (v 27 or 28, low s),
+    /// with the ticket of the order's operation.
     pub fn sign(&self, order: &ExecutorOrder) -> OicResult<SignedOrder> {
         if !self.connected.load(Ordering::SeqCst) {
             self.calls_after_disconnect.fetch_add(1, Ordering::SeqCst);
@@ -263,7 +276,11 @@ impl Client {
         let (sig, recid) = self.key.sign_prehash_recoverable(&order.digest()?.0).map_err(|_| OicError::internal("signing failed"))?;
         let mut bytes = sig.to_bytes().to_vec();
         bytes.push(27 + recid.to_byte());
-        Ok(SignedOrder { order: order.clone(), signature: SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) } })
+        Ok(SignedOrder {
+            order: order.clone(),
+            signature: SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) },
+            ticket: ticket(order.operation.as_str()),
+        })
     }
 
     pub fn disconnect(&self) {
@@ -282,12 +299,24 @@ impl Client {
     }
 }
 
-/// The payload of each role for one order.
-pub struct Payloads(pub BTreeMap<ExecutorRole, NativeSigningPayload>);
+/// The payload of each role for one order, and the candidate of each
+/// execution role.
+pub struct Payloads(pub BTreeMap<ExecutorRole, NativeSigningPayload>, pub BTreeMap<ExecutorRole, Native>);
 
 impl Payloads {
     pub fn get(&self, role: ExecutorRole) -> &NativeSigningPayload {
         &self.0[&role]
+    }
+
+    /// What the validators derive the role's payload and slot from.
+    pub fn native(&self, role: ExecutorRole) -> Option<NativeCandidate<'_>> {
+        self.1.get(&role).map(Native::view)
+    }
+
+    /// Replace the role's action with `native`'s candidate.
+    pub fn set(&mut self, role: ExecutorRole, native: Native) {
+        self.0.insert(role, native.payload.clone());
+        self.1.insert(role, native);
     }
 }
 
@@ -308,24 +337,22 @@ pub fn payload(role: ExecutorRole, epoch: u64, message: &[u8]) -> NativeSigningP
     }
 }
 
-/// Synthetic payloads for the three roles: a 120-byte PoP preimage, a
-/// 32-byte EVM digest and a Solana message stand-in.
-pub fn synthetic_payloads(epoch: u64, tag: &str) -> Payloads {
+/// The payloads of one order: a synthetic 120-byte PoP preimage for the
+/// invocation role, and real EVM and Solana adapter candidates whose
+/// amount depends on `tag`, built for the executor keys of `epoch`.
+pub fn test_payloads(epoch: u64, tag: &str) -> Payloads {
     let pop = {
         let mut m = [0u8; 120];
         m[..32].copy_from_slice(&sha256(format!("cap:{tag}").as_bytes()).0);
         m[32..64].copy_from_slice(&sha256(format!("action:{tag}").as_bytes()).0);
         m
     };
-    Payloads(BTreeMap::from([
-        (ExecutorRole::Invocation, payload(ExecutorRole::Invocation, epoch, &pop)),
-        (ExecutorRole::EvmExecution, payload(ExecutorRole::EvmExecution, epoch, &sha256(format!("evm:{tag}").as_bytes()).0)),
-        (ExecutorRole::SolanaExecution, payload(ExecutorRole::SolanaExecution, epoch, format!("solana message {tag}").as_bytes())),
-    ]))
-}
-
-pub fn slot(role: ExecutorRole, nonce: u64) -> Option<NativeNonceSlot> {
-    role.spends_native_nonce().then(|| NativeNonceSlot { network: network(role), account: format!("{}-executor", role_name(role)), nonce })
+    let amount = AMOUNT + u128::from(u16::from_be_bytes(sha256(tag.as_bytes()).0[..2].try_into().unwrap()));
+    let mut out = Payloads(BTreeMap::from([(ExecutorRole::Invocation, payload(ExecutorRole::Invocation, epoch, &pop))]), BTreeMap::new());
+    for role in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution] {
+        out.set(role, Native::build(role, &keys(role, epoch).descriptor, tag, amount));
+    }
+    out
 }
 
 pub fn role_name(role: ExecutorRole) -> &'static str {
@@ -336,20 +363,175 @@ pub fn role_name(role: ExecutorRole) -> &'static str {
     }
 }
 
-/// An order for `payloads` under the bindings of `authorities`.
+/// An order for `payloads` under the bindings of `authorities`; each
+/// execution action declares the slot its candidate spends.
 pub fn order(authorities: &ExecutorAuthorities, payloads: &Payloads, operation: &str) -> ExecutorOrder {
     ExecutorOrder {
         operation: OperationFamilyId::unchecked(operation),
         wallet: root(),
         wallet_revision: WALLET_REVISION,
         mandate: mandate(),
-        uih_root: sha256(b"o01 synthetic UIH root"),
+        uih_root: ticket(operation).order_id(),
         grant_id: GRANT.into(),
         action_expiry_height: ACTION_EXPIRY,
         actions: ExecutorRole::ALL
             .iter()
-            .map(|r| OrderAction { role: *r, executor: authorities.digest(*r), payload_digest: payload_digest(payloads.get(*r)).unwrap(), nonce_slot: slot(*r, 5) })
+            .map(|r| OrderAction {
+                role: *r,
+                executor: authorities.digest(*r),
+                payload_digest: payload_digest(payloads.get(*r)).unwrap(),
+                nonce_slot: payloads.1.get(r).map(|n| n.slot.clone()),
+            })
             .collect(),
+    }
+}
+
+// --- execution candidates ----------------------------------------------------
+
+pub const CHAIN_ID: u64 = 11_155_111;
+pub const EVM_NONCE: u64 = 5;
+pub const FEE_CEILING: u128 = 10u128.pow(16);
+pub const DEST: [u8; 20] = [0xde; 20];
+/// The funded account the executor acts for (K02 owns its enforcement).
+pub const FUNDED: [u8; 20] = [0xf0; 20];
+
+pub fn evm_address(key: &[u8]) -> [u8; 20] {
+    let pk = k256::PublicKey::from_sec1_bytes(key).unwrap();
+    <sha3::Keccak256 as sha3::Digest>::digest(&pk.to_encoded_point(false).as_bytes()[1..])[12..].try_into().unwrap()
+}
+
+pub fn evm_registry(key: &KeyDescriptor, amount: u128) -> Registry {
+    use oic_adapter_evm::evidence::*;
+    use oic_adapter_evm::{network_binding, transfer_call, EvmFeeModel, VERSION_TYPE2};
+    let profile = ChainProfile {
+        evidence_sources: Vec::new(),
+        chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
+        adapter_id: AdapterId::unchecked("evm"),
+        network_id: NetworkId::unchecked(EVM_NETWORK),
+        network_binding: network_binding(CHAIN_ID, [0x25; 32], EvmFeeModel::L1).unwrap(),
+        display_name: "Sepolia".into(),
+        accepted_versions: vec![VERSION_TYPE2.into()],
+        finality_commitment: "finalized".into(),
+        finality_depth: 2,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    };
+    let sender = evm_address(key.public_key.bytes.as_slice());
+    let mut items = BTreeMap::new();
+    items.insert(nonce_key(&sender), Bytes(EVM_NONCE.to_be_bytes().to_vec()));
+    items.insert(KEY_BASE_FEE.to_string(), Bytes(10_000_000_000u128.to_be_bytes().to_vec()));
+    items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
+    items.insert(KEY_CHAIN_ID.to_string(), Bytes(CHAIN_ID.to_be_bytes().to_vec()));
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(vec![0x25; 32]));
+    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
+    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
+    items.insert(allowances_key(&sender), Bytes(canonical_bytes(&inventory).unwrap()));
+    let call = transfer_call(&AssetKind::Native, &DEST, amount).unwrap();
+    let estimate = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
+    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(canonical_bytes(&estimate).unwrap()));
+    Registry {
+        wallet: wallet(&profile, key, sender.to_vec(), format!("0x{}", hex(&sender))),
+        destination: destination(&profile, DEST.to_vec(), format!("0x{}", hex(&DEST))),
+        evidence: crate::common::evidence(&profile, items),
+        asset: Asset {
+            asset_id: AssetId::unchecked("sepolia-eth"),
+            network_id: profile.network_id.clone(),
+            asset: AssetKind::Native,
+            decimals: 18,
+            symbol: "ETH".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        },
+        profile,
+        key: key.clone(),
+    }
+}
+
+pub const NONCE_ACCOUNT: [u8; 32] = [0x70; 32];
+pub const NONCE_VALUE: [u8; 32] = [0xd0; 32];
+pub const BLOCKHASH: [u8; 32] = [0xbb; 32];
+
+pub fn solana_registry(key: &KeyDescriptor) -> Registry {
+    use oic_adapter_solana::address::to_base58;
+    use oic_adapter_solana::evidence::*;
+    let profile = ChainProfile {
+        evidence_sources: Vec::new(),
+        chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
+        adapter_id: AdapterId::unchecked("solana"),
+        network_id: NetworkId::unchecked(SOLANA_NETWORK),
+        network_binding: Bytes(vec![0x6e; 32]),
+        display_name: "Solana devnet".into(),
+        accepted_versions: vec![oic_adapter_solana::VERSION_LEGACY.into(), oic_adapter_solana::VERSION_V0.into(), oic_adapter_solana::FEATURE_DURABLE_NONCE.into()],
+        finality_commitment: "finalized".into(),
+        finality_depth: 32,
+        max_evidence_age_seconds: 120,
+        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
+    };
+    let address = key.public_key.bytes.as_slice().to_vec();
+    let recipient = [0x5a; 32];
+    let mut items = BTreeMap::new();
+    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(vec![0x6e; 32]));
+    items.insert(KEY_RECENT_BLOCKHASH.to_string(), Bytes(BLOCKHASH.to_vec()));
+    items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), Bytes(1_150u64.to_le_bytes().to_vec()));
+    items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), Bytes(5_000u64.to_le_bytes().to_vec()));
+    items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), Bytes(2_039_280u64.to_le_bytes().to_vec()));
+    items.insert(KEY_DURABLE_NONCE_ACCOUNT.to_string(), Bytes(NONCE_ACCOUNT.to_vec()));
+    items.insert(
+        nonce_account_key(&NONCE_ACCOUNT),
+        Bytes(canonical_bytes(&NonceAccountEvidence { authority: Bytes(address.clone()), durable_nonce: Bytes(NONCE_VALUE.to_vec()) }).unwrap()),
+    );
+    Registry {
+        wallet: wallet(&profile, key, address.clone(), to_base58(&address)),
+        destination: destination(&profile, recipient.to_vec(), to_base58(&recipient)),
+        evidence: crate::common::evidence(&profile, items),
+        asset: Asset {
+            asset_id: AssetId::unchecked("devnet-sol"),
+            network_id: profile.network_id.clone(),
+            asset: AssetKind::Native,
+            decimals: 9,
+            symbol: "SOL".into(),
+            behavior: AssetBehaviorProfile::Standard,
+        },
+        profile,
+        key: key.clone(),
+    }
+}
+
+pub const SOLANA_FEE_CEILING: u128 = 10_000_000;
+
+/// A real adapter candidate for an execution key, with the payload and
+/// native slot the adapter derives from its bytes.
+pub struct Native {
+    pub adapter: Box<dyn ChainAdapter>,
+    pub registry: Registry,
+    pub intent: Intent,
+    pub candidate: Candidate,
+    pub payload: NativeSigningPayload,
+    pub slot: NativeNonceSlot,
+}
+
+impl Native {
+    /// Candidate `cand-1` of `family` sending `amount` from the executor `key`.
+    pub fn build(role: ExecutorRole, key: &KeyDescriptor, family: &str, amount: u128) -> Native {
+        let (adapter, registry, fee): (Box<dyn ChainAdapter>, Registry, u128) = match role {
+            ExecutorRole::EvmExecution => (Box::new(oic_adapter_evm::EvmAdapter), evm_registry(key, amount), FEE_CEILING),
+            ExecutorRole::SolanaExecution => (Box::new(oic_adapter_solana::SolanaAdapter), solana_registry(key), SOLANA_FEE_CEILING),
+            ExecutorRole::Invocation => panic!("the invocation role signs no candidate"),
+        };
+        let ctx = registry.build_ctx("cand-1", 1, family, amount, fee);
+        let candidate = adapter.build_candidate(&ctx).unwrap();
+        Native::of(adapter, registry, ctx.intent, candidate)
+    }
+
+    /// Wrap `candidate`; the adapter derives its one payload and its slot.
+    pub fn of(adapter: Box<dyn ChainAdapter>, registry: Registry, intent: Intent, candidate: Candidate) -> Native {
+        let v = adapter.verify_candidate(&candidate, &AuthorizationTarget::Intent(&intent), &registry.ctx()).unwrap();
+        let [payload] = v.signing_payloads.as_slice() else { panic!("one payload") };
+        let slot = NativeNonceSlot::from_resources(&v.claims.resources).unwrap();
+        Native { payload: payload.clone(), slot, adapter, registry, intent, candidate }
+    }
+
+    pub fn view(&self) -> NativeCandidate<'_> {
+        NativeCandidate { adapter: self.adapter.as_ref(), candidate: &self.candidate, target: AuthorizationTarget::Intent(&self.intent), ctx: self.registry.ctx() }
     }
 }
 

@@ -15,18 +15,23 @@
 //!
 //! * [`ExecutorAuthorities`] holds the approved [`ExecutorBinding`] of each
 //!   role: key id, epoch, public key, roster, threshold, wallet and wallet
-//!   revision. Construction refuses a key shared between roles or with a C6,
-//!   consensus or recovery key ([`ProtectedKey`]), a key allowed on more than
-//!   one network, and a roster below [`AuthorityPolicy`].
-//! * [`SignedOrder`] is the user's one signature. It names the mandate, the
-//!   wallet revision, each role's binding digest and each action's payload
-//!   digest. [`Eip712OrderVerifier`] checks its EIP-712 signature (D81);
-//!   F01.02 pins the final typed data.
+//!   revision, and the approved mandate. Construction refuses
+//!   a key shared between roles or with a C6, consensus or recovery key
+//!   ([`ProtectedKey`]), a key allowed on more than one network, and a
+//!   roster below [`AuthorityPolicy`].
+//! * [`SignedOrder`] is the user's one signature and the desk ticket it
+//!   binds. It names the mandate, the UIH root (the ticket's order id,
+//!   D97), the wallet revision, each role's binding digest and each
+//!   action's payload digest. [`Eip712OrderVerifier`] checks its EIP-712
+//!   signature (D81); F01.02 pins the final typed data.
 //! * [`ExecutorValidator`] is one validator. At open it checks membership,
-//!   its own enrollment, the order and the grant, claims the native nonce
-//!   slot, then starts the backend's plain threshold session
-//!   ([`CryptoProvider::start_signing_session`]). Before every later message
-//!   it checks the sender, session, key epoch and grant again.
+//!   its own enrollment, the order and the grant. For an execution role the
+//!   adapter derives the payload and the native nonce slot from the
+//!   candidate's bytes ([`NativeCandidate`]); the order must declare that
+//!   slot. It claims the slot, then starts the backend's plain threshold
+//!   session ([`CryptoProvider::start_signing_session`]). Before every
+//!   later message it checks the sender (the coordinator only on a FROST
+//!   session), the recipient, session, key epoch and grant again.
 //! * [`ExecutorCoordinator`] drives one session over [`ExecutorLink`]s: the
 //!   same checks first, so a refused order claims nothing, then routing,
 //!   aggregation and verification under the binding's public key. It has
@@ -40,6 +45,7 @@
 //! Verify: `cargo test --locked -p oic-cosign --test o01_disconnected`
 //! (and the other `o01_*` tests).
 
+use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
 use oic_canonical_encoding::{canonical_bytes, domain_hash};
 use oic_crypto_provider::*;
 use oic_domain_types::*;
@@ -93,6 +99,12 @@ impl ExecutorRole {
     /// Whether the role's actions spend a native nonce slot.
     pub fn spends_native_nonce(self) -> bool {
         self != ExecutorRole::Invocation
+    }
+
+    /// Whether the role's protocol has a coordinator step ([`FrostRelay`]).
+    /// Only then may a message come from [`COORDINATOR`]; cggmp24 has none.
+    pub fn has_relay(self) -> bool {
+        self.scheme() == SchemeId::Ed25519Pure
     }
 }
 
@@ -256,6 +268,8 @@ pub struct OrderAction {
     /// [`payload_digest`] of the exact payload to sign.
     pub payload_digest: Hash32,
     /// The native replay slot the action spends; `None` for invocation.
+    /// Validators claim the slot the adapter derives from the candidate's
+    /// bytes and refuse an order that declares another.
     pub nonce_slot: Option<NativeNonceSlot>,
 }
 
@@ -268,7 +282,9 @@ pub struct ExecutorOrder {
     pub wallet_revision: u64,
     /// Digest of the mandate the order is under.
     pub mandate: Hash32,
-    /// Root of the user's intent hierarchy (UIH).
+    /// Root of the user's intent hierarchy (UIH). The order is the root,
+    /// so this is the desk ticket's order id ([`OrderTicket::order_id`],
+    /// D97).
     pub uih_root: Hash32,
     /// The grant that lets validators act; checked at open and every round.
     pub grant_id: String,
@@ -418,11 +434,35 @@ pub fn payload_digest(payload: &NativeSigningPayload) -> OicResult<Hash32> {
     domain_hash("oic-cosign/executor-payload/v1", payload)
 }
 
-/// An order and the user's one signature over [`ExecutorOrder::signing_bytes`].
+/// The desk ticket an order belongs to: the desk and its client order key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderTicket {
+    pub desk: String,
+    pub client_order_id: String,
+}
+
+impl OrderTicket {
+    /// The ticket's order id, as the desk and the gateway's ticket binding
+    /// derive it: `SHA-256("gateway-private-ticket-v1\0" ‖ u32le(len) ‖ desk ‖
+    /// u32le(len) ‖ client_order_id)`. The order names it as its UIH root
+    /// (D97); it cannot name the order digest, which hashes the order.
+    pub fn order_id(&self) -> Hash32 {
+        let mut b = b"gateway-private-ticket-v1\0".to_vec();
+        for part in [&self.desk, &self.client_order_id] {
+            b.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            b.extend_from_slice(part.as_bytes());
+        }
+        oic_canonical_encoding::sha256(&b)
+    }
+}
+
+/// An order, the user's one signature over [`ExecutorOrder::signing_bytes`],
+/// and the ticket whose order id the order's UIH root must be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedOrder {
     pub order: ExecutorOrder,
     pub signature: SignatureBytes,
+    pub ticket: OrderTicket,
 }
 
 /// Checks the user's order signature under the enrolled holder key.
@@ -481,10 +521,14 @@ pub enum OrderField {
     Wallet,
     WalletRevision,
     Mandate,
+    /// The order's UIH root is not its ticket's order id (D97).
+    UihRoot,
     /// The order names another binding (an older epoch or roster).
     Executor(ExecutorRole),
     /// The order has no single action for the role, or another payload.
     Action(ExecutorRole),
+    /// The declared slot is not the one the candidate spends, or names
+    /// another network.
     NonceSlot(ExecutorRole),
 }
 
@@ -521,6 +565,9 @@ pub enum ExecutorAbort {
         head: u64,
     },
     GrantSource(OicError),
+    /// The adapter refused the candidate, or a role that spends a native
+    /// nonce came without one.
+    Candidate(OicError),
     /// The ledger already binds the slot or operation elsewhere.
     SlotClaimed(OicError),
     Ledger(OicError),
@@ -590,14 +637,50 @@ fn check_members(binding: &ExecutorBinding, participants: &[ParticipantId]) -> R
     Ok(())
 }
 
+/// The native transaction an execution role signs. The validator derives
+/// the payload and the native nonce slot from its bytes with the adapter
+/// and never takes either from the order or the requester.
+#[derive(Clone)]
+pub struct NativeCandidate<'a> {
+    pub adapter: &'a dyn ChainAdapter,
+    pub candidate: &'a Candidate,
+    /// What the adapter checks the candidate against.
+    pub target: AuthorizationTarget<'a>,
+    pub ctx: VerifyContext<'a>,
+}
+
+impl fmt::Debug for NativeCandidate<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeCandidate").field("candidate", &self.candidate.candidate_id).field("key", &self.ctx.key.key_id).finish_non_exhaustive()
+    }
+}
+
+/// The one payload for the role's key and the slot the adapter derives
+/// from `native`; the payload must be `payload`. Writes nothing.
+fn derive_native(binding: &ExecutorBinding, payload: &NativeSigningPayload, native: &NativeCandidate<'_>) -> Result<NativeNonceSlot, ExecutorAbort> {
+    let role = binding.role;
+    if native.ctx.key.key_id != binding.key.key_id || native.ctx.key.public_key != binding.key.public_key {
+        return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
+    }
+    let verified = native.adapter.verify_candidate(native.candidate, &native.target, &native.ctx).map_err(ExecutorAbort::Candidate)?;
+    match verified.signing_payloads.iter().filter(|p| p.required_key_id == binding.key.key_id).collect::<Vec<_>>().as_slice() {
+        [one] if *one == payload => {}
+        _ => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
+    }
+    NativeNonceSlot::from_resources(&verified.claims.resources).map_err(ExecutorAbort::Candidate)
+}
+
 /// Check the signed order against the approved enrollment and `payload`;
-/// returns the role's action. Writes nothing.
+/// returns the role's action. A role that spends a native nonce needs its
+/// `native` candidate: the adapter derives the payload and the slot from
+/// its bytes, and the order must declare that exact slot. Writes nothing.
 pub fn check_order(
     authorities: &ExecutorAuthorities,
     verifier: &dyn OrderVerifier,
     signed: &SignedOrder,
     role: ExecutorRole,
     payload: &NativeSigningPayload,
+    native: Option<&NativeCandidate<'_>>,
 ) -> Result<OrderAction, ExecutorAbort> {
     let o = &signed.order;
     let bytes = o.signing_bytes().map_err(ExecutorAbort::OrderSignature)?;
@@ -612,6 +695,10 @@ pub fn check_order(
     if o.mandate != authorities.mandate {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Mandate));
     }
+    // D97: per order, the UIH root is the ticket's order id.
+    if o.uih_root != signed.ticket.order_id() {
+        return Err(ExecutorAbort::OrderDiffers(OrderField::UihRoot));
+    }
     let action = match o.actions.iter().filter(|a| a.role == role).collect::<Vec<_>>().as_slice() {
         [one] => (*one).clone(),
         _ => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
@@ -623,9 +710,15 @@ pub fn check_order(
     if payload.required_key_id != binding.key.key_id || payload.scheme_id != role.scheme() || digest != action.payload_digest {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
     }
-    match &action.nonce_slot {
-        Some(slot) if role.spends_native_nonce() && binding.key.networks.first() == Some(&slot.network) => {}
-        None if !role.spends_native_nonce() => {}
+    let derived = match native {
+        Some(n) if role.spends_native_nonce() => Some(derive_native(binding, payload, n)?),
+        Some(_) => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
+        None if role.spends_native_nonce() => return Err(ExecutorAbort::Candidate(OicError::unsupported("an execution role signs only a candidate the adapter verifies"))),
+        None => None,
+    };
+    match (&action.nonce_slot, &derived) {
+        (Some(slot), Some(spent)) if slot == spent && binding.key.networks.first() == Some(&slot.network) => {}
+        (None, None) => {}
         _ => return Err(ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role))),
     }
     Ok(action)
@@ -638,6 +731,8 @@ pub struct ExecutorRequest<'a> {
     pub role: ExecutorRole,
     pub order: &'a SignedOrder,
     pub payload: &'a NativeSigningPayload,
+    /// The candidate of an execution role; `None` for invocation.
+    pub native: Option<NativeCandidate<'a>>,
     /// The selected validators, in session order. No user party.
     pub participants: Vec<ParticipantId>,
 }
@@ -648,6 +743,7 @@ struct OpenSession {
     participants: BTreeSet<ParticipantId>,
     grant_id: String,
     action_expiry: u64,
+    relayed: bool,
 }
 
 /// One validator's side of an executor session.
@@ -703,7 +799,7 @@ impl<'a> ExecutorValidator<'a> {
         if !self.is_current(role) {
             return Err(ExecutorAbort::StaleParticipant(self.participant.clone()));
         }
-        let action = check_order(self.authorities, self.orders, request.order, role, request.payload)?;
+        let action = check_order(self.authorities, self.orders, request.order, role, request.payload, request.native.as_ref())?;
         let order = &request.order.order;
         self.guard.check(self.grants, &order.grant_id, order.action_expiry_height)?;
         if let Some(slot) = &action.nonce_slot {
@@ -724,14 +820,17 @@ impl<'a> ExecutorValidator<'a> {
                 participants: request.participants.iter().cloned().collect(),
                 grant_id: order.grant_id.clone(),
                 action_expiry: order.action_expiry_height,
+                relayed: role.has_relay(),
             },
         );
         self.step(&request.session_id, step)
     }
 
     /// Feed one message. Refuses, and aborts the session, when the message
-    /// names another session, key or epoch, comes from outside the session,
-    /// or the grant is no longer valid. No share leaves after a refusal.
+    /// names another session, key or epoch, comes from outside the session
+    /// (the coordinator counts only on a FROST session), is addressed to
+    /// another party, or the grant is no longer valid. No share leaves
+    /// after a refusal.
     pub fn advance(&self, session_id: &SigningSessionId, message: &PeerMessage) -> Result<ProtocolStep, ExecutorAbort> {
         let checked = {
             let sessions = self.sessions();
@@ -745,8 +844,10 @@ impl<'a> ExecutorValidator<'a> {
                 Err(ExecutorAbort::SessionMismatch { expected: session_id.clone(), got: message.session_id.clone() })
             } else if message.key_id != s.key_id || message.key_epoch != s.key_epoch {
                 Err(ExecutorAbort::WrongEpoch { from: message.from.clone(), key_epoch: message.key_epoch, expected: s.key_epoch })
-            } else if !s.participants.contains(&message.from) && message.from.as_str() != COORDINATOR {
+            } else if !s.participants.contains(&message.from) && !(s.relayed && message.from.as_str() == COORDINATOR) {
                 Err(ExecutorAbort::UnexpectedParticipant(message.from.clone()))
+            } else if let Some(to) = message.to.as_ref().filter(|to| **to != self.participant) {
+                Err(ExecutorAbort::UnexpectedParticipant(to.clone()))
             } else {
                 Ok((s.grant_id.clone(), s.action_expiry))
             }
@@ -913,7 +1014,8 @@ impl<'a> ExecutorCoordinator<'a> {
         ExecutorCoordinator { authorities, orders, grants, guard: GrantGuard::default() }
     }
 
-    /// Sign `payload` for `role` with exactly the validators in `links`.
+    /// Sign `payload` for `role` with exactly the validators in `links`;
+    /// `native` is the candidate of an execution role ([`check_order`]).
     ///
     /// Before contacting any validator: distinct roster members at or above
     /// the threshold, the order, the grant, and every validator's
@@ -923,13 +1025,14 @@ impl<'a> ExecutorCoordinator<'a> {
     /// must verify under the binding's public key. Any failure aborts every
     /// opened session; nonce claims stay.
     // A failure is the rare path and callers match on it by value.
-    #[allow(clippy::result_large_err)]
+    #[allow(clippy::result_large_err, clippy::too_many_arguments)]
     pub fn sign(
         &self,
         session_id: &SigningSessionId,
         role: ExecutorRole,
         order: &SignedOrder,
         payload: &NativeSigningPayload,
+        native: Option<NativeCandidate<'_>>,
         links: &[&dyn ExecutorLink],
         relay: &dyn ExecutorRelay,
     ) -> Result<Executed, ExecutorFailure> {
@@ -942,12 +1045,12 @@ impl<'a> ExecutorCoordinator<'a> {
         let binding = self.authorities.binding(role);
         let participants: Vec<ParticipantId> = links.iter().map(|l| l.participant().clone()).collect();
         check_members(binding, &participants).map_err(|a| fail(None, a, &[]))?;
-        check_order(self.authorities, self.orders, order, role, payload).map_err(|a| fail(None, a, &[]))?;
+        check_order(self.authorities, self.orders, order, role, payload, native.as_ref()).map_err(|a| fail(None, a, &[]))?;
         self.guard.check(self.grants, &order.order.grant_id, order.order.action_expiry_height).map_err(|a| fail(None, a, &[]))?;
         if let Some(stale) = links.iter().find(|l| l.enrolled(role) != Some(self.authorities.digest(role))) {
             return Err(fail(Some(stale.participant().clone()), ExecutorAbort::StaleParticipant(stale.participant().clone()), &[]));
         }
-        let request = ExecutorRequest { session_id: session_id.clone(), role, order, payload, participants: participants.clone() };
+        let request = ExecutorRequest { session_id: session_id.clone(), role, order, payload, native, participants: participants.clone() };
         let mut opened = 0;
         let result = self.run(&request, links, relay, &mut opened);
         result.map_err(|(party, abort)| {
@@ -971,15 +1074,25 @@ impl<'a> ExecutorCoordinator<'a> {
         let is_member = |p: &ParticipantId| request.participants.contains(p);
         let mut queue = VecDeque::new();
         let mut shares: Vec<(ParticipantId, Bytes)> = Vec::new();
+        // A validator sends only as itself; only the relay sends as COORDINATOR.
         let mut absorb = |who: &ParticipantId, step: ProtocolStep, queue: &mut VecDeque<PeerMessage>| match step {
-            ProtocolStep::Send(m) => queue.extend(m),
-            ProtocolStep::Share(s) => shares.push((who.clone(), s)),
-            ProtocolStep::Waiting | ProtocolStep::Complete(_) | ProtocolStep::Aborted(_) => {}
+            ProtocolStep::Send(m) => match m.iter().find(|m| m.from != *who) {
+                Some(forged) => Err((Some(who.clone()), ExecutorAbort::UnexpectedParticipant(forged.from.clone()))),
+                None => {
+                    queue.extend(m);
+                    Ok(())
+                }
+            },
+            ProtocolStep::Share(s) => {
+                shares.push((who.clone(), s));
+                Ok(())
+            }
+            ProtocolStep::Waiting | ProtocolStep::Complete(_) | ProtocolStep::Aborted(_) => Ok(()),
         };
         for l in links {
             let step = l.open(request).map_err(|a| (Some(l.participant().clone()), a))?;
             *opened += 1;
-            absorb(l.participant(), step, &mut queue);
+            absorb(l.participant(), step, &mut queue)?;
         }
         let mut seen: Vec<PeerMessage> = Vec::new();
         loop {
@@ -987,7 +1100,7 @@ impl<'a> ExecutorCoordinator<'a> {
                 if m.session_id != *session_id {
                     return Err((Some(m.from.clone()), ExecutorAbort::SessionMismatch { expected: session_id.clone(), got: m.session_id.clone() }));
                 }
-                if !is_member(&m.from) && m.from.as_str() != COORDINATOR {
+                if !is_member(&m.from) && !(request.role.has_relay() && m.from.as_str() == COORDINATOR) {
                     return Err((Some(m.from.clone()), ExecutorAbort::UnexpectedParticipant(m.from.clone())));
                 }
                 if let Some(to) = m.to.as_ref().filter(|to| !is_member(to)) {
@@ -995,7 +1108,7 @@ impl<'a> ExecutorCoordinator<'a> {
                 }
                 for l in links.iter().filter(|l| *l.participant() != m.from && m.to.as_ref().is_none_or(|to| to == l.participant())) {
                     let step = l.advance(session_id, &m).map_err(|a| (Some(l.participant().clone()), a))?;
-                    absorb(l.participant(), step, &mut queue);
+                    absorb(l.participant(), step, &mut queue)?;
                 }
                 seen.push(m);
             }

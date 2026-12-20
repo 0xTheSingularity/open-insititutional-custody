@@ -11,93 +11,23 @@
 mod common;
 mod o01;
 
-use common::*;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
+use common::AMOUNT;
 use o01::*;
-use oic_adapter_api::{AuthorizationTarget, ChainAdapter, ChainProfile};
-use oic_canonical_encoding::{canonical_bytes, sha256};
+use oic_canonical_encoding::sha256;
 use oic_cosign::executor::*;
 use oic_crypto_provider::*;
 use oic_domain_types::*;
 use serde_json::json;
 use sha3::{Digest, Keccak256};
-use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-// --- EVM ---------------------------------------------------------------------
-
-const CHAIN_ID: u64 = 11_155_111;
-const EVM_NONCE: u64 = 5;
-const FEE_CEILING: u128 = 10u128.pow(16);
-const DEST: [u8; 20] = [0xde; 20];
-/// The funded account the executor acts for (K02 owns its enforcement).
-const FUNDED: [u8; 20] = [0xf0; 20];
-
-fn evm_address(key: &[u8]) -> [u8; 20] {
-    let pk = k256::PublicKey::from_sec1_bytes(key).unwrap();
-    Keccak256::digest(&pk.to_encoded_point(false).as_bytes()[1..])[12..].try_into().unwrap()
-}
-
-fn evm_registry(key: &KeyDescriptor) -> Registry {
-    use oic_adapter_evm::evidence::*;
-    use oic_adapter_evm::{network_binding, transfer_call, EvmFeeModel, VERSION_TYPE2};
-    let profile = ChainProfile {
-        evidence_sources: Vec::new(),
-        chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
-        adapter_id: AdapterId::unchecked("evm"),
-        network_id: NetworkId::unchecked(EVM_NETWORK),
-        network_binding: network_binding(CHAIN_ID, [0x25; 32], EvmFeeModel::L1).unwrap(),
-        display_name: "Sepolia".into(),
-        accepted_versions: vec![VERSION_TYPE2.into()],
-        finality_commitment: "finalized".into(),
-        finality_depth: 2,
-        max_evidence_age_seconds: 120,
-        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
-    };
-    let sender = evm_address(key.public_key.bytes.as_slice());
-    let mut items = BTreeMap::new();
-    items.insert(nonce_key(&sender), Bytes(EVM_NONCE.to_be_bytes().to_vec()));
-    items.insert(KEY_BASE_FEE.to_string(), Bytes(10_000_000_000u128.to_be_bytes().to_vec()));
-    items.insert(KEY_PRIORITY_FEE.to_string(), Bytes(1_000_000_000u128.to_be_bytes().to_vec()));
-    items.insert(KEY_CHAIN_ID.to_string(), Bytes(CHAIN_ID.to_be_bytes().to_vec()));
-    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(vec![0x25; 32]));
-    items.insert(code_key(&sender), Bytes(EMPTY_CODE_HASH.to_vec()));
-    let inventory = AllowanceInventory { owner: Bytes(sender.to_vec()), as_of_height: 1000, as_of_hash: Bytes(vec![7; 32]), entries: vec![] };
-    items.insert(allowances_key(&sender), Bytes(canonical_bytes(&inventory).unwrap()));
-    let call = transfer_call(&AssetKind::Native, &DEST, AMOUNT).unwrap();
-    let estimate = GasEstimate { from: Bytes(sender.to_vec()), to: Bytes(call.to.to_vec()), value: Amount(call.value), data: Bytes(call.data), gas: 54_166 };
-    items.insert(KEY_GAS_ESTIMATE.to_string(), Bytes(canonical_bytes(&estimate).unwrap()));
-    Registry {
-        wallet: wallet(&profile, key, sender.to_vec(), format!("0x{}", hex(&sender))),
-        destination: destination(&profile, DEST.to_vec(), format!("0x{}", hex(&DEST))),
-        evidence: common::evidence(&profile, items),
-        asset: Asset {
-            asset_id: AssetId::unchecked("sepolia-eth"),
-            network_id: profile.network_id.clone(),
-            asset: AssetKind::Native,
-            decimals: 18,
-            symbol: "ETH".into(),
-            behavior: AssetBehaviorProfile::Standard,
-        },
-        profile,
-        key: key.clone(),
-    }
-}
-
-/// The candidate's one payload and native slot, derived by the adapter.
-fn derive(adapter: &dyn ChainAdapter, r: &Registry, candidate: &Candidate, amount: u128, max_fee: u128) -> (NativeSigningPayload, NativeNonceSlot) {
-    let intent = r.build_ctx("cand-1", 1, "op", amount, max_fee).intent;
-    let v = adapter.verify_candidate(candidate, &AuthorizationTarget::Intent(&intent), &r.ctx()).unwrap();
-    let [p] = v.signing_payloads.as_slice() else { panic!("one payload") };
-    (p.clone(), NativeNonceSlot::from_resources(&v.claims.resources).unwrap())
-}
-
-fn order_with(auth: &ExecutorAuthorities, role: ExecutorRole, p: &NativeSigningPayload, slot: NativeNonceSlot, operation: &str) -> ExecutorOrder {
-    let mut payloads = synthetic_payloads(1, operation);
-    payloads.0.insert(role, p.clone());
+/// An order whose `role` action is `native`'s candidate, declaring `slot`.
+fn order_with(auth: &ExecutorAuthorities, role: ExecutorRole, native: Native, slot: NativeNonceSlot, operation: &str) -> (ExecutorOrder, Payloads) {
+    let mut payloads = test_payloads(1, operation);
+    payloads.set(role, native);
     let mut o = order(auth, &payloads, operation);
     o.actions.iter_mut().filter(|a| a.role == role).for_each(|a| a.nonce_slot = Some(slot.clone()));
-    o
+    (o, payloads)
 }
 
 /// Recover the signer of an EVM signature over `keccak256(unsigned)`.
@@ -121,23 +51,24 @@ fn the_evm_executor_quorum_signs_a_transfer_that_recovers_to_the_executor_alone(
     let c6_address = evm_address(c6.public_key.bytes.as_slice());
     assert!(executor != FUNDED && executor != c6_address, "a dedicated executor address");
 
-    let r = evm_registry(key);
-    let adapter = oic_adapter_evm::EvmAdapter;
-    let candidate = adapter.build_candidate(&r.build_ctx("cand-1", 1, "op-o01-05", AMOUNT, FEE_CEILING)).unwrap();
-    let (p, slot) = derive(&adapter, &r, &candidate, AMOUNT, FEE_CEILING);
+    let native = Native::build(role, key, "op-o01-05", AMOUNT);
+    let (p, slot) = (native.payload.clone(), native.slot.clone());
+    let (o, payloads) = order_with(&auth, role, native, slot.clone(), "op-o01-05");
+    let native = &payloads.1[&role];
+    let (adapter, r, candidate) = (native.adapter.as_ref(), &native.registry, &native.candidate);
     let unsigned = candidate.native_unsigned_bytes.as_slice();
     let digest: [u8; 32] = Keccak256::digest(unsigned).into();
     assert_eq!(p.message_or_digest.as_slice(), digest, "the payload is keccak256 of the unsigned bytes, computed here");
     assert_eq!(slot, NativeNonceSlot { network: NetworkId::unchecked(EVM_NETWORK), account: format!("0x{}", hex(&executor)), nonce: EVM_NONCE }, "the nonce is the executor's own");
-    let signed = client.sign(&order_with(&auth, role, &p, slot.clone(), "op-o01-05")).unwrap();
+    let signed = client.sign(&o).unwrap();
     client.disconnect();
 
     let rig = Rig::new(role, 1, &client, 500);
     let vs = rig.validators();
-    let done = rig.coordinator().sign(&SigningSessionId::unchecked("o01-05"), role, &signed, &p, &links(&vs, &[0, 2, 3]), &NoRelay).unwrap();
+    let done = rig.coordinator().sign(&SigningSessionId::unchecked("o01-05"), role, &signed, &p, payloads.native(role), &links(&vs, &[0, 2, 3]), &NoRelay).unwrap();
     assert_eq!(recover(unsigned, &done.signature), Some(executor), "k256 recovers the executor");
-    let tx = adapter.assemble_signed_transaction(&candidate, key, std::slice::from_ref(&done.signature)).unwrap();
-    adapter.verify_signed_transaction(&tx, &candidate, key).unwrap();
+    let tx = adapter.assemble_signed_transaction(candidate, key, std::slice::from_ref(&done.signature)).unwrap();
+    adapter.verify_signed_transaction(&tx, candidate, key).unwrap();
     // One changed unsigned byte: the signature no longer authenticates the executor.
     let mut changed = unsigned.to_vec();
     let last = changed.len() - 1;
@@ -158,65 +89,33 @@ fn the_evm_executor_quorum_signs_a_transfer_that_recovers_to_the_executor_alone(
 
     // Another candidate for the same transfer (a fee bump) is a changed
     // commitment the order does not name: refused before any claim.
-    let other = adapter.build_fee_replacement(&r.build_ctx("cand-2", 2, "op-o01-05", AMOUNT, FEE_CEILING), &candidate).unwrap();
-    let (other_p, _) = derive(&adapter, &r, &other, AMOUNT, FEE_CEILING);
-    assert_ne!(other_p.message_or_digest, p.message_or_digest);
+    let bump = r.build_ctx("cand-2", 2, "op-o01-05", AMOUNT, FEE_CEILING);
+    let other = adapter.build_fee_replacement(&bump, candidate).unwrap();
+    let other = Native::of(Box::new(oic_adapter_evm::EvmAdapter), evm_registry(key, AMOUNT), bump.intent, other);
+    assert_ne!(other.payload.message_or_digest, p.message_or_digest);
+    assert_eq!(other.slot, slot, "the bump spends the same nonce");
     let before = rig.ledger_state();
-    let err = rig.coordinator().sign(&SigningSessionId::unchecked("o01-05-changed"), role, &signed, &other_p, &links(&vs, &[0, 1, 2]), &NoRelay).unwrap_err();
-    assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Action(role)));
-    assert_eq!(rig.ledger_state(), before);
-}
-
-// --- Solana --------------------------------------------------------------------
-
-const NONCE_ACCOUNT: [u8; 32] = [0x70; 32];
-const NONCE_VALUE: [u8; 32] = [0xd0; 32];
-const BLOCKHASH: [u8; 32] = [0xbb; 32];
-
-fn solana_registry(key: &KeyDescriptor) -> Registry {
-    use oic_adapter_solana::address::to_base58;
-    use oic_adapter_solana::evidence::*;
-    let profile = ChainProfile {
-        evidence_sources: Vec::new(),
-        chain_profile_id: ChainProfileId::unchecked("solana-devnet-v1"),
-        adapter_id: AdapterId::unchecked("solana"),
-        network_id: NetworkId::unchecked(SOLANA_NETWORK),
-        network_binding: Bytes(vec![0x6e; 32]),
-        display_name: "Solana devnet".into(),
-        accepted_versions: vec![oic_adapter_solana::VERSION_LEGACY.into(), oic_adapter_solana::VERSION_V0.into(), oic_adapter_solana::FEATURE_DURABLE_NONCE.into()],
-        finality_commitment: "finalized".into(),
-        finality_depth: 32,
-        max_evidence_age_seconds: 120,
-        accepted_trust_levels: vec![EvidenceTrustLevel::DevelopmentSimulator],
-    };
-    let address = key.public_key.bytes.as_slice().to_vec();
-    let recipient = [0x5a; 32];
-    let mut items = BTreeMap::new();
-    items.insert(KEY_GENESIS_HASH.to_string(), Bytes(vec![0x6e; 32]));
-    items.insert(KEY_RECENT_BLOCKHASH.to_string(), Bytes(BLOCKHASH.to_vec()));
-    items.insert(KEY_BLOCKHASH_LAST_VALID_HEIGHT.to_string(), Bytes(1_150u64.to_le_bytes().to_vec()));
-    items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), Bytes(5_000u64.to_le_bytes().to_vec()));
-    items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), Bytes(2_039_280u64.to_le_bytes().to_vec()));
-    items.insert(KEY_DURABLE_NONCE_ACCOUNT.to_string(), Bytes(NONCE_ACCOUNT.to_vec()));
-    items.insert(
-        nonce_account_key(&NONCE_ACCOUNT),
-        Bytes(canonical_bytes(&NonceAccountEvidence { authority: Bytes(address.clone()), durable_nonce: Bytes(NONCE_VALUE.to_vec()) }).unwrap()),
-    );
-    Registry {
-        wallet: wallet(&profile, key, address.clone(), to_base58(&address)),
-        destination: destination(&profile, recipient.to_vec(), to_base58(&recipient)),
-        evidence: common::evidence(&profile, items),
-        asset: Asset {
-            asset_id: AssetId::unchecked("devnet-sol"),
-            network_id: profile.network_id.clone(),
-            asset: AssetKind::Native,
-            decimals: 9,
-            symbol: "SOL".into(),
-            behavior: AssetBehaviorProfile::Standard,
-        },
-        profile,
-        key: key.clone(),
+    // Its own payload, or the approved payload over the bump's bytes.
+    for (n, payload) in [&other.payload, &p].into_iter().enumerate() {
+        let err = rig
+            .coordinator()
+            .sign(&SigningSessionId::unchecked(format!("o01-05-changed-{n}")), role, &signed, payload, Some(other.view()), &links(&vs, &[0, 1, 2]), &NoRelay)
+            .unwrap_err();
+        assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Action(role)), "{n}");
     }
+    // The approved payload with no candidate at all.
+    let err = rig.coordinator().sign(&SigningSessionId::unchecked("o01-05-bare"), role, &signed, &p, None, &links(&vs, &[0, 1, 2]), &NoRelay).unwrap_err();
+    assert!(matches!(err.abort, ExecutorAbort::Candidate(_)), "{:?}", err.abort);
+    let req = ExecutorRequest {
+        session_id: SigningSessionId::unchecked("o01-05-bare-direct"),
+        role,
+        order: &signed,
+        payload: &p,
+        native: None,
+        participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+    };
+    assert!(matches!(vs[0].open(&req).unwrap_err(), ExecutorAbort::Candidate(_)));
+    assert_eq!(rig.ledger_state(), before);
 }
 
 fn dalek_ok(public_key: &[u8], msg: &[u8], sig: &[u8]) -> bool {
@@ -230,28 +129,29 @@ fn the_solana_executor_quorum_signs_the_exact_durable_nonce_message() {
     let client = Client::new();
     let auth = authorities(1);
     let key = &auth.binding(role).key;
-    let r = solana_registry(key);
-    let adapter = oic_adapter_solana::SolanaAdapter;
-    let candidate = adapter.build_candidate(&r.build_ctx("cand-1", 1, "op-o01-06", AMOUNT, 10_000_000)).unwrap();
-    let (p, slot) = derive(&adapter, &r, &candidate, AMOUNT, 10_000_000);
+    let native = Native::build(role, key, "op-o01-06", AMOUNT);
+    let (p, slot) = (native.payload.clone(), native.slot.clone());
+    let (o, payloads) = order_with(&auth, role, native, slot.clone(), "op-o01-06");
+    let native = &payloads.1[&role];
+    let (adapter, candidate) = (native.adapter.as_ref(), &native.candidate);
     let message = candidate.native_unsigned_bytes.as_slice();
     assert_eq!(p.message_or_digest.as_slice(), message, "the payload is the whole message");
     let decoded = oic_adapter_solana::message::Message::decode(message).unwrap();
     assert_eq!(decoded.recent_blockhash, NONCE_VALUE, "signed against the durable nonce, not a recent blockhash");
     assert_eq!(decoded.account_keys[0].as_slice(), key.public_key.bytes.as_slice(), "the executor pays the fee");
     assert!(slot.account.starts_with(&oic_adapter_solana::address::to_base58(&NONCE_ACCOUNT)), "the slot is the nonce account and value: {}", slot.account);
-    let signed = client.sign(&order_with(&auth, role, &p, slot.clone(), "op-o01-06")).unwrap();
+    let signed = client.sign(&o).unwrap();
     client.disconnect();
 
     let rig = Rig::new(role, 1, &client, 600);
     let vs = rig.validators();
-    let done = rig.coordinator().sign(&SigningSessionId::unchecked("o01-06"), role, &signed, &p, &links(&vs, &[1, 2, 3]), &FrostRelay).unwrap();
+    let done = rig.coordinator().sign(&SigningSessionId::unchecked("o01-06"), role, &signed, &p, payloads.native(role), &links(&vs, &[1, 2, 3]), &FrostRelay).unwrap();
     let sig = done.signature.bytes.as_slice();
     assert_eq!(sig.len(), 64);
     let executor = key.public_key.bytes.as_slice();
     assert!(dalek_ok(executor, message, sig), "verify_strict under the executor key");
-    let tx = adapter.assemble_signed_transaction(&candidate, key, std::slice::from_ref(&done.signature)).unwrap();
-    adapter.verify_signed_transaction(&tx, &candidate, key).unwrap();
+    let tx = adapter.assemble_signed_transaction(candidate, key, std::slice::from_ref(&done.signature)).unwrap();
+    adapter.verify_signed_transaction(&tx, candidate, key).unwrap();
     assert!(tx.signed_bytes.as_slice().ends_with(message), "the signed transaction carries the approved message byte for byte");
     let mut changed = message.to_vec();
     let last = changed.len() - 1;
@@ -270,8 +170,125 @@ fn the_solana_executor_quorum_signs_the_exact_durable_nonce_message() {
     let before = rig.ledger_state();
     let mut wrong = slot.clone();
     wrong.network = NetworkId::unchecked(EVM_NETWORK);
-    let bad = Client::new().sign(&order_with(&auth, role, &p, wrong, "op-o01-06-bad")).unwrap();
-    let err = rig.coordinator().sign(&SigningSessionId::unchecked("o01-06-bad"), role, &bad, &p, &links(&vs, &[0, 1, 2]), &FrostRelay).unwrap_err();
+    let (bad, bad_payloads) = order_with(&auth, role, Native::build(role, key, "op-o01-06", AMOUNT), wrong, "op-o01-06-bad");
+    let bad = Client::new().sign(&bad).unwrap();
+    let err = rig.coordinator().sign(&SigningSessionId::unchecked("o01-06-bad"), role, &bad, &p, bad_payloads.native(role), &links(&vs, &[0, 1, 2]), &FrostRelay).unwrap_err();
     assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)));
     assert_eq!(rig.ledger_state(), before);
+}
+
+/// Finding 1 of the O01 review: two orders for two transactions at the
+/// same native nonce. The second order declares another slot; the
+/// validators claim the slot the adapter derives from the candidate's
+/// bytes, so they refuse it before any claim and no second share leaves.
+/// Declaring the true slot instead hits the first order's claim.
+#[test]
+fn a_second_order_at_the_same_native_nonce_cannot_declare_another_slot() {
+    let client = Client::new();
+    let auth = authorities(1);
+    for (n, role) in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution].into_iter().enumerate() {
+        let key = &auth.binding(role).key;
+        let first = Native::build(role, key, "op-o01-double-a", AMOUNT);
+        let second = Native::build(role, key, "op-o01-double-b", AMOUNT + 1);
+        assert_ne!(first.payload, second.payload, "two different transactions");
+        assert_eq!(first.slot, second.slot, "at the same native nonce");
+        let spent = first.slot.clone();
+        let mut declared = spent.clone();
+        declared.nonce += 1;
+        declared.account.push_str("-elsewhere");
+        let (a, pa) = order_with(&auth, role, first, spent.clone(), "op-o01-double-a");
+        let (b_lie, pb) = order_with(&auth, role, Native::build(role, key, "op-o01-double-b", AMOUNT + 1), declared.clone(), "op-o01-double-b");
+        let (b_true, pb_true) = order_with(&auth, role, second, spent.clone(), "op-o01-double-b");
+        let (a, b_lie, b_true) = (client.sign(&a).unwrap(), client.sign(&b_lie).unwrap(), client.sign(&b_true).unwrap());
+
+        let rig = Rig::new(role, 1, &client, 700 + 10 * n as u64);
+        let vs = rig.validators();
+        let sid = |s: &str| SigningSessionId::unchecked(format!("o01-double-{}-{s}", role_name(role)));
+        let done = rig.coordinator().sign(&sid("a"), role, &a, pa.get(role), pa.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap();
+        assert!(verify_independently(role, &key.public_key, pa.get(role), &done.signature));
+        let after_first = rig.ledger_state();
+        assert_eq!(rig.consumed(), 3);
+
+        // The lying order: refused by the coordinator and by each validator, before any claim.
+        let err = rig.coordinator().sign(&sid("b-lie"), role, &b_lie, pb.get(role), pb.native(role), &links(&vs, &[1, 2, 3]), relay(role)).unwrap_err();
+        assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)));
+        assert!(err.opened.is_empty() && err.abort.before_claim());
+        for v in &vs {
+            let req = ExecutorRequest {
+                session_id: sid("b-lie-direct"),
+                role,
+                order: &b_lie,
+                payload: pb.get(role),
+                native: pb.native(role),
+                participants: vec![pid("val-b"), pid("val-c"), pid("val-d")],
+            };
+            if req.participants.contains(&v.participant) {
+                assert_eq!(v.open(&req).unwrap_err(), ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)), "{}", v.participant);
+            }
+        }
+        assert_eq!(rig.ledger_state(), after_first, "no claim and no second share");
+
+        // Declaring the true slot: the first operation's claim refuses it.
+        let err = rig.coordinator().sign(&sid("b-true"), role, &b_true, pb_true.get(role), pb_true.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        assert!(matches!(err.abort, ExecutorAbort::SlotClaimed(_)), "{:?}", err.abort);
+        assert_eq!(rig.consumed(), 3, "still one signature at the nonce");
+        record(
+            "o01-double-authorization",
+            json!({"role": role_name(role), "spent_slot": spent.account, "declared_slot": declared.account, "lie": "NonceSlot", "true_slot": format!("{:?}", err.abort), "consumed": rig.consumed()}),
+        );
+    }
+}
+
+/// A slot a release0 validator already bound to a candidate digest
+/// (`claim_bound_nonce`) refuses the executor's generic claim. Every
+/// validator refuses at open, before its backend session starts, so no
+/// record is allocated and no share leaves; the coordinator opens nobody.
+#[test]
+fn a_slot_bound_by_release0_refuses_the_executor_claim_before_any_share() {
+    let client = Client::new();
+    let auth = authorities(1);
+    for (n, role) in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution].into_iter().enumerate() {
+        let operation = format!("op-o01-bound-{}", role_name(role));
+        let payloads = test_payloads(1, &operation);
+        let signed = client.sign(&order(&auth, &payloads, &operation)).unwrap();
+        let native = &payloads.1[&role];
+        // The release0 binding: the same slot, its own operation and the candidate digest.
+        let bound = BoundNonceClaim {
+            slot: native.slot.clone(),
+            operation: OperationFamilyId::unchecked(format!("release0-{operation}")),
+            candidate_digest: oic_cosign::release0::candidate_digest(&native.candidate),
+        };
+        let rig = Rig::new(role, 1, &client, 800 + 10 * n as u64);
+        for l in &rig.ledgers {
+            l.inner.claim_bound_nonce(&bound).unwrap();
+        }
+        let vs = rig.validators();
+        let p = payloads.get(role);
+        let err = rig
+            .coordinator()
+            .sign(&SigningSessionId::unchecked(format!("o01-bound-{n}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role))
+            .unwrap_err();
+        assert!(matches!(&err.abort, ExecutorAbort::SlotClaimed(e) if e.code == ErrorCode::ResourceConflict), "{:?}", err.abort);
+        assert_eq!(err.party, Some(pid("val-a")));
+        assert!(err.opened.is_empty(), "no validator opened a session");
+        for v in &vs {
+            let req = ExecutorRequest {
+                session_id: SigningSessionId::unchecked(format!("o01-bound-direct-{n}")),
+                role,
+                order: &signed,
+                payload: p,
+                native: payloads.native(role),
+                participants: vec![pid("val-a"), pid("val-b"), pid("val-c")],
+            };
+            if req.participants.contains(&v.participant) {
+                assert!(matches!(v.open(&req).unwrap_err(), ExecutorAbort::SlotClaimed(_)), "{}", v.participant);
+            }
+        }
+        assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4], "no record, no share and no generic claim");
+        assert!(vs.iter().all(|v| v.open_sessions() == 0));
+        for l in &rig.ledgers {
+            assert_eq!(l.inner.bound_nonce(&bound.slot).unwrap().map(|r| r.claim), Some(bound.clone()), "the release0 binding is unchanged");
+        }
+        record("o01-bound-slot", json!({"role": role_name(role), "slot": bound.slot.account, "refusal": format!("{:?}", err.abort), "opened": 0, "ledgers": rig.ledger_state()}));
+    }
 }
