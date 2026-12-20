@@ -441,3 +441,49 @@ fn exactly_one_consistent_evm_profile_is_enabled() {
         ProfileRefusal::ShareMismatch("participant")
     );
 }
+
+/// Decision D96: a binding commits to the candidate's tag, chain profile,
+/// adapter, adapter version and operation over O02's candidate digest of
+/// its bytes. The node, the sidecar and OIC pin it with
+/// `candidate-commitment-v2.json`, computed independently with Python's
+/// `hashlib`.
+type CandidateEdit = Box<dyn Fn(&mut Candidate)>;
+
+#[test]
+fn the_candidate_commitment_binds_o02s_candidate_digest() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/o05/candidate-commitment-v2.json")).unwrap();
+    let field = |k: &str| v[k].as_str().unwrap().to_string();
+    let candidate = Candidate {
+        candidate_id: CandidateId::unchecked("cand-1"),
+        candidate_revision: 1,
+        intent_id: IntentId::unchecked("intent-1"),
+        operation_family_id: OperationFamilyId::unchecked(field("operationFamilyId")),
+        chain_profile_id: ChainProfileId::unchecked(field("chainProfileId")),
+        adapter_id: AdapterId::unchecked(field("adapterId")),
+        adapter_version: field("adapterVersion"),
+        native_unsigned_bytes: Bytes(unhex(&field("nativeUnsignedBytes"))),
+        signing_payloads: Vec::new(),
+        evidence_bundle_hash: Hash32::ZERO,
+        built_at: UnixSeconds(0),
+    };
+    assert_eq!(
+        oic_cosign::release0::candidate_digest(&candidate).to_hex(),
+        field("candidateDigest")
+    );
+    let commitment = candidate_binding_commitment(&candidate);
+    assert_eq!(commitment.to_hex(), field("candidateCommitment"));
+    // Each bound field and each byte moves the commitment.
+    let edits: Vec<CandidateEdit> = vec![
+        Box::new(|c| c.operation_family_id = OperationFamilyId::unchecked("op-b")),
+        Box::new(|c| c.chain_profile_id = ChainProfileId::unchecked("evm-mainnet-v1")),
+        Box::new(|c| c.adapter_id = AdapterId::unchecked("evm2")),
+        Box::new(|c| c.adapter_version = "2".into()),
+        Box::new(|c| c.native_unsigned_bytes.0[1] ^= 1),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        let mut c = candidate.clone();
+        edit(&mut c);
+        assert_ne!(candidate_binding_commitment(&c), commitment, "edit {i}");
+    }
+}

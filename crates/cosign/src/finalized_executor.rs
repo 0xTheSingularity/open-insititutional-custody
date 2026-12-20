@@ -29,7 +29,8 @@
 //!   shape.
 //! * [`ExecutorValidator::open`] then admits the participants with
 //!   [`Committee::admit`] (this validator among them), claims
-//!   `(nonce slot, operation)` in the ledger and starts the provider's own
+//!   `(nonce slot, operation, candidate digest)` in the ledger
+//!   (`claim_bound_nonce`) and starts the provider's own
 //!   threshold session on the executor key.
 //! * [`ExecutorValidator::advance`] takes a fresh binding with every
 //!   message: [`OpenBinding::recheck`] and the reservation's expiry must
@@ -40,7 +41,7 @@
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o05_executor`
 
-use crate::finalized::{candidate_commitment, Admitted, AuthenticatedOrder, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
+use crate::finalized::{candidate_binding_commitment, Admitted, AuthenticatedOrder, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
 use crate::release0::{payload_digest, recover_order_signer, ROLE_EVM};
 use crate::{CosignAbort, CosignTarget, FinalizedReservation, Field, ReservationSource};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
@@ -114,7 +115,7 @@ pub fn check_executor_candidate(
     let order = verifier.authenticated_order(binding).map_err(BindingRefusal::Unverified)?;
     binding.check_open()?;
     binding.check_reservation(reservation)?;
-    if candidate_commitment(candidate) != binding.candidate_commitment {
+    if candidate_binding_commitment(candidate) != binding.candidate_commitment {
         return Err(BindingRefusal::CandidateCommitment);
     }
     if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
@@ -303,7 +304,10 @@ impl<'a> ExecutorValidator<'a> {
             return Err(BindingRefusal::Committee(CommitteeRefusal::Unknown(self.participant.clone())));
         }
         let open = OpenBinding::open(b.clone(), self.verifier)?;
-        self.ledger.claim_native_nonce(&checked.nonce_slot, &b.operation).map_err(|e| {
+        // A digest-bound claim, as Release 0's executor makes, so either
+        // path refuses the other's claim on the slot.
+        let claim = BoundNonceClaim { slot: checked.nonce_slot.clone(), operation: b.operation.clone(), candidate_digest: crate::release0::candidate_digest(request.candidate) };
+        self.ledger.claim_bound_nonce(&claim).map_err(|e| {
             BindingRefusal::Cosign(match e.code {
                 ErrorCode::ResourceConflict => CosignAbort::SlotClaimed(e),
                 _ => CosignAbort::Ledger(e),

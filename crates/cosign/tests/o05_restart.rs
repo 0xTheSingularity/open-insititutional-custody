@@ -49,14 +49,14 @@ const CHANGED: &[u8] = b"\x02changed type-2 bytes, nonce 5";
 /// The node's binding for op-a and the approved bytes.
 fn binding() -> Binding {
     let mut b = sample(h(0x55), "key-evm-exec", evm_slot());
-    b.candidate_commitment = candidate_commitment(&candidate("op-a", APPROVED));
+    b.candidate_commitment = candidate_binding_commitment(&candidate("op-a", APPROVED));
     KeyedCut(CUT_KEY).sign(b)
 }
 
 /// The sidecar's pre-ledger check and its durable claim.
 fn check_and_claim(ledger: &FileLedger, b: &Binding, c: &Candidate) -> Result<(), String> {
     KeyedCut(CUT_KEY).verify(b).map_err(|e| e.to_string())?;
-    if candidate_commitment(c) != b.candidate_commitment || c.operation_family_id != b.operation {
+    if candidate_binding_commitment(c) != b.candidate_commitment || c.operation_family_id != b.operation {
         return Err(BindingRefusal::CandidateCommitment.to_string());
     }
     ledger
@@ -171,7 +171,7 @@ fn a_crash_at_each_step_reopens_to_one_binding_of_the_slot() {
         // Another operation at the slot, even with a binding of its own.
         let mut other = b.clone();
         other.operation = OperationFamilyId::unchecked("op-b");
-        other.candidate_commitment = candidate_commitment(&candidate("op-b", CHANGED));
+        other.candidate_commitment = candidate_binding_commitment(&candidate("op-b", CHANGED));
         let other = KeyedCut(CUT_KEY).sign(other);
         assert_eq!(
             check_and_claim(&ledger, &other, &candidate("op-b", CHANGED)),

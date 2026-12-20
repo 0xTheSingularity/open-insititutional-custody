@@ -14,8 +14,9 @@
 //!   trailing bytes are refused. [`check_frame_len`] bounds the socket frame.
 //! * [`CutVerifier`] authenticates the cut and the owner's signed order it
 //!   holds. [`crate::finalized_cut::Release0Cut`] is the production
-//!   verifier: a validator-set certificate over the cut, then O02's
-//!   [`crate::release0::verify`] over the cut's records.
+//!   verifier: an ECDSA V2 gateway certificate over the interop root, a
+//!   logical-state branch to the cut account, then O02's
+//!   [`crate::release0::verify`] over the cut's records (D99).
 //! * [`Committee::admit`] admits only members of the provisioned validator
 //!   roster, at the binding's key epoch, each once, at least `threshold` of
 //!   them. A user party is not a member, so it contributes no rounds.
@@ -56,7 +57,9 @@ pub const MAX_COMMITTEE: usize = 16;
 pub const DIGEST_LEN: usize = 32;
 
 const BINDING_TAG: &[u8] = b"OIC/O05/BINDING/v3";
-const CANDIDATE_TAG: &[u8] = b"OIC/O05/CANDIDATE/v1";
+/// Tag of [`candidate_binding_commitment`]; v2 commits to O02's candidate
+/// digest instead of the raw bytes (D96).
+const CANDIDATE_TAG: &[u8] = b"OIC/O05/CANDIDATE/v2";
 const COMMITTEE_TAG: &[u8] = b"OIC/O05/COMMITTEE/v1";
 
 fn sha256(bytes: &[u8]) -> Hash32 {
@@ -98,7 +101,7 @@ pub struct Binding {
     pub executor: KeyId,
     /// Digest of the signed order the operation serves.
     pub order_digest: Hash32,
-    /// [`candidate_commitment`] of the one authorized candidate.
+    /// [`candidate_binding_commitment`] of the one authorized candidate.
     pub candidate_commitment: Hash32,
     /// The native replay slot the transaction spends.
     pub nonce_slot: NativeNonceSlot,
@@ -490,17 +493,20 @@ pub trait CutVerifier: Send + Sync {
 }
 
 /// `SHA-256(lp(tag) || lp(chain profile) || lp(adapter) || lp(adapter
-/// version) || lp(operation) || lp(native unsigned bytes))`: the exact
-/// candidate a binding authorizes. A fee change within the ceiling changes
-/// the native bytes and therefore the commitment.
-pub fn candidate_commitment(candidate: &Candidate) -> Hash32 {
+/// version) || lp(operation) || lp(candidate digest))`: the exact candidate
+/// a binding authorizes, where the candidate digest is O02's
+/// [`crate::release0::candidate_digest`] of the native unsigned bytes, the
+/// digest a reservation's committed binding names (decision D96). A fee
+/// change within the ceiling changes the native bytes and therefore the
+/// commitment.
+pub fn candidate_binding_commitment(candidate: &Candidate) -> Hash32 {
     sha256(&length_prefixed(&[
         CANDIDATE_TAG,
         candidate.chain_profile_id.as_str().as_bytes(),
         candidate.adapter_id.as_str().as_bytes(),
         candidate.adapter_version.as_bytes(),
         candidate.operation_family_id.as_str().as_bytes(),
-        candidate.native_unsigned_bytes.as_slice(),
+        &crate::release0::candidate_digest(candidate).0,
     ]))
 }
 
@@ -520,7 +526,7 @@ pub fn check_bound_candidate(
         .map_err(BindingRefusal::Unverified)?;
     binding.check_open()?;
     binding.check_reservation(reservation)?;
-    if candidate_commitment(candidate) != binding.candidate_commitment {
+    if candidate_binding_commitment(candidate) != binding.candidate_commitment {
         return Err(BindingRefusal::CandidateCommitment);
     }
     check_candidate(adapter, candidate, ctx, reservation).map_err(BindingRefusal::Cosign)

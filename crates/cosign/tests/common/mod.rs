@@ -90,6 +90,10 @@ impl OneTimeStateLedger for CountingLedger {
         self.wrote();
         self.inner.claim_native_nonce(slot, operation)
     }
+    fn claim_bound_nonce(&self, claim: &BoundNonceClaim) -> OicResult<()> {
+        self.wrote();
+        self.inner.claim_bound_nonce(claim)
+    }
 }
 
 /// A validator that cannot be reached.

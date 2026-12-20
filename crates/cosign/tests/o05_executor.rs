@@ -239,7 +239,7 @@ fn unsigned_binding(r: &Registry, candidate: &Candidate, head: u64, revision: u6
     b.operation = op("op-a");
     b.cut.head = head;
     b.authority_revision = revision;
-    b.candidate_commitment = candidate_commitment(candidate);
+    b.candidate_commitment = candidate_binding_commitment(candidate);
     b
 }
 
