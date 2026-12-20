@@ -1351,3 +1351,39 @@ fn d81_the_order_is_eip712_and_recovers_the_enrolled_owner() {
         ),
     );
 }
+
+/// oic-o01's EIP-712 vector (OIC `r0/pkg-oic-o01` at 6ddcc94, generated
+/// with eth-account), copied unchanged: this module's encoder, signer and
+/// recovery reproduce it byte for byte, so both executor paths verify one
+/// order format. Field values follow o01's test
+/// `the_order_signature_is_eip712_and_matches_an_independent_vector`.
+#[test]
+fn d81_the_order_encoding_matches_oic_o01s_independent_vector() {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(fixtures().join("o01-order-eip712-vector.json")).unwrap()).unwrap();
+    let field = |k: &str| v[k].as_str().unwrap().to_string();
+    let slot = |network: &str, account: &str, nonce| Some(NativeNonceSlot { network: NetworkId::unchecked(network), account: account.into(), nonce });
+    let slots = [None, slot("evm-11155111", &format!("0x{}", "ab".repeat(20)), 5), slot("solana-devnet", "8Wq7nonce/9Xvalue", 0)];
+    let order = ExecutorOrder {
+        operation: op("op-o01-eip712"),
+        wallet: RootId(Hash32([0x11; 32])),
+        wallet_revision: 7,
+        mandate: Hash32([0x22; 32]),
+        uih_root: Hash32([0x33; 32]),
+        grant_id: field("grant_id"),
+        action_expiry_height: 500,
+        actions: slots
+            .into_iter()
+            .enumerate()
+            .map(|(r, nonce_slot)| OrderAction { role: r as u8, executor: Hash32([0xa0 + r as u8; 32]), payload_digest: Hash32([0xb0 + r as u8; 32]), nonce_slot })
+            .collect(),
+    };
+    for (r, a) in order.actions.iter().enumerate() {
+        assert_eq!(hex(&nonce_slot_hash(a.nonce_slot.as_ref())), v["nonce_slots"][r].as_str().unwrap(), "nonce slot of role {r}");
+    }
+    assert_eq!(hex(&order_domain_separator()), field("domain_separator"));
+    assert_eq!(hex(&order.struct_hash()), field("struct_hash"));
+    assert_eq!(order.digest().to_hex(), field("digest"));
+    let signature = sign_order([0x55; 32], &order.digest());
+    assert_eq!(hex(signature.as_slice()), field("signature"), "RFC 6979 signatures agree byte for byte");
+    assert_eq!(hex(&recover_order_signer(&order.digest(), signature.as_slice()).unwrap()), field("owner"));
+}
