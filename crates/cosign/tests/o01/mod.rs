@@ -13,7 +13,6 @@
 //! `--nocapture` to keep them.
 #![allow(dead_code)]
 
-use ed25519_dalek::Signer;
 use oic_canonical_encoding::sha256;
 use oic_cosign::executor::*;
 use oic_crypto_provider::*;
@@ -34,7 +33,8 @@ pub const EVM_NETWORK: &str = "evm-11155111";
 pub const SOLANA_NETWORK: &str = "solana-devnet";
 pub const WALLET: &str = "0x8ba1f109551bd432803012645ac136ddd64dba72";
 pub const WALLET_REVISION: u64 = 7;
-pub const GRANT: &str = "grant-o01";
+/// Lowercase hex of the 32-byte grant hash, the form oic-o02 stores.
+pub const GRANT: &str = "6f30312d6772616e742d73796e7468657469632d6f6e6c79000000000000a001";
 /// Synthetic grant and action expiry heights (O01.10 uses 200).
 pub const GRANT_EXPIRY: u64 = 200;
 pub const ACTION_EXPIRY: u64 = 500;
@@ -229,56 +229,56 @@ pub fn relay(role: ExecutorRole) -> &'static dyn ExecutorRelay {
 
 // --- the user and the order ------------------------------------------------
 
-/// The user's test order key and the client it lives in. After the one
-/// order signature the client is disconnected; every later request for
-/// client participation is counted and refused.
+/// The user's test order key (secp256k1, the enrolled Ethereum owner) and
+/// the client it lives in. After the one order signature the client is
+/// disconnected; every later request for client participation is counted
+/// and refused.
 pub struct Client {
-    key: ed25519_dalek::SigningKey,
+    key: k256::ecdsa::SigningKey,
     connected: std::sync::atomic::AtomicBool,
     pub signatures: AtomicUsize,
     pub calls_after_disconnect: AtomicUsize,
 }
 
+/// Seed of the test owner key; public so the independent vector can use it.
+pub const OWNER_SEED: [u8; 32] = [0x55; 32];
+
 impl Client {
     pub fn new() -> Self {
-        Client { key: ed25519_dalek::SigningKey::from_bytes(&[0x55; 32]), connected: true.into(), signatures: AtomicUsize::new(0), calls_after_disconnect: AtomicUsize::new(0) }
+        Client {
+            key: k256::ecdsa::SigningKey::from_bytes(&OWNER_SEED.into()).unwrap(),
+            connected: true.into(),
+            signatures: AtomicUsize::new(0),
+            calls_after_disconnect: AtomicUsize::new(0),
+        }
     }
 
+    /// The owner's EIP-712 signature `r || s || v` (v 27 or 28, low s).
     pub fn sign(&self, order: &ExecutorOrder) -> OicResult<SignedOrder> {
         if !self.connected.load(Ordering::SeqCst) {
             self.calls_after_disconnect.fetch_add(1, Ordering::SeqCst);
             return Err(OicError::new(ErrorCode::AuthorityUnavailable, "client disconnected"));
         }
         self.signatures.fetch_add(1, Ordering::SeqCst);
-        let signature = self.key.sign(&order.signing_bytes()?).to_bytes().to_vec();
-        Ok(SignedOrder { order: order.clone(), signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(signature) } })
+        let (sig, recid) = self.key.sign_prehash_recoverable(&order.digest()?.0).map_err(|_| OicError::internal("signing failed"))?;
+        let mut bytes = sig.to_bytes().to_vec();
+        bytes.push(27 + recid.to_byte());
+        Ok(SignedOrder { order: order.clone(), signature: SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) } })
     }
 
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
     }
 
-    pub fn verifier(&self) -> UserOrderKey {
-        UserOrderKey { key: self.key.verifying_key(), checks: AtomicUsize::new(0) }
+    pub fn verifier(&self) -> Eip712OrderVerifier {
+        Eip712OrderVerifier { owner: self.address() }
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
-        self.key.verifying_key().to_bytes()
-    }
-}
-
-/// Verifies the order signature under the enrolled user key with
-/// `ed25519-dalek` `verify_strict`, and counts the checks.
-pub struct UserOrderKey {
-    pub key: ed25519_dalek::VerifyingKey,
-    pub checks: AtomicUsize,
-}
-
-impl OrderVerifier for UserOrderKey {
-    fn verify(&self, message: &[u8], signature: &SignatureBytes) -> OicResult<()> {
-        self.checks.fetch_add(1, Ordering::SeqCst);
-        let sig = ed25519_dalek::Signature::from_slice(signature.bytes.as_slice()).map_err(|_| OicError::invalid_signature("malformed order signature"))?;
-        self.key.verify_strict(message, &sig).map_err(|_| OicError::invalid_signature("order signature does not verify"))
+    /// The owner's Ethereum address, computed here with `sha3` and `k256`.
+    pub fn address(&self) -> [u8; 20] {
+        use sha3::Digest;
+        let point = self.key.verifying_key().to_encoded_point(false);
+        sha3::Keccak256::digest(&point.as_bytes()[1..])[12..].try_into().unwrap()
     }
 }
 
@@ -440,7 +440,7 @@ pub struct Rig {
     pub enrolled: Vec<ExecutorBinding>,
     pub ledgers: Vec<Ledger>,
     pub grants: Grants,
-    pub orders: UserOrderKey,
+    pub orders: Eip712OrderVerifier,
 }
 
 impl Rig {

@@ -20,7 +20,7 @@ oic-adapter-api = { workspace = true }
 oic-canonical-encoding = { workspace = true }
 serde = { workspace = true }
 sha2 = { workspace = true }
-# Release 0 (O02, decision D81): EIP-712 order digests and signer recovery.
+# Release 0 (O01 and O02, decision D81): EIP-712 order digests and signer recovery.
 k256 = { workspace = true }
 sha3 = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
