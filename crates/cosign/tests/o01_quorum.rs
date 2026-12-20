@@ -1,7 +1,7 @@
 //! O01.07 and O01.08 (0xTheSingularity/uvm#2303, #2304): every eligible
 //! three-of-four subset signs for each role with the fourth validator
 //! offline, and every subset below the threshold is refused. Three of four
-//! is the proposed rehearsal ([`AuthorityPolicy::REHEARSAL`]). Not audited;
+//! is the D83 default ([`AuthorityPolicy::REHEARSAL`]). Not audited;
 //! never use with real funds.
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o01_quorum -- --nocapture`

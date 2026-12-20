@@ -20,8 +20,8 @@
 //!   one network, and a roster below [`AuthorityPolicy`].
 //! * [`SignedOrder`] is the user's one signature. It names the mandate, the
 //!   wallet revision, each role's binding digest and each action's payload
-//!   digest. [`OrderVerifier`] checks its signature; the scheme is F01's to
-//!   pin.
+//!   digest. [`Eip712OrderVerifier`] checks its EIP-712 signature (D81);
+//!   F01.02 pins the final typed data.
 //! * [`ExecutorValidator`] is one validator. At open it checks membership,
 //!   its own enrollment, the order and the grant, claims the native nonce
 //!   slot, then starts the backend's plain threshold session
@@ -32,8 +32,10 @@
 //!   aggregation and verification under the binding's public key. It has
 //!   no user, client or recovery interface.
 //!
-//! Defaults that wait on a decision are named: [`AuthorityPolicy::REHEARSAL`]
-//! (three of four, uvm K01/A01) and [`GRANT_VALID_AT_EXPIRY`] (uvm K01.04).
+//! Decided defaults (uvm release-0 board): the order is EIP-712 (D81,
+//! [`eip712`]), the committee is three of four per role (D83,
+//! [`AuthorityPolicy::REHEARSAL`]; the key ceremony sets the real roster),
+//! and a grant refuses at its expiry height (D92).
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o01_disconnected`
 //! (and the other `o01_*` tests).
@@ -48,11 +50,6 @@ use std::sync::Mutex;
 
 /// Sender id of the messages the coordinator itself sends (FROST round 2).
 pub const COORDINATOR: &str = "oic-executor-coordinator";
-
-/// Whether a grant still authorizes at the head height equal to its expiry.
-/// `false`: a grant expiring at 200 authorizes at 199 and refuses at 200,
-/// like [`crate::CosignExpectation::expiry_height`]. Pending uvm K01.04.
-pub const GRANT_VALID_AT_EXPIRY: bool = false;
 
 /// Length of uvm's SIDCAP proof-of-possession preimage.
 pub const POP_PREIMAGE_LEN: usize = 120;
@@ -163,8 +160,8 @@ pub struct AuthorityPolicy {
 }
 
 impl AuthorityPolicy {
-    /// The proposed rehearsal: three of four validators per role. A01 and
-    /// K01 approve the real membership and threshold (uvm#2197, #2218).
+    /// Three of four validators per role, the default D83 approved. The key
+    /// ceremony sets the real members (A01/K01, uvm#2197, #2218).
     pub const REHEARSAL: AuthorityPolicy = AuthorityPolicy { min_members: 4, min_threshold: 3 };
 }
 
@@ -281,15 +278,138 @@ pub struct ExecutorOrder {
 }
 
 impl ExecutorOrder {
-    /// The bytes the user signs: a domain tag and the canonical order.
+    /// The EIP-712 encoding the owner signs (D81):
+    /// `0x19 0x01 ‖ domainSeparator ‖ hashStruct(order)`, 66 bytes. Its
+    /// Keccak-256 is [`Self::digest`]; see [`eip712`] for the types.
     pub fn signing_bytes(&self) -> OicResult<Vec<u8>> {
-        let mut out = b"oic-cosign/executor-order/v1".to_vec();
-        out.extend(canonical_bytes(self)?);
+        let mut out = b"\x19\x01".to_vec();
+        out.extend_from_slice(&eip712::domain_separator());
+        out.extend_from_slice(&eip712::hash_order(self)?);
         Ok(out)
     }
 
+    /// The EIP-712 digest the owner's signature recovers from.
     pub fn digest(&self) -> OicResult<Hash32> {
-        domain_hash("oic-cosign/executor-order/v1", self)
+        Ok(Hash32(eip712::keccak(&[&self.signing_bytes()?])))
+    }
+}
+
+/// EIP-712 typed data of an [`ExecutorOrder`] (D81, provisional until
+/// F01.02, uvm#2268, pins the order). The domain has no chain id, like the
+/// Solana order account's, because one order spans every chain.
+pub mod eip712 {
+    use super::{ExecutorOrder, ExecutorRole, OrderAction};
+    use oic_crypto_provider::NativeNonceSlot;
+    use oic_domain_types::OicResult;
+    use sha3::{Digest, Keccak256};
+
+    pub const DOMAIN_TYPE: &str = "EIP712Domain(string name,string version)";
+    pub const DOMAIN_NAME: &str = "UVM Executor Order";
+    pub const DOMAIN_VERSION: &str = "0-provisional";
+    pub const ACTION_TYPE: &str = "ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+    /// The primary type followed by the type it references, as EIP-712 requires.
+    pub const ORDER_TYPE: &str = "ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,\
+string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)\
+ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)";
+    /// An action's `nonceSlot` is this struct's hash, or zero without a slot.
+    pub const NONCE_SLOT_TYPE: &str = "NonceSlot(string network,string account,uint64 nonce)";
+
+    pub fn keccak(parts: &[&[u8]]) -> [u8; 32] {
+        let mut h = Keccak256::new();
+        parts.iter().for_each(|p| h.update(p));
+        h.finalize().into()
+    }
+
+    fn uint(v: u64) -> [u8; 32] {
+        let mut w = [0u8; 32];
+        w[24..].copy_from_slice(&v.to_be_bytes());
+        w
+    }
+
+    pub fn domain_separator() -> [u8; 32] {
+        keccak(&[&keccak(&[DOMAIN_TYPE.as_bytes()]), &keccak(&[DOMAIN_NAME.as_bytes()]), &keccak(&[DOMAIN_VERSION.as_bytes()])])
+    }
+
+    pub fn role_code(role: ExecutorRole) -> u8 {
+        match role {
+            ExecutorRole::Invocation => 0,
+            ExecutorRole::EvmExecution => 1,
+            ExecutorRole::SolanaExecution => 2,
+        }
+    }
+
+    pub fn hash_nonce_slot(slot: Option<&NativeNonceSlot>) -> [u8; 32] {
+        slot.map_or([0; 32], |s| keccak(&[&keccak(&[NONCE_SLOT_TYPE.as_bytes()]), &keccak(&[s.network.as_str().as_bytes()]), &keccak(&[s.account.as_bytes()]), &uint(s.nonce)]))
+    }
+
+    pub fn hash_action(a: &OrderAction) -> [u8; 32] {
+        keccak(&[&keccak(&[ACTION_TYPE.as_bytes()]), &uint(role_code(a.role).into()), &a.executor.0, &a.payload_digest.0, &hash_nonce_slot(a.nonce_slot.as_ref())])
+    }
+
+    pub fn hash_order(o: &ExecutorOrder) -> OicResult<[u8; 32]> {
+        let actions: Vec<[u8; 32]> = o.actions.iter().map(hash_action).collect();
+        let actions = keccak(&actions.iter().map(|a| &a[..]).collect::<Vec<_>>());
+        Ok(keccak(&[
+            &keccak(&[ORDER_TYPE.as_bytes()]),
+            &keccak(&[o.operation.as_str().as_bytes()]),
+            &o.wallet.0 .0,
+            &uint(o.wallet_revision),
+            &o.mandate.0,
+            &o.uih_root.0,
+            &keccak(&[o.grant_id.as_bytes()]),
+            &uint(o.action_expiry_height),
+            &actions,
+        ]))
+    }
+}
+
+/// Half the secp256k1 group order; a larger `s` is the malleable twin.
+const SECP256K1_HALF_ORDER: [u8; 32] = [
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x5d, 0x57, 0x6e, 0x73, 0x57, 0xa4, 0x50, 0x1d, 0xdf, 0xe9, 0x2f, 0x46, 0x68,
+    0x1b, 0x20, 0xa0,
+];
+
+/// The default [`OrderVerifier`] (D81): an EIP-712 signature `r ‖ s ‖ v`
+/// (65 bytes, `v` 27 or 28, low `s`) over [`ExecutorOrder::signing_bytes`]
+/// that recovers the enrolled owner's Ethereum address.
+pub struct Eip712OrderVerifier {
+    pub owner: [u8; 20],
+}
+
+impl Eip712OrderVerifier {
+    /// The Ethereum address of `signature` over `message`, refusing malleable
+    /// or malformed signatures.
+    pub fn recover(message: &[u8], signature: &SignatureBytes) -> OicResult<[u8; 20]> {
+        let bad = |d: &str| OicError::invalid_signature(format!("order signature: {d}"));
+        let b = signature.bytes.as_slice();
+        if signature.scheme != SchemeId::EcdsaSecp256k1Keccak256Prehashed || b.len() != 65 {
+            return Err(bad("not a 65-byte secp256k1 signature"));
+        }
+        let recid = match b[64] {
+            27 => 0,
+            28 => 1,
+            _ => return Err(bad("v is not 27 or 28")),
+        };
+        if b[32..64] > SECP256K1_HALF_ORDER[..] {
+            return Err(bad("high s"));
+        }
+        let sig = k256::ecdsa::Signature::from_slice(&b[..64]).map_err(|_| bad("malformed r or s"))?;
+        let recid = k256::ecdsa::RecoveryId::from_byte(recid).ok_or_else(|| bad("recovery id"))?;
+        let digest = eip712::keccak(&[message]);
+        let key = k256::ecdsa::VerifyingKey::recover_from_prehash(&digest, &sig, recid).map_err(|_| bad("no key recovers"))?;
+        let point = key.to_encoded_point(false);
+        let mut address = [0u8; 20];
+        address.copy_from_slice(&eip712::keccak(&[&point.as_bytes()[1..]])[12..]);
+        Ok(address)
+    }
+}
+
+impl OrderVerifier for Eip712OrderVerifier {
+    fn verify(&self, message: &[u8], signature: &SignatureBytes) -> OicResult<()> {
+        if Self::recover(message, signature)? != self.owner {
+            return Err(OicError::invalid_signature("order signature: not the enrolled owner"));
+        }
+        Ok(())
     }
 }
 
@@ -339,13 +459,10 @@ impl GrantGuard {
         g.expiry_height = g.expiry_height.min(seen.expiry_height);
         let g = *g;
         drop(all);
-        let expired = |expiry: u64| {
-            if GRANT_VALID_AT_EXPIRY {
-                g.head > expiry
-            } else {
-                g.head >= expiry
-            }
-        };
+        // D92: a grant expiring at 200 authorizes at 199 and refuses at 200,
+        // like [`crate::CosignExpectation::expiry_height`]. Order deadlines
+        // (D61, D64) are inclusive; this rule differs on purpose.
+        let expired = |expiry: u64| g.head >= expiry;
         if g.revoked {
             Err(ExecutorAbort::GrantRevoked)
         } else if expired(g.expiry_height) {

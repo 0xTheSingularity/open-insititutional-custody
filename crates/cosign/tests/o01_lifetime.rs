@@ -209,7 +209,7 @@ fn revocation_or_expiry_stops_further_shares_and_an_older_head_does_not_revive_t
         assert_eq!(err.abort, ExecutorAbort::ActionExpired { expiry_height: 180, head: 185 });
         events.push(json!({"event": "action_expired_at_185", "outcome": format!("{:?}", err.abort), "consumed": 0, "claims": 0}));
 
-        record("o01.10", json!({"role": role_name(role), "grant_expiry": GRANT_EXPIRY, "valid_at_expiry": GRANT_VALID_AT_EXPIRY, "events": events}));
+        record("o01.10", json!({"role": role_name(role), "grant_expiry": GRANT_EXPIRY, "rule": "D92 refuse at expiry", "events": events}));
     }
     assert_eq!(client.signatures.load(Ordering::SeqCst), 2, "one signature per order");
     assert_eq!(client.calls_after_disconnect.load(Ordering::SeqCst), 0, "zero later client rounds");

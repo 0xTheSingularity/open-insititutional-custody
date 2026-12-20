@@ -23,6 +23,92 @@ fn independent_hash<T: serde::Serialize>(domain: &str, v: &T) -> Hash32 {
     sha256(&bytes)
 }
 
+fn keccak(bytes: &[u8]) -> [u8; 32] {
+    use sha3::Digest;
+    sha3::Keccak256::digest(bytes).into()
+}
+
+/// The Ethereum address that signed `digest` (`r || s || v`, v 27 or 28),
+/// recovered with k256, not through the crate's verifier.
+fn recover_owner(digest: &[u8; 32], sig: &[u8]) -> Option<[u8; 20]> {
+    let s = k256::ecdsa::Signature::from_slice(&sig[..64]).ok()?;
+    let recid = k256::ecdsa::RecoveryId::from_byte(sig[64].checked_sub(27)?)?;
+    let key = k256::ecdsa::VerifyingKey::recover_from_prehash(digest, &s, recid).ok()?;
+    keccak(&key.to_encoded_point(false).as_bytes()[1..])[12..].try_into().ok()
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// D81: the order's EIP-712 encoding and the owner's signature equal a
+/// vector that eth-account produced (tests/fixtures/o01_order_eip712_vector.json),
+/// and the default verifier refuses a high-s twin, a bad v, another owner
+/// and a changed order.
+#[test]
+fn the_order_signature_is_eip712_and_matches_an_independent_vector() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("fixtures/o01_order_eip712_vector.json")).unwrap();
+    let field = |k: &str| unhex(v[k].as_str().unwrap());
+    let slot = |network: &str, account: &str, nonce| Some(NativeNonceSlot { network: NetworkId::unchecked(network), account: account.into(), nonce });
+    let slots = [None, slot("evm-11155111", &format!("0x{}", "ab".repeat(20)), 5), slot("solana-devnet", "8Wq7nonce/9Xvalue", 0)];
+    let order = ExecutorOrder {
+        operation: OperationFamilyId::unchecked("op-o01-eip712"),
+        wallet: RootId(Hash32([0x11; 32])),
+        wallet_revision: 7,
+        mandate: Hash32([0x22; 32]),
+        uih_root: Hash32([0x33; 32]),
+        grant_id: v["grant_id"].as_str().unwrap().into(),
+        action_expiry_height: 500,
+        actions: ExecutorRole::ALL
+            .into_iter()
+            .zip(slots)
+            .enumerate()
+            .map(|(r, (role, nonce_slot))| OrderAction { role, executor: Hash32([0xa0 + r as u8; 32]), payload_digest: Hash32([0xb0 + r as u8; 32]), nonce_slot })
+            .collect(),
+    };
+    for (r, a) in order.actions.iter().enumerate() {
+        assert_eq!(eip712::hash_nonce_slot(a.nonce_slot.as_ref()).to_vec(), unhex(v["nonce_slots"][r].as_str().unwrap()));
+    }
+    assert_eq!(eip712::domain_separator().to_vec(), field("domain_separator"));
+    assert_eq!(eip712::hash_order(&order).unwrap().to_vec(), field("struct_hash"));
+    assert_eq!(order.digest().unwrap().0.to_vec(), field("digest"));
+    let client = Client::new();
+    assert_eq!(client.address().to_vec(), field("owner"));
+    let signed = client.sign(&order).unwrap();
+    assert_eq!(signed.signature.bytes.as_slice(), field("signature").as_slice(), "RFC 6979 signatures agree byte for byte");
+
+    let verifier = client.verifier();
+    let msg = order.signing_bytes().unwrap();
+    verifier.verify(&msg, &signed.signature).unwrap();
+    let sig = |bytes: Vec<u8>| SignatureBytes { scheme: SchemeId::EcdsaSecp256k1Keccak256Prehashed, bytes: Bytes(bytes) };
+    // The high-s twin of the same signature: (r, n - s, v flipped).
+    let n = unhex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    let mut twin = signed.signature.bytes.as_slice().to_vec();
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let d = n[i] as i16 - twin[32 + i] as i16 - borrow;
+        twin[32 + i] = d.rem_euclid(256) as u8;
+        borrow = (d < 0) as i16;
+    }
+    twin[64] ^= 1;
+    assert!(twin[32..64] > unhex("7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0")[..], "the twin's s is high");
+    let mut bad_v = signed.signature.bytes.as_slice().to_vec();
+    bad_v[64] -= 27;
+    let mut other = order.clone();
+    other.action_expiry_height += 1;
+    let cases = [
+        ("high_s_twin", verifier.verify(&msg, &sig(twin))),
+        ("v_0_or_1", verifier.verify(&msg, &sig(bad_v))),
+        ("ed25519_scheme", verifier.verify(&msg, &SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: signed.signature.bytes.clone() })),
+        ("other_owner", Eip712OrderVerifier { owner: [0x42; 20] }.verify(&msg, &signed.signature)),
+        ("changed_order", verifier.verify(&other.signing_bytes().unwrap(), &signed.signature)),
+    ];
+    for (name, out) in cases {
+        assert_eq!(out.unwrap_err().code, ErrorCode::InvalidSignature, "{name}");
+    }
+    record("d81-order", json!({"digest": v["digest"], "owner": v["owner"], "refused": ["high_s_twin", "v_0_or_1", "ed25519_scheme", "other_owner", "changed_order"]}));
+}
+
 /// O01.01: verify the order once, disconnect the client, run all three
 /// roles; one order signature, zero later client calls, digests that match
 /// an independent computation, and no session involving the client.
@@ -33,12 +119,13 @@ fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
     let payloads = synthetic_payloads(1, "o01.01");
     let order = order(&auth, &payloads, "op-o01-01");
     let signed = client.sign(&order).unwrap();
-    // Verified once, independently, before the client goes away.
-    let vk = ed25519_dalek::VerifyingKey::from_bytes(&client.public_key()).unwrap();
-    let mut bytes = b"oic-cosign/executor-order/v1".to_vec();
-    bytes.extend(canonical_bytes(&order).unwrap());
-    vk.verify_strict(&bytes, &ed25519_dalek::Signature::from_slice(signed.signature.bytes.as_slice()).unwrap()).unwrap();
-    assert_eq!(order.digest().unwrap(), independent_hash("oic-cosign/executor-order/v1", &order));
+    // Verified once, independently, before the client goes away: k256
+    // recovers the owner from Keccak-256 of the EIP-712 bytes, hashed here.
+    let bytes = order.signing_bytes().unwrap();
+    assert_eq!(bytes.len(), 66);
+    assert_eq!(&bytes[..2], b"\x19\x01");
+    assert_eq!(recover_owner(&keccak(&bytes), signed.signature.bytes.as_slice()), Some(client.address()));
+    assert_eq!(order.digest().unwrap().0, keccak(&bytes));
     client.disconnect();
 
     for (n, role) in ExecutorRole::ALL.into_iter().enumerate() {
@@ -61,7 +148,7 @@ fn one_order_signature_then_three_roles_sign_with_the_client_disconnected() {
     assert_eq!(client.calls_after_disconnect.load(Ordering::SeqCst), 0, "no client call after the order");
     record(
         "o01.01-order",
-        json!({"order_digest": hex(&order.digest().unwrap().0), "signed_bytes_sha256": hex(&sha256(&bytes).0), "user_signatures": 1, "client_calls_after_disconnect": 0}),
+        json!({"order_digest": hex(&order.digest().unwrap().0), "eip712_preimage": hex(&bytes), "owner": hex(&client.address()), "user_signatures": 1, "client_calls_after_disconnect": 0}),
     );
 }
 
@@ -91,7 +178,7 @@ fn a_client_party_or_a_changed_mandate_or_revision_is_refused_before_signing() {
     let cases: [(&str, &SignedOrder, ExecutorAbort); 3] = [
         ("mandate", &signed[1], ExecutorAbort::OrderDiffers(OrderField::Mandate)),
         ("wallet_revision", &signed[2], ExecutorAbort::OrderDiffers(OrderField::WalletRevision)),
-        ("tampered_after_signing", &tampered, ExecutorAbort::OrderSignature(OicError::invalid_signature("order signature does not verify"))),
+        ("tampered_after_signing", &tampered, ExecutorAbort::OrderSignature(OicError::invalid_signature("order signature: not the enrolled owner"))),
     ];
     for (name, o, want) in cases {
         let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-01r-{name}")), role, o, p, &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();

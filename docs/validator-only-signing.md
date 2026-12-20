@@ -14,7 +14,7 @@ The code is `oic_cosign::executor` ([crates/cosign/src/executor.rs](../crates/co
 
 `ExecutorAuthorities` holds the approved binding of each role: key id, epoch, public key, roster, threshold, its one network, wallet and wallet revision. It refuses a key or key id shared with another role or with a C6, consensus or recovery key, a key allowed on more or fewer than one network, and a roster below the policy.
 
-The user signs an `ExecutorOrder` once. It names the operation, wallet, wallet revision, mandate, UIH root, grant, action expiry, and for each role the binding digest, the exact payload digest and the native nonce slot. Every validator checks the order, its own enrollment, membership and the grant when a session opens, claims the nonce slot, and only then starts the backend's plain threshold session. Before every later message it checks the sender, session, key epoch and grant again. The coordinator runs the same checks before contacting anyone, so a refused order claims nothing. It routes messages, aggregates, and accepts only a signature that verifies under the binding's public key. It has no user, client or recovery interface.
+The user signs an `ExecutorOrder` once, as EIP-712 typed data (D81). It names the operation, wallet, wallet revision, mandate, UIH root, grant, action expiry, and for each role the binding digest, the exact payload digest and the native nonce slot. Every validator checks the order, its own enrollment, membership and the grant when a session opens, claims the nonce slot, and only then starts the backend's plain threshold session. Before every later message it checks the sender, session, key epoch and grant again. The coordinator runs the same checks before contacting anyone, so a refused order claims nothing. It routes messages, aggregates, and accepts only a signature that verifies under the binding's public key. It has no user, client or recovery interface.
 
 ## What each test proves
 
@@ -33,14 +33,25 @@ Run `cargo test --locked -p oic-cosign --test 'o01_*' -- --nocapture`; each test
 | O01.09 [#2305](https://github.com/0xTheSingularity/uvm/issues/2305) | `o01_lifetime.rs` | Epoch-2 control verifies (and not under the epoch-1 key); a prior-epoch member is refused at open, and one that lies about its enrollment is refused at its first message; an order or coordinator holding the old descriptor is refused |
 | O01.10 [#2306](https://github.com/0xTheSingularity/uvm/issues/2306) | `o01_lifetime.rs` | Expiry 200: head 199 signs, 200 and 201 refuse; revocation or expiry before opening and between rounds stops every further share; head 199 replayed after 200 revives nothing; action expiry is separate |
 
-## Defaults that wait on a decision
+## Decisions applied
 
-| Default | Where | Decided by |
+| Decision | What the code does | Where |
 | --- | --- | --- |
-| Three of four validators per role | `AuthorityPolicy::REHEARSAL` | A01/K01 membership and thresholds (uvm #2197, #2218) |
-| A grant refuses at its expiry height, not after it | `GRANT_VALID_AT_EXPIRY = false` | K01.04 grant terms (uvm #2220) |
-| The order signature scheme | `OrderVerifier` trait; the tests use Ed25519 | F01.02 (uvm #2268) |
-| The order's fields and challenge inputs | `ExecutorOrder`, synthetic test values | F01.01, F01.04 (uvm #2267, #2270) |
+| D81: the order signature is EIP-712, pinned later by F01.02 (uvm #2268) | The owner signs `ExecutorOrder` as EIP-712 typed data under domain `UVM Executor Order` / `0-provisional`, with no chain id. `Eip712OrderVerifier` accepts only a 65-byte `r ‖ s ‖ v` with v 27 or 28 and low s that recovers the enrolled owner's address. oic-o02 verifies the same types | `executor::eip712`, `Eip712OrderVerifier`; vector `tests/fixtures/o01_order_eip712_vector.json`, made with eth-account |
+| D83: 3-of-4 validators per role | The default roster policy. The key ceremony sets the real members | `AuthorityPolicy::REHEARSAL` |
+| D92: a grant is invalid at its expiry height | Expiry 200 authorizes at 199 and refuses at 200. There is no switch | `GrantGuard::check` |
+
+The EIP-712 types are:
+
+```text
+ExecutorOrder(string operation,bytes32 wallet,uint64 walletRevision,bytes32 mandate,bytes32 uihRoot,string grantId,uint64 actionExpiryHeight,ExecutorAction[] actions)
+ExecutorAction(uint8 role,bytes32 executor,bytes32 payloadDigest,bytes32 nonceSlot)
+NonceSlot(string network,string account,uint64 nonce)
+```
+
+`role` is 0 for invocation, 1 for EVM and 2 for Solana. `nonceSlot` is the `NonceSlot` struct hash, or zero when there is no slot. `grantId` is the lowercase hex of the 32-byte grant hash. `executor` is the `ExecutorBinding` digest, and `payloadDigest` is `payload_digest(payload)`.
+
+The EVM order account (`Mandate`, domain `UVM OrderAccount`) and the Solana order account (`SolanaOrder`, domain `UVM Solana Order Account`) still each verify their own struct. One signature cannot cover all three until F01.02 freezes a single order.
 
 ## Open
 
