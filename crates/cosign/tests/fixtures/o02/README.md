@@ -8,6 +8,7 @@ and otherwise fails when a file differs.
 | File | Ticket | What it holds |
 |---|---|---|
 | `binding-v1.txt` | O02.01 (#2337) | v1 encoding of the reference binding and its commitment, checked against a hand-written encoder and `sha2`. The layout table is on `oic_cosign::release0::ReservationBinding`. |
+| `order-eip712.txt` | D81 | The EIP-712 `ExecutorOrder` (domain "UVM Executor Order", "0-provisional", shared with oic-o01): domain separator, struct hash, digest, owner address and signature, recomputed with `alloy-primitives` and recovered with alloy. |
 | `recovery-trace.txt` | O02.04 (#2340) | Target slot 90: no retry while absence is known only through 89, one fresh invocation at 90, one recovered reservation for a lost response, before and after a restart. |
 | `finalized-cut.json` | O02.05 (#2341) | The positive bundle: eight records of one cut at height 100 (reservation 90, durable 100, head 104, expiry 200). |
 | `finalized-cut.hashes` | O02.05 | SHA-256 of the JSON, the state root and each record digest, recomputed with `sha2`. |
@@ -24,5 +25,6 @@ fixture `crates/one-time-state-ledger/tests/fixtures/v1-ledger.log`
 (SHA-256 `fa4d4387…5a9d`).
 
 The state root stands in for ETO's authenticated state commitment. O05 wires
-the production proof; the formats are proposals that Protocol and OIC must
-approve.
+the production proof. The binding layout (D80), candidate digest (D82) and
+EIP-712 order (D81) are approved defaults; F01.02 (uvm#2268) may still
+replace the order's provisional version.

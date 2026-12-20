@@ -44,7 +44,8 @@
 //!   candidate digest in one durable entry. The identical claim again is a
 //!   no-op; another operation at the slot, the operation at another slot,
 //!   another digest at the same slot (a fee-only change included), and a
-//!   slot already claimed without a digest are refused, across restarts.
+//!   slot already claimed without a digest are refused, across restarts
+//!   (decision D79).
 //!   [`OneTimeStateLedger::record_bound_signature`] records the signature a
 //!   session completed with, once, so recovery returns it instead of signing
 //!   again; [`OneTimeStateLedger::bound_nonce`] reads both back.
@@ -120,15 +121,6 @@ pub const OP_TOMBSTONE: &str = "tombstone";
 
 /// Log format identifier, carried in every log entry.
 pub const LOG_FORMAT: &str = "oic-one-time-state-log/v1";
-
-/// Whether a digest-bound claim may take over a slot the same operation
-/// already claimed through the generic `claim_native_nonce` (no digest).
-///
-/// Default `false`: the generic claim allows fee bumps, so shares for other
-/// bytes at that slot may already exist, and pinning a digest afterwards
-/// proves nothing. Decision for Naman (O02.08, uvm#2344); `true` lets a
-/// ledger move an in-flight operation into the Release 0 profile.
-pub const BOUND_CLAIM_ADOPTS_GENERIC_CLAIM: bool = false;
 
 /// Log format of entries that carry a digest-bound nonce claim or its
 /// signature (O02.08, O02.10). Every other entry keeps [`LOG_FORMAT`].
@@ -344,10 +336,11 @@ impl LedgerState {
                 format!("native nonce slot {slot_id} is bound to other candidate bytes for operation {}; changed bytes at the same nonce are refused", claim.operation)
             }));
         }
+        // A slot claimed without a digest is never adopted (decision D79):
+        // the generic claim allows fee bumps, so shares for other bytes at
+        // that slot may already exist, and pinning a digest later proves
+        // nothing.
         if let Some(bound) = self.nonce_claims.get(&slot_id) {
-            if BOUND_CLAIM_ADOPTS_GENERIC_CLAIM && *bound == claim.operation {
-                return Ok(Some(Mutation::ClaimBoundNonce { claim: claim.clone() }));
-            }
             return Err(OicError::resource_conflict(format!(
                 "native nonce slot {slot_id} is claimed for operation {bound} without a candidate digest; a digest-bound claim cannot adopt it"
             )));
