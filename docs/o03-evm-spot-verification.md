@@ -31,7 +31,7 @@ scripts/o03-k02-order-account-check.sh   # K02's real OrderAccount, fetched from
 
 ## The K02 call the adapter expects
 
-`SpotPolicy::k02_abi` selects the funded-contract ABI. The default, `K02Abi::OrderAccountExecuteSwap`, is K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `a9eff9757` on `r0/pkg-evm-order-account`, provisional). The executor calls one of three typed functions, each with a desk-signed EIP-712 mandate encoded inline as a static tuple:
+`SpotPolicy::k02_abi` selects the funded-contract ABI. The default, `K02Abi::OrderAccountExecuteSwap`, is K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `fcda29af9` on `r0/pkg-evm-order-account`, provisional). The executor calls one of three typed functions, each with a desk-signed EIP-712 mandate encoded inline as a static tuple:
 
 | Call | Selector | Mandate | What the account calls |
 | --- | --- | --- | --- |
@@ -46,7 +46,7 @@ Swaps use four venue kinds (D47):
 | 0 | Uniswap V3 SwapRouter, PancakeSwap V3 SwapRouter | `exactInputSingle` with deadline (`0x414bf389`) | exact approve, cleared after |
 | 1 | Uniswap SwapRouter02, PancakeSwap SmartRouter | `exactInputSingle` (`0x04e45aaf`) | exact approve, cleared after |
 | 2 | Uniswap and PancakeSwap Universal Routers | `execute(bytes,bytes[],uint256)` with one `V3_SWAP_EXACT_IN` and `payerIsUser = false` | exact transfer to the router; no Permit2 allowance |
-| 3 | Aerodrome (Base) | `swapExactTokensForTokens` over one route; `fee` is the stable flag, `pool` the factory | exact approve, cleared after |
+| 3 | Aerodrome (Base) | `swapExactTokensForTokens` over one route; `fee` is the stable flag (above 1 is no route, `BadVenue`), `pool` the factory | exact approve, cleared after |
 
 `verify_spot_action` refuses a swap or burn unless all of these hold:
 
@@ -115,8 +115,8 @@ The token, router, factory, messenger and portal addresses are the mainnet deplo
 | D63 | Exact min out | K02 requires `amountOutMinimum == floor` with no switch, and so does the adapter under `OrderAccount`. `allow_stricter_min_out` (default `false`) applies only to the legacy batch. |
 | D73 | Refuse a starting allowance | `allow_starting_allowance` defaults to `false`; under `OrderAccount` it is always refused. |
 | D74 | One exact credit per asset | `allow_split_delivery_credits` defaults to `false`. |
-| D75 | K02 adds typed CCTP burn and portal calls; PancakeSwap v2 drops | `K02Abi::OrderAccountExecuteSwap` is the default and decodes `executeSwap`, `executeBurn` and `executeDeposit` at `a9eff9757`. `LegacyExecuteBatch` stays off by default, because removing it would delete the PancakeSwap v2, CCTP and fallback tests. |
-| D76 | Aliased contract sender | `fallback::effective_base_caller` always applies the OP Stack alias, with no switch. `verify_k02_deposit` requires the Base account's `l1Counterpart` to be the L1 funded account, which K02 `a9eff9757` admits as a caller. |
+| D75 | K02 adds typed CCTP burn and portal calls; PancakeSwap v2 drops | `K02Abi::OrderAccountExecuteSwap` is the default and decodes `executeSwap`, `executeBurn` and `executeDeposit` at `fcda29af9`. `LegacyExecuteBatch` stays off by default, because removing it would delete the PancakeSwap v2, CCTP and fallback tests. |
+| D76 | Aliased contract sender | `fallback::effective_base_caller` always applies the OP Stack alias, with no switch. `verify_k02_deposit` requires the Base account's `l1Counterpart` to be the L1 funded account, which K02 `fcda29af9` admits as a caller. |
 | D85 | Entitlement = OIC reservation id | `verify_order_account` requires `mandate.entitlement == order.reservation_id`. |
 | D86 | Mapping digest pinned per venue | The profile's `OrderAccountVenue::mapping_digest` must hash into the mandate's venue id. |
 
@@ -126,7 +126,7 @@ The token, router, factory, messenger and portal addresses are the mainnet deplo
 
 * The uvm sidecar side of O03.02 (`wallet/eto-signer/src/protocol.rs`, `engine.rs`, `tests/sidecar.rs`) is off limits to this package; `mpc-reservations` owns `wallet/`. The cosign binding it needs is in place.
 * W01 must re-check the recovered sender on the assembled transaction and record profile digests (O03.03 and O03.01).
-* K02 owns the funded contract. The adapter matches `OrderAccount` at `a9eff9757`, and a new K02 revision needs the vector copy and the script rerun.
+* K02 owns the funded contract. The adapter matches `OrderAccount` at `fcda29af9`, and a new K02 revision needs the vector copy and the script rerun.
 * PancakeSwap v2 drops from release 0 (D75); `OrderAccount` never calls it.
 * K02's `DeliveryClaim` (K02.08) is an on-chain claim: an 11-field `Claim`, an id of `keccak256(abi.encode(TAG, chainid, contract, claim))`, provider-only staging and separate token and native beneficiaries. `spot/delivery.rs` (O03.09) is an off-chain state machine over credit evidence. It does not yet decode `DeliveryClaim` calls or events.
 * Staffing, independent review and the BNB issuer, backing, mint-control and desk decisions (O03.07) need Naman.

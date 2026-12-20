@@ -599,15 +599,22 @@ pub fn recover_mandate_signer(m: &Mandate, signature: &[u8]) -> OicResult<Addres
     recover_signer(&m.digest(), signature)
 }
 
+/// K02 `BadVenue`: for Aerodrome (kind 3) `fee` is the stable flag, so
+/// any value above 1 names no route (uvm `fcda29af9`).
+pub fn check_aerodrome_fee(m: &Mandate) -> OicResult<()> {
+    if m.venue_kind == KIND_AERODROME && m.fee > 1 {
+        return Err(OicError::scope(format!("Aerodrome mandate fee {} is not a stable flag (0 or 1): no route", m.fee)));
+    }
+    Ok(())
+}
+
 /// `OrderAccount.venueCall`: the exact venue call a mandate permits for
 /// `amount_in` at output floor `floor`. Kind 2 sends one
 /// `V3_SWAP_EXACT_IN` with `payerIsUser = false`, after the account
 /// transfers exactly `amount_in` to the router.
 pub fn venue_call(m: &Mandate, floor: u128, amount_in: u128) -> OicResult<Vec<u8>> {
     let hop = if m.venue_kind == KIND_AERODROME {
-        if m.fee > 1 {
-            return Err(OicError::unverifiable(format!("Aerodrome stable flag {} is not 0 or 1", m.fee)));
-        }
+        check_aerodrome_fee(m)?;
         Hop::Aerodrome { token_in: m.token_in, token_out: m.token_out, stable: m.fee == 1, factory: m.pool }
     } else {
         Hop::V3 { token_in: m.token_in, token_out: m.token_out, fee: m.fee }
@@ -630,6 +637,7 @@ pub fn venue_call(m: &Mandate, floor: u128, amount_in: u128) -> OicResult<Vec<u8
 /// fee tier or stable flag, recipient, router deadline, `amountOutMinimum
 /// == floor` (D63), a zero price limit, one hop and the encoding.
 pub fn check_venue_call(m: &Mandate, floor: u128, call: &[u8]) -> OicResult<RouterSwap> {
+    check_aerodrome_fee(m)?;
     let s = decode_router_call(kind_family(m.venue_kind)?, call)?;
     if s.payer_is_user {
         return Err(OicError::unverifiable("Universal Router payerIsUser must be false: K02 transfers exactly amountIn and never grants Permit2"));

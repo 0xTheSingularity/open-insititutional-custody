@@ -778,3 +778,35 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
     let bad = encode_execute_deposit(&ExecuteDeposit { mandate: mandate.clone(), signature: sig, data: payload.clone() });
     assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::InvalidSignature);
 }
+
+/// K02 `fcda29af9`: a kind-3 mandate's fee is the stable flag. The vector's
+/// `calls.aerodromeMandate` block (fee 0, pool = factory) builds the
+/// vector's Aerodrome call; any fee above 1 is no route (`BadVenue`).
+#[test]
+fn aerodrome_mandate_block_and_fee_above_one() {
+    let (v, base) = k02_vector();
+    let block = &v["calls"]["aerodromeMandate"];
+    let mut m = base.clone();
+    m.venue_kind = block["venueKind"].as_u64().unwrap() as u8;
+    m.fee = block["fee"].as_u64().unwrap() as u32;
+    m.pool = addr(block["pool"].as_str().unwrap());
+    assert_eq!(m.venue_kind, KIND_AERODROME);
+    let floor = m.output_floor().unwrap();
+    let amount_in = u128::from(v["calls"]["amountIn"].as_u64().unwrap());
+    let call = hexv(&v["calls"]["aerodrome"]);
+    assert_eq!(venue_call(&m, floor, amount_in).unwrap(), call);
+    check_venue_call(&m, floor, &call).unwrap();
+    // fee 1 (stable) is a route; fee 2 and 500 are not.
+    m.fee = 1;
+    venue_call(&m, floor, amount_in).unwrap();
+    for fee in [2, 500] {
+        m.fee = fee;
+        assert_eq!(venue_call(&m, floor, amount_in).unwrap_err().code, ErrorCode::ScopeMismatch, "fee {fee}");
+        assert_eq!(check_venue_call(&m, floor, &call).unwrap_err().code, ErrorCode::ScopeMismatch, "fee {fee}");
+        assert_eq!(check_aerodrome_fee(&m).unwrap_err().code, ErrorCode::ScopeMismatch);
+    }
+    // Other kinds use fee as a fee tier and are not affected.
+    m.venue_kind = KIND_SWAP_ROUTER_02;
+    m.fee = 500;
+    check_aerodrome_fee(&m).unwrap();
+}
