@@ -13,7 +13,7 @@ use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::spot::action::{encode_approve, encode_k02_action, ExecutorCall, K02Action};
 use oic_adapter_evm::spot::assets::{AssetExpectation, Representation, UthAssetEntry, UthManifest, UTH_MANIFEST_SCHEMA_VERSION};
 use oic_adapter_evm::spot::envelope::{native_balance_key, EnvelopeExpectation};
-use oic_adapter_evm::spot::order_account::{encode_execute_swap, signature_bytes, ExecuteSwap, Mandate};
+use oic_adapter_evm::spot::order_account::{encode_execute_burn, encode_execute_swap, signature_bytes, BurnMandate, ExecuteBurn, ExecuteSwap, Mandate, KIND_SWAP_ROUTER_02};
 use oic_adapter_evm::spot::profile::*;
 use oic_adapter_evm::spot::swap::{encode_exact_input_single, encode_swap_exact_tokens_for_tokens, ExactInputSingle, SwapExactTokensForTokens};
 use oic_adapter_evm::spot::*;
@@ -362,16 +362,20 @@ pub struct Scenario {
     pub action: K02Action,
     pub tx: Eip1559Tx,
     pub policy: SpotPolicy,
-    /// The K02 `OrderAccount.executeSwap` call; `None` sends `action` instead.
+    /// The K02 `OrderAccount.executeSwap` call.
     pub swap: Option<ExecuteSwap>,
+    /// The K02 `OrderAccount.executeBurn` call. With neither, the
+    /// scenario sends the legacy `action`.
+    pub burn: Option<ExecuteBurn>,
 }
 
 impl Scenario {
     pub fn bytes(&self) -> Vec<u8> {
         let mut tx = self.tx.clone();
-        tx.data = match &self.swap {
-            Some(call) => encode_execute_swap(call),
-            None => encode_k02_action(&self.action),
+        tx.data = match (&self.swap, &self.burn) {
+            (Some(call), _) => encode_execute_swap(call),
+            (None, Some(call)) => encode_execute_burn(call),
+            (None, None) => encode_k02_action(&self.action),
         };
         EvmTx::Type2(tx).encode_unsigned()
     }
@@ -398,8 +402,17 @@ impl Scenario {
 
     /// Re-sign the mandate with the desk key.
     pub fn resign(&mut self) {
-        let call = self.swap.as_mut().expect("an OrderAccount scenario");
-        call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+        if let Some(call) = self.swap.as_mut() {
+            call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+        }
+        if let Some(call) = self.burn.as_mut() {
+            call.signature = signature_bytes(&sign(&desk_sk(), &call.mandate.digest()));
+        }
+    }
+
+    /// The burn mandate, for edits; call [`Self::resign`] afterwards.
+    pub fn burn_mandate(&mut self) -> &mut BurnMandate {
+        &mut self.burn.as_mut().expect("an OrderAccount burn scenario").mandate
     }
 
     /// Edit the reserved OrderAccount terms.
@@ -437,6 +450,7 @@ fn scenario(net: Net, action: SpotActionKind, input: AssetExpectation, input_uni
         // These scenarios send the legacy `execute` batch.
         policy: SpotPolicy { k02_abi: K02Abi::LegacyExecuteBatch, ..SpotPolicy::default() },
         swap: None,
+        burn: None,
     }
 }
 
@@ -617,7 +631,11 @@ pub fn order_account_scenario(net: Net) -> Scenario {
     profile.order_account = Some(OrderAccountDeployment {
         owner: Bytes(desk().to_vec()),
         destination: Bytes(destination(net).to_vec()),
+        l1_counterpart: (net == Net::Base).then(|| Bytes(Net::Ethereum.funded().to_vec())),
+        burns: vec![],
+        portals: vec![],
         venues: vec![OrderAccountVenue {
+            kind: KIND_SWAP_ROUTER_02,
             router: Bytes(router.to_vec()),
             spender: Bytes(router.to_vec()),
             pool: Bytes(pool.to_vec()),
@@ -634,6 +652,7 @@ pub fn order_account_scenario(net: Net) -> Scenario {
         entitlement: RESERVATION,
         branch: BRANCH,
         order_nonce: ORDER_NONCE,
+        venue_kind: KIND_SWAP_ROUTER_02,
         mapping_digest: MAPPING_DIGEST,
         router,
         spender: router,
@@ -694,6 +713,7 @@ pub fn order_account_scenario(net: Net) -> Scenario {
         tx: outer_tx(net, vec![]),
         policy: SpotPolicy::default(),
         swap: Some(ExecuteSwap { mandate, signature: vec![], fee, venue_call }),
+        burn: None,
     };
     s.resign();
     s
@@ -702,4 +722,83 @@ pub fn order_account_scenario(net: Net) -> Scenario {
 /// Re-pin the scenario's reservation to its (edited) first profile.
 pub fn repin(s: &mut Scenario) {
     s.order.profile_ref = Some(profile_ref(&s.enrolled[0]));
+}
+
+/// Synthetic authenticated Solana destination for K02 burns.
+pub fn burn_recipient() -> oic_adapter_evm::spot::cctp::SolanaRecipient {
+    oic_adapter_evm::spot::cctp::SolanaRecipient { owner: [0x0a; 32], mint: [0x55; 32], token_program: [0x06; 32], token_account: [0x27; 32], account_exists: true }
+}
+
+/// The relay pinned as destination caller (D14).
+pub const RELAY: [u8; 32] = [0xc8; 32];
+pub const BURN_UNITS: u64 = 99_400_000;
+pub const BURN_MAX_FEE: u128 = 10_000;
+
+pub fn burn_terms() -> oic_adapter_evm::spot::cctp::BurnTerms {
+    use oic_adapter_evm::spot::cctp::*;
+    BurnTerms {
+        amount: u128::from(BURN_UNITS),
+        destination_domain: SOLANA_DOMAIN,
+        recipient: burn_recipient(),
+        approved_mint: [0x55; 32],
+        caller: CallerPolicy::Pinned(RELAY),
+        max_fee_ceiling: BURN_MAX_FEE,
+        finality_threshold: 1000,
+        account_creation_permitted: false,
+    }
+}
+
+/// O03.08 under K02 `OrderAccount.executeBurn`: 99.4 USDC burned on Base
+/// to the authenticated Solana token account, caller pinned to the relay.
+pub fn order_account_burn_scenario() -> Scenario {
+    let net = Net::Base;
+    let mut s = cctp_scenario(BURN_UNITS, vec![], burn_terms());
+    s.policy = SpotPolicy::default();
+    let p = &mut s.enrolled[0];
+    p.order_account = Some(OrderAccountDeployment {
+        owner: Bytes(desk().to_vec()),
+        destination: Bytes(destination(net).to_vec()),
+        l1_counterpart: Some(Bytes(Net::Ethereum.funded().to_vec())),
+        venues: vec![],
+        burns: vec![OrderAccountBurnRoute {
+            messenger: Bytes(addr(TOKEN_MESSENGER_V2).to_vec()),
+            burn_token: Bytes(addr(BASE_USDC).to_vec()),
+            destination_domain: 5,
+            mint_recipient: Hash32([0x27; 32]),
+            destination_caller: Hash32(RELAY),
+        }],
+        portals: vec![],
+    });
+    repin(&mut s);
+    s.order.order_account = Some(OrderAccountTerms {
+        grant_id: GRANT_ID,
+        branch: BRANCH,
+        order_nonce: ORDER_NONCE,
+        mapping_digest: [0; 32],
+        fee_units: 0,
+        max_fee_units: 0,
+        fee_recipient: [0; 20],
+        net_min_out_units: 0,
+        max_outside_cost_units: 0,
+    });
+    let mandate = BurnMandate {
+        network: net.chain_id(),
+        account: net.funded(),
+        grant_id: GRANT_ID,
+        entitlement: RESERVATION,
+        branch: BRANCH,
+        order_nonce: ORDER_NONCE,
+        messenger: addr(TOKEN_MESSENGER_V2),
+        burn_token: addr(BASE_USDC),
+        amount: u128::from(BURN_UNITS),
+        destination_domain: 5,
+        mint_recipient: [0x27; 32],
+        destination_caller: RELAY,
+        max_fee: BURN_MAX_FEE,
+        min_finality_threshold: 1000,
+        deadline: DEADLINE,
+    };
+    s.burn = Some(ExecuteBurn { mandate, signature: vec![] });
+    s.resign();
+    s
 }

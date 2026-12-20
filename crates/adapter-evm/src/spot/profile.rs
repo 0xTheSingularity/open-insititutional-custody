@@ -100,20 +100,46 @@ pub struct SpotProfile {
 /// One `OrderAccount.Venue` the account was constructed with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderAccountVenue {
+    /// Venue kind 0 to 3 (`order_account::KIND_*`).
+    pub kind: u8,
     /// Router the venue call goes to (20 bytes).
     pub router: Bytes,
     /// Spender the account approves (20 bytes).
     pub spender: Bytes,
-    /// Pool (20 bytes).
+    /// Pool (20 bytes); the pool factory for Aerodrome (kind 3).
     pub pool: Bytes,
     /// Input token (20 bytes).
     pub token_in: Bytes,
     /// Output token (20 bytes).
     pub token_out: Bytes,
-    /// Fee tier.
+    /// Fee tier; the stable flag (0 or 1) for Aerodrome.
     pub fee: u32,
     /// UTH mapping digest of this route.
     pub mapping_digest: Hash32,
+}
+
+/// One `OrderAccount.BurnRoute` the account was constructed with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAccountBurnRoute {
+    /// TokenMessengerV2 (20 bytes).
+    pub messenger: Bytes,
+    /// Burned token (20 bytes).
+    pub burn_token: Bytes,
+    /// CCTP destination domain.
+    pub destination_domain: u32,
+    /// Mint recipient.
+    pub mint_recipient: Hash32,
+    /// Destination caller (the relay, D14).
+    pub destination_caller: Hash32,
+}
+
+/// One `OrderAccount.PortalRoute` the account was constructed with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderAccountPortalRoute {
+    /// OptimismPortal (20 bytes).
+    pub portal: Bytes,
+    /// L2 target (20 bytes).
+    pub to: Bytes,
 }
 
 /// The reviewed immutables of a K02 `OrderAccount`: who signs mandates,
@@ -125,23 +151,33 @@ pub struct OrderAccountDeployment {
     pub owner: Bytes,
     /// `destination`, the fixed exit (20 bytes).
     pub destination: Bytes,
+    /// The constructor `l1Counterpart`: the L1 funded account whose OP
+    /// alias may submit mandates on this L2 (D76). `None` on L1.
+    #[serde(default)]
+    pub l1_counterpart: Option<Bytes>,
     /// The constructor `venues`.
     pub venues: Vec<OrderAccountVenue>,
+    /// The constructor `burns`.
+    #[serde(default)]
+    pub burns: Vec<OrderAccountBurnRoute>,
+    /// The constructor `portals`.
+    #[serde(default)]
+    pub portals: Vec<OrderAccountPortalRoute>,
 }
 
 /// Which K02 funded-contract ABI the outer transaction calls (decision D75).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum K02Abi {
-    /// K02's `OrderAccount.executeSwap(Mandate, bytes, uint256, bytes)`
-    /// (uvm `contracts/evm/src/OrderAccount.sol` at `193e43fb2`): one
-    /// desk-signed mandate and one `exactInputSingle`; the account approves
-    /// and clears itself. Only [`SpotActionKind::UniswapV3ExactInputSingle`].
+    /// K02's `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at
+    /// `a9eff9757`): `executeSwap` over venue kinds 0 to 3, `executeBurn`
+    /// and `executeDeposit`, each with a desk-signed mandate. The ruled
+    /// default (D75).
     #[default]
     OrderAccountExecuteSwap,
     /// The earlier O03 fixture shape `execute(bytes32, uint256,
     /// (address,uint256,bytes)[])` with an explicit approve, use, clear
-    /// batch. Needed for PancakeSwap v2 and the CCTP burn, which
-    /// `OrderAccount` does not call.
+    /// batch. A rejected path (D75), kept off by default so its PancakeSwap
+    /// v2, CCTP and fallback tests keep running.
     LegacyExecuteBatch,
 }
 
@@ -220,5 +256,7 @@ pub struct SpotPolicy {
     /// transfers. Default `false`: one exact credit per asset.
     pub allow_split_delivery_credits: bool,
     /// O03.05 / D75: the funded-contract ABI. Default: K02 `OrderAccount`.
+    /// `allow_stricter_min_out` and `allow_starting_allowance` apply only
+    /// to the legacy batch; `OrderAccount` reverts in both cases.
     pub k02_abi: K02Abi,
 }

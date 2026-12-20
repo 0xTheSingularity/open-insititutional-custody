@@ -14,7 +14,7 @@
 # temporary directory and changes nothing in either repository.
 set -euo pipefail
 
-UVM_REF="${UVM_REF:-193e43fb2}"
+UVM_REF="${UVM_REF:-a9eff9757}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -68,9 +68,22 @@ contract AdapterCalldataTest is Test {
         deployCodeTo("OrderAccountMocks.sol:MockToken", abi.encode("WETH", uint8(18)), m.tokenOut);
         deployCodeTo("OrderAccountMocks.sol:MockRouter", "", m.router);
         OrderAccount.Venue[] memory venues = new OrderAccount.Venue[](1);
-        venues[0] = OrderAccount.Venue(m.router, m.spender, m.pool, m.tokenIn, m.tokenOut, m.fee, m.mappingDigest);
+        venues[0] =
+            OrderAccount.Venue(m.venueKind, m.router, m.spender, m.pool, m.tokenIn, m.tokenOut, m.fee, m.mappingDigest);
         address owner = vm.parseJsonAddress(j, ".owner");
-        deployCodeTo("OrderAccount.sol:OrderAccount", abi.encode(owner, destination, executor, venues), m.account);
+        deployCodeTo(
+            "OrderAccount.sol:OrderAccount",
+            abi.encode(
+                owner,
+                destination,
+                executor,
+                address(0),
+                venues,
+                new OrderAccount.BurnRoute[](0),
+                new OrderAccount.PortalRoute[](0)
+            ),
+            m.account
+        );
         account = OrderAccount(payable(m.account));
         assertEq(account.mandateDigest(m), vm.parseJsonBytes32(j, ".digest"));
         MockToken(m.tokenIn).mint(m.account, 100_000_000);
