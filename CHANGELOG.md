@@ -9,7 +9,9 @@ the [GitHub releases page](https://github.com/0xTheSingularity/open-insititution
 **One-time state ledger v2 is roll-forward only (0xTheSingularity/uvm#2135).**
 `oic-one-time-state-ledger` now records a digest-bound nonce claim and the
 signature its session completed with, so a restarted validator returns the
-recorded signature instead of signing again. Those entries use the log format
+recorded signature instead of signing again. A generic `claim_native_nonce`
+on a digest-bound slot is now refused, even for the same operation, so every
+signer sharing the ledger is held to the bound candidate digest (D96). Those entries use the log format
 `oic-one-time-state-log/v2`; every other entry keeps the v1 format and its
 exact bytes, so an existing log opens unchanged. **An older binary refuses a
 log that holds any v2 entry** with `RecoveryRequired`. Once a validator has

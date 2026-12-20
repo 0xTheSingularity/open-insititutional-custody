@@ -119,13 +119,18 @@ fn o02_08_generic_and_bound_claims_do_not_adopt_each_other() {
     // A slot claimed without a digest cannot become digest-bound.
     ledger.claim_native_nonce(&slot(1), &op("legacy")).unwrap();
     conflict(ledger.claim_bound_nonce(&claim("legacy", 1, 0xaa)));
-    // A digest-bound slot answers the generic retry of its own pair as a
-    // no-op (backends call it before a share), and nothing else.
+    // A digest-bound slot refuses every generic claim, its own operation
+    // included: a generic claim carries no digest, so another signer sharing
+    // the ledger could sign other bytes at the nonce (decision D96). Only
+    // the identical bound claim is answered, as a no-op.
     ledger.claim_bound_nonce(&claim("op-r0", 2, 0xbb)).unwrap();
     let seq = ledger.sequence();
-    ledger.claim_native_nonce(&slot(2), &op("op-r0")).unwrap();
-    assert_eq!(ledger.sequence(), seq);
-    assert_eq!(ledger.bound_nonce(&slot(2)).unwrap().unwrap().claim.candidate_digest, Hash32([0xbb; 32]), "the generic retry kept the digest");
+    conflict(ledger.claim_native_nonce(&slot(2), &op("op-r0")));
+    conflict(ledger.claim_native_nonce(&slot(2), &op("other")));
+    conflict(ledger.claim_native_nonce(&slot(3), &op("op-r0")));
+    ledger.claim_bound_nonce(&claim("op-r0", 2, 0xbb)).unwrap();
+    assert_eq!(ledger.sequence(), seq, "refusals and the identical retry write nothing");
+    assert_eq!(ledger.bound_nonce(&slot(2)).unwrap().unwrap().claim.candidate_digest, Hash32([0xbb; 32]), "the digest is unchanged");
     conflict(ledger.claim_bound_nonce(&claim("op-r0", 2, 0xbc)));
 }
 

@@ -45,7 +45,10 @@
 //!   no-op; another operation at the slot, the operation at another slot,
 //!   another digest at the same slot (a fee-only change included), and a
 //!   slot already claimed without a digest are refused, across restarts
-//!   (decision D79).
+//!   (decision D79). In the other direction, `claim_native_nonce` on a
+//!   digest-bound slot is refused, even for the same operation: it carries
+//!   no digest, so a signer sharing the ledger must claim with
+//!   `claim_bound_nonce` and the same digest (decision D96).
 //!   [`OneTimeStateLedger::record_bound_signature`] records the signature a
 //!   session completed with, once, so recovery returns it instead of signing
 //!   again; [`OneTimeStateLedger::bound_nonce`] reads both back.
@@ -310,6 +313,17 @@ impl LedgerState {
     /// `None` when the slot and the operation are already bound to each
     /// other (a retry or a fee bump).
     fn plan_claim(&self, slot_id: &str, operation: &OperationFamilyId) -> OicResult<Option<Mutation>> {
+        // A generic claim carries no candidate digest, so it can never match
+        // a digest-bound slot (decision D96): allowing even the same
+        // operation would let another signer sharing this ledger sign other
+        // bytes at that nonce. Such a signer claims with
+        // `claim_bound_nonce` and the same digest instead.
+        if let Some(held) = self.bound.get(slot_id) {
+            return Err(OicError::resource_conflict(format!(
+                "native nonce slot {slot_id} is bound to operation {} and one candidate digest; a claim without that digest is refused",
+                held.claim.operation
+            )));
+        }
         match (self.nonce_claims.get(slot_id), self.operation_claims.get(operation)) {
             (Some(bound), _) if bound != operation => Err(OicError::resource_conflict(format!(
                 "native nonce slot {slot_id} is bound to operation {bound}; a different operation at the same nonce is refused"

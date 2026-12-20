@@ -1558,3 +1558,59 @@ fn o02_10_the_validator_records_its_signature_and_answers_a_restart_with_it() {
     let va = ExecutorValidator::new(&vs[0], &EvmAdapter, &ledger, Epoch(1));
     assert_eq!(va.complete(&SigningSessionId::unchecked("none"), &[]).unwrap_err().code(), "completion:NotFound");
 }
+
+// ---------------------------------------------------------------------------
+// D96: the digest-bound claim holds every signer that shares the ledger
+// ---------------------------------------------------------------------------
+
+/// The o01 executor and o05 finalized executor claim a slot with
+/// `claim_native_nonce(slot, operation)`, which carries no candidate digest.
+/// On a slot a release0 validator bound to a digest, that claim is refused
+/// for any operation, its own included, so a fee-bumped or otherwise changed
+/// candidate cannot be signed at the nonce through another path. The
+/// reverse order is refused too (D79).
+#[test]
+fn o02_08_a_bound_slot_refuses_the_generic_claim_of_every_other_signer_path() {
+    let dkg = executor_dkg();
+    let r = registry(&dkg.descriptor, &REFERENCE);
+    let (candidate, bundle) = reference_bundle(&r);
+    let cut = cut_for(&bundle);
+    let slot = slot_of(&r, NONCE);
+    let req = |id: &str| ExecutorRequest {
+        session_id: SigningSessionId::unchecked(id),
+        bundle: &bundle,
+        candidate: &candidate,
+        participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+    };
+    let disk = Disk::new();
+    let claim = {
+        let (v, _) = disk.open();
+        let vs = fresh_validators(9000);
+        let va = ExecutorValidator::new(&vs[0], &EvmAdapter, &v[0], Epoch(1));
+        assert!(matches!(va.open(&req("cross-1"), &cut, &r.ctx()).unwrap(), ProtocolStep::Send(_)));
+        v[0].bound_nonce(&slot).unwrap().unwrap().claim
+    };
+    for reopen in 0..2 {
+        let (v, _) = disk.open();
+        let shared: &dyn OneTimeStateLedger = &v[0];
+        let before = v[0].sequence();
+        for op in [claim.operation.clone(), OperationFamilyId::unchecked("op-other")] {
+            let err = shared.claim_native_nonce(&slot, &op).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ResourceConflict, "reopen {reopen}, {op}: {err:?}");
+        }
+        // A signer holding the same digest is answered; another digest is not.
+        shared.claim_bound_nonce(&claim).unwrap();
+        let other = BoundNonceClaim { candidate_digest: Hash32([0x5a; 32]), ..claim.clone() };
+        assert_eq!(shared.claim_bound_nonce(&other).unwrap_err().code, ErrorCode::ResourceConflict);
+        assert_eq!(v[0].sequence(), before, "reopen {reopen}: nothing written");
+        assert_eq!(v[0].bound_nonce(&slot).unwrap().unwrap().claim, claim, "reopen {reopen}: the binding is unchanged");
+    }
+    // Reverse order: a generic claim first, then release0 opens nothing.
+    let ledger = InMemoryLedger::new();
+    ledger.claim_native_nonce(&slot, &claim.operation).unwrap();
+    let vs = fresh_validators(9100);
+    let va = ExecutorValidator::new(&vs[0], &EvmAdapter, &ledger, Epoch(1));
+    let refusal = va.open(&req("cross-2"), &cut, &r.ctx()).unwrap_err();
+    assert!(matches!(refusal, Refusal::Claim(ref e) if e.code == ErrorCode::ResourceConflict), "{refusal:?}");
+    assert!(ledger.bound_nonce(&slot).unwrap().is_none());
+}
