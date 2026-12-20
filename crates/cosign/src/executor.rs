@@ -25,10 +25,10 @@
 //!   action's payload digest. [`Eip712OrderVerifier`] checks its EIP-712
 //!   signature (D81); F01.02 pins the final typed data.
 //! * [`ExecutorValidator`] is one validator. At open it checks membership,
-//!   its own enrollment, the order and the grant. For an execution role the
-//!   adapter derives the payload and the native nonce slot from the
-//!   candidate's bytes ([`NativeCandidate`]); the order must declare that
-//!   slot. It claims the slot, then starts the backend's plain threshold
+//!   its own enrollment, the order and the grant. For an execution role its
+//!   own adapter for the binding's network ([`Adapters`]) derives the
+//!   payload and the native nonce slot from the candidate's bytes
+//!   ([`NativeCandidate`]); the order must declare that slot. It claims the slot, then starts the backend's plain threshold
 //!   session ([`CryptoProvider::start_signing_session`]). Before every
 //!   later message it checks the sender (the coordinator only on a FROST
 //!   session), the recipient, session, key epoch and grant again.
@@ -637,12 +637,16 @@ fn check_members(binding: &ExecutorBinding, participants: &[ParticipantId]) -> R
     Ok(())
 }
 
+/// Each party's own chain adapters, by network. A validator and the
+/// coordinator each hold theirs and never take one from a request.
+pub type Adapters<'a> = BTreeMap<NetworkId, &'a dyn ChainAdapter>;
+
 /// The native transaction an execution role signs. The validator derives
-/// the payload and the native nonce slot from its bytes with the adapter
-/// and never takes either from the order or the requester.
+/// the payload and the native nonce slot from its bytes with its own
+/// adapter ([`Adapters`]) and never takes either, or the adapter, from the
+/// order or the requester.
 #[derive(Clone)]
 pub struct NativeCandidate<'a> {
-    pub adapter: &'a dyn ChainAdapter,
     pub candidate: &'a Candidate,
     /// What the adapter checks the candidate against.
     pub target: AuthorizationTarget<'a>,
@@ -655,14 +659,17 @@ impl fmt::Debug for NativeCandidate<'_> {
     }
 }
 
-/// The one payload for the role's key and the slot the adapter derives
-/// from `native`; the payload must be `payload`. Writes nothing.
-fn derive_native(binding: &ExecutorBinding, payload: &NativeSigningPayload, native: &NativeCandidate<'_>) -> Result<NativeNonceSlot, ExecutorAbort> {
+/// The one payload for the role's key and the slot that this party's own
+/// adapter for the binding's network derives from `native`; the payload
+/// must be `payload`. Writes nothing.
+fn derive_native(binding: &ExecutorBinding, adapters: &Adapters<'_>, payload: &NativeSigningPayload, native: &NativeCandidate<'_>) -> Result<NativeNonceSlot, ExecutorAbort> {
     let role = binding.role;
-    if native.ctx.key.key_id != binding.key.key_id || native.ctx.key.public_key != binding.key.public_key {
+    let network = binding.key.networks.first().ok_or(ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)))?;
+    if native.ctx.key.key_id != binding.key.key_id || native.ctx.key.public_key != binding.key.public_key || native.ctx.profile.network_id != *network {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
     }
-    let verified = native.adapter.verify_candidate(native.candidate, &native.target, &native.ctx).map_err(ExecutorAbort::Candidate)?;
+    let adapter = adapters.get(network).ok_or_else(|| ExecutorAbort::Candidate(OicError::unsupported(format!("this party has no adapter for {network}"))))?;
+    let verified = adapter.verify_candidate(native.candidate, &native.target, &native.ctx).map_err(ExecutorAbort::Candidate)?;
     match verified.signing_payloads.iter().filter(|p| p.required_key_id == binding.key.key_id).collect::<Vec<_>>().as_slice() {
         [one] if *one == payload => {}
         _ => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
@@ -680,6 +687,7 @@ pub fn check_order(
     signed: &SignedOrder,
     role: ExecutorRole,
     payload: &NativeSigningPayload,
+    adapters: &Adapters<'_>,
     native: Option<&NativeCandidate<'_>>,
 ) -> Result<OrderAction, ExecutorAbort> {
     let o = &signed.order;
@@ -711,7 +719,7 @@ pub fn check_order(
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
     }
     let derived = match native {
-        Some(n) if role.spends_native_nonce() => Some(derive_native(binding, payload, n)?),
+        Some(n) if role.spends_native_nonce() => Some(derive_native(binding, adapters, payload, n)?),
         Some(_) => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
         None if role.spends_native_nonce() => return Err(ExecutorAbort::Candidate(OicError::unsupported("an execution role signs only a candidate the adapter verifies"))),
         None => None,
@@ -755,6 +763,8 @@ pub struct ExecutorValidator<'a> {
     pub authorities: &'a ExecutorAuthorities,
     pub orders: &'a dyn OrderVerifier,
     pub grants: &'a dyn GrantSource,
+    /// This validator's own chain adapters; never the requester's.
+    pub adapters: Adapters<'a>,
     /// The binding this validator's share was enrolled under, per role.
     pub enrolled: BTreeMap<ExecutorRole, ExecutorBinding>,
     /// This signer instance's generation, apart from any key epoch.
@@ -772,10 +782,11 @@ impl<'a> ExecutorValidator<'a> {
         authorities: &'a ExecutorAuthorities,
         orders: &'a dyn OrderVerifier,
         grants: &'a dyn GrantSource,
+        adapters: Adapters<'a>,
         enrolled: BTreeMap<ExecutorRole, ExecutorBinding>,
         generation: Epoch,
     ) -> Self {
-        ExecutorValidator { participant, provider, ledger, authorities, orders, grants, enrolled, generation, guard: GrantGuard::default(), sessions: Default::default() }
+        ExecutorValidator { participant, provider, ledger, authorities, orders, grants, adapters, enrolled, generation, guard: GrantGuard::default(), sessions: Default::default() }
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<SigningSessionId, OpenSession>> {
@@ -799,7 +810,7 @@ impl<'a> ExecutorValidator<'a> {
         if !self.is_current(role) {
             return Err(ExecutorAbort::StaleParticipant(self.participant.clone()));
         }
-        let action = check_order(self.authorities, self.orders, request.order, role, request.payload, request.native.as_ref())?;
+        let action = check_order(self.authorities, self.orders, request.order, role, request.payload, &self.adapters, request.native.as_ref())?;
         let order = &request.order.order;
         self.guard.check(self.grants, &order.grant_id, order.action_expiry_height)?;
         if let Some(slot) = &action.nonce_slot {
@@ -1006,12 +1017,15 @@ pub struct ExecutorCoordinator<'a> {
     pub authorities: &'a ExecutorAuthorities,
     pub orders: &'a dyn OrderVerifier,
     pub grants: &'a dyn GrantSource,
+    /// The coordinator's own adapters, for its pre-flight check only;
+    /// every validator derives again with its own.
+    pub adapters: Adapters<'a>,
     guard: GrantGuard,
 }
 
 impl<'a> ExecutorCoordinator<'a> {
-    pub fn new(authorities: &'a ExecutorAuthorities, orders: &'a dyn OrderVerifier, grants: &'a dyn GrantSource) -> Self {
-        ExecutorCoordinator { authorities, orders, grants, guard: GrantGuard::default() }
+    pub fn new(authorities: &'a ExecutorAuthorities, orders: &'a dyn OrderVerifier, grants: &'a dyn GrantSource, adapters: Adapters<'a>) -> Self {
+        ExecutorCoordinator { authorities, orders, grants, adapters, guard: GrantGuard::default() }
     }
 
     /// Sign `payload` for `role` with exactly the validators in `links`;
@@ -1045,7 +1059,7 @@ impl<'a> ExecutorCoordinator<'a> {
         let binding = self.authorities.binding(role);
         let participants: Vec<ParticipantId> = links.iter().map(|l| l.participant().clone()).collect();
         check_members(binding, &participants).map_err(|a| fail(None, a, &[]))?;
-        check_order(self.authorities, self.orders, order, role, payload, native.as_ref()).map_err(|a| fail(None, a, &[]))?;
+        check_order(self.authorities, self.orders, order, role, payload, &self.adapters, native.as_ref()).map_err(|a| fail(None, a, &[]))?;
         self.guard.check(self.grants, &order.order.grant_id, order.order.action_expiry_height).map_err(|a| fail(None, a, &[]))?;
         if let Some(stale) = links.iter().find(|l| l.enrolled(role) != Some(self.authorities.digest(role))) {
             return Err(fail(Some(stale.participant().clone()), ExecutorAbort::StaleParticipant(stale.participant().clone()), &[]));
