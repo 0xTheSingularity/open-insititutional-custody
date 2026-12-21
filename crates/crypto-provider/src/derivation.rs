@@ -84,9 +84,16 @@ impl KeyDerivation {
 
     /// `D`: the 64-byte input the backend reduces modulo its group order to
     /// the public tweak `t`. Refuses a scheme without derived keys and a
-    /// network or purpose outside the [`NetworkId`] rule.
+    /// network or purpose outside the [`NetworkId`] rule, and a secp256k1
+    /// root that is not a 33-byte compressed SEC1 point (prefix `02` or
+    /// `03`): the 65-byte encoding of the same point would hash to another
+    /// child key.
     pub fn digest(&self, root: &PublicKey) -> OicResult<[u8; 64]> {
         let curve = derivation_curve(root.scheme).ok_or_else(|| OicError::unsupported(format!("{:?} keys have no derived child keys", root.scheme)))?;
+        let r = root.bytes.as_slice();
+        if curve == "secp256k1" && (r.len() != 33 || !matches!(r[0], 2 | 3) || k256::PublicKey::from_sec1_bytes(r).is_err()) {
+            return Err(OicError::invalid_request("a secp256k1 root key is a 33-byte compressed SEC1 point"));
+        }
         for (what, s) in [("network", self.network.as_str()), ("purpose", self.purpose.as_str())] {
             if NetworkId::new(s).is_none() {
                 return Err(OicError::invalid_request(format!("a key derivation {what} is 1 to 128 bytes of printable ASCII with no space")));

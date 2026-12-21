@@ -421,8 +421,11 @@ pub trait CryptoProvider: Send + Sync {
     /// [`Self::derived_public_key`]. The one-time record, nonce and set
     /// checks are those of a plain session.
     ///
-    /// The default returns [`ErrorCode::UnsupportedCapability`]. FROST
-    /// Ed25519 and cggmp24 secp256k1 implement it.
+    /// The default returns [`ErrorCode::UnsupportedCapability`]. No backend
+    /// implements it yet: FROST Ed25519 and cggmp24 secp256k1 keep the
+    /// default until they sign and verify under the derived key, so a child
+    /// key from [`KeyDerivation::child_public_key`] is not yet a signing
+    /// identity.
     #[allow(clippy::too_many_arguments)]
     fn start_derived_signing_session(
         &self,
@@ -438,7 +441,8 @@ pub trait CryptoProvider: Send + Sync {
     }
 
     /// The child public key of the loaded key `key_id` for `derivation`.
-    /// The default returns [`ErrorCode::UnsupportedCapability`].
+    /// The default returns [`ErrorCode::UnsupportedCapability`]; no backend
+    /// implements it yet (see [`Self::start_derived_signing_session`]).
     fn derived_public_key(&self, _key_id: &KeyId, _derivation: &KeyDerivation) -> OicResult<PublicKey> {
         Err(OicError::unsupported("backend signs with no derived child keys"))
     }

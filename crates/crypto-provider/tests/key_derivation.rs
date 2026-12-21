@@ -131,6 +131,16 @@ fn refuses_bad_strings_roots_and_schemes() {
     for root in [off_curve, identity_ed] {
         assert_eq!(d.child_public_key(&root).unwrap_err().code, ErrorCode::InvalidRequest);
     }
+    // The uncompressed encoding of a valid root, and a 02-prefixed x that is
+    // not on the curve, are refused before hashing; tweak goes through digest.
+    let k = k256::PublicKey::from_sec1_bytes(secp.bytes.as_slice()).unwrap();
+    let uncompressed = PublicKey { scheme: secp.scheme, bytes: Bytes(k.to_encoded_point(false).as_bytes().to_vec()) };
+    let mut not_a_point = secp.clone();
+    not_a_point.bytes = Bytes([&[2u8][..], &[0xff; 32]].concat());
+    for root in [uncompressed, not_a_point] {
+        assert_eq!(d.digest(&root).unwrap_err().code, ErrorCode::InvalidRequest);
+        assert_eq!(d.tweak(&root).unwrap_err().code, ErrorCode::InvalidRequest);
+    }
     let other = PublicKey { scheme: SchemeId::SchnorrBip340, bytes: secp.bytes.clone() };
     assert_eq!(d.digest(&other).unwrap_err().code, ErrorCode::UnsupportedCapability);
 }
