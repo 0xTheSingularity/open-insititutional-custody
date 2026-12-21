@@ -30,7 +30,7 @@ use crate::address::{find_program_address, from_base58, Pubkey, SYSTEM_PROGRAM_I
 use crate::instruction::{decode_instruction, SolanaInstruction};
 use crate::message::CompiledInstruction;
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
-use oic_domain_types::{EvidenceBundle, OicError, OicResult};
+use oic_domain_types::{Bytes, EvidenceBundle, NativeResource, NetworkId, OicError, OicResult};
 use sha3::{Digest, Keccak256};
 
 /// Instruction tags the decoder admits. The program's other tags (0, 4 to 9)
@@ -470,6 +470,28 @@ pub struct VerifiedOrderAction {
     pub envelope: Envelope,
     /// Executor actions only; owner actions are checked by account shape.
     pub signers: Option<SignerPlan>,
+    /// The message's blockhash: the durable nonce value it spends when
+    /// [`Envelope::durable_nonce`] is set.
+    pub recent_blockhash: [u8; 32],
+}
+
+impl VerifiedOrderAction {
+    /// The native replay resource the message spends, mapped as the
+    /// transfer verifier maps a durable-nonce message
+    /// (`NativeResource::SolanaDurableNonce`), so
+    /// `NativeNonceSlot::from_resources` gives one slot for both paths.
+    /// `None` for a message without a durable nonce. The slot is the
+    /// executor transaction's replay slot; it never carries the order's D118
+    /// nonce, which [`check_signed_order`] holds to the floor.
+    pub fn native_resource(&self, network_id: &NetworkId) -> Option<NativeResource> {
+        self.envelope
+            .durable_nonce
+            .map(|account| NativeResource::SolanaDurableNonce {
+                network_id: network_id.clone(),
+                nonce_account: Bytes(account.to_vec()),
+                nonce_value: Bytes(self.recent_blockhash.to_vec()),
+            })
+    }
 }
 
 /// A venue the program calls.
@@ -819,6 +841,7 @@ pub fn verify_executor_message(
         instruction,
         envelope,
         signers: Some(signers),
+        recent_blockhash: p.msg.recent_blockhash,
     })
 }
 
@@ -869,5 +892,6 @@ pub fn verify_owner_cancel(
         instruction,
         envelope,
         signers: None,
+        recent_blockhash: p.msg.recent_blockhash,
     })
 }

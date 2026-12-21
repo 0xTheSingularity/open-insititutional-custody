@@ -781,3 +781,30 @@ fn every_check_needs_rooted_evidence() {
         ErrorCode::StaleEvidence
     );
 }
+
+#[test]
+fn an_executor_message_spends_its_durable_nonce_not_the_order_nonce() {
+    let net = NetworkId::unchecked("solana-devnet");
+    // The fixtures advance nonce account keypair(0x33), holding 0x77 repeated.
+    let expected = NativeResource::SolanaDurableNonce {
+        network_id: net.clone(),
+        nonce_account: Bytes(key(0x33).to_vec()),
+        nonce_value: Bytes(vec![0x77; 32]),
+    };
+    for (shape, order) in [
+        ("open_with_credit", swap_order()),
+        ("swap", swap_order()),
+        ("lock", lock_order()),
+    ] {
+        let v = verify(&message(shape), &binding(), &signed(order)).unwrap();
+        assert_eq!(v.native_resource(&net), Some(expected.clone()), "{shape}");
+    }
+    // A cancel without a durable nonce spends no replay resource.
+    let below = cancel_message(
+        binding().recovery,
+        [&[CANCEL_BELOW][..], &2u64.to_le_bytes()].concat(),
+        true,
+    );
+    let v = verify_owner_cancel(&below, &binding(), &FIXTURE_LIMITS, &ev()).unwrap();
+    assert_eq!(v.native_resource(&net), None);
+}
