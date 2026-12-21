@@ -1,8 +1,9 @@
 //! D112 child-key vectors (`tests/vectors/key_derivation_v1.json`). Each
 //! root is recomputed from its synthetic secret, and each child is checked
 //! against `(x + t)·G` computed here, not only against `X + t·G` in the code
-//! under test. The roots are K01's (uvm `enrollment_fixture/reference.py`),
-//! whose second implementation reproduces every vector byte for byte.
+//! under test. The roots are K01's: uvm's
+//! `runtime/src/cap/enrollment_fixture/reference.py` (uvm `8cb4272`, by the
+//! same author) recomputes the root, digest, tweak and child of every vector.
 //! Regenerate: `OIC_WRITE_VECTORS=1 cargo test -p oic-crypto-provider --test key_derivation`.
 
 use curve25519_dalek::edwards::EdwardsPoint;
