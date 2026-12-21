@@ -95,7 +95,7 @@ fn a_previous_epoch_participant_or_descriptor_is_refused_and_the_current_quorum_
             .unwrap_err();
         assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::Executor(role)));
         record("o01.09", fields("order", Some(&err.abort), &rig));
-        let stale_coordinator = ExecutorCoordinator::new(&old, &rig.orders, &rig.grants);
+        let stale_coordinator = ExecutorCoordinator::new(&old, &rig.orders, &rig.grants, adapters());
         let err = stale_coordinator
             .sign(&sid(format!("o01-09-old-coord-{r}")), role, &signed_old, old_payloads.get(role), old_payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role))
             .unwrap_err();

@@ -84,18 +84,18 @@ fn pinned_and_zero_callers_follow_their_policies() {
     let b = decode_deposit_for_burn(&recorded()).unwrap();
     let zero = encode_deposit_for_burn(&DepositForBurn { destination_caller: [0; 32], ..b.clone() });
 
-    // Zero caller under the pinned policy: refused.
-    assert!(cctp_scenario(AMOUNT, zero.clone(), terms()).verify().is_err());
-    // Zero caller under the "anyone" policy: refused until the switch admits it (D14).
+    // Zero caller under the "anyone" policy: accepted by default (D113 (c)).
     let anyone = BurnTerms { caller: CallerPolicy::Anyone, ..terms() };
     let mut s = cctp_scenario(AMOUNT, zero.clone(), anyone.clone());
+    assert!(!oic_adapter_evm::spot::profile::SpotPolicy::default().refuse_zero_cctp_caller);
+    s.verify().expect("zero caller under the default policy");
+    // The rejected D14 path, off by default, still refuses it.
+    s.policy.refuse_zero_cctp_caller = true;
     assert_eq!(s.verify().unwrap_err().code, ErrorCode::UnverifiableTransaction);
-    s.policy.allow_zero_cctp_caller = true;
-    s.verify().expect("zero caller with explicit permission");
-    // The pinned caller under the "anyone" policy is not what it permits.
-    let mut s = cctp_scenario(AMOUNT, recorded(), anyone);
-    s.policy.allow_zero_cctp_caller = true;
-    assert!(s.verify().is_err());
+    // Non-default: an order that pins a relay refuses the zero caller.
+    assert!(cctp_scenario(AMOUNT, zero.clone(), terms()).verify().is_err());
+    // A pinned caller under the "anyone" policy is not what it permits.
+    assert!(cctp_scenario(AMOUNT, recorded(), anyone).verify().is_err());
     // A zero pinned caller is never a pin.
     assert!(cctp_scenario(AMOUNT, zero, BurnTerms { caller: CallerPolicy::Pinned([0; 32]), ..terms() }).verify().is_err());
 }

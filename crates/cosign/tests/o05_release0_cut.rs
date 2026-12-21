@@ -125,6 +125,23 @@ fn cut_account(record: CutRecord) -> LogicalAccount {
     }
 }
 
+/// The candidate the certified binding names: an EVM transfer's bytes.
+fn candidate() -> Candidate {
+    Candidate {
+        candidate_id: CandidateId::unchecked("cand-1"),
+        candidate_revision: 1,
+        intent_id: IntentId::unchecked("intent-1"),
+        operation_family_id: OperationFamilyId::unchecked("op-a"),
+        chain_profile_id: ChainProfileId::unchecked("evm-sepolia-v1"),
+        adapter_id: AdapterId::unchecked("evm"),
+        adapter_version: "1".into(),
+        native_unsigned_bytes: Bytes(vec![0x02, 0xe7, 0x83, 0xaa, 0x36, 0xa7, 0x05]),
+        signing_payloads: Vec::new(),
+        evidence_bundle_hash: Hash32::ZERO,
+        built_at: UnixSeconds(0),
+    }
+}
+
 /// A binding before its cut and proof.
 fn base() -> Binding {
     sample(h(0x55), "key-evm-exec", evm_slot())
@@ -147,7 +164,7 @@ fn records(secret: [u8; 32]) -> Records {
         executor_epoch: b.key_epoch.0,
         uth_mapping: h(0x04),
         nonce_slot: b.nonce_slot.clone(),
-        candidate_digest: h(0x44),
+        candidate_digest: candidate_digest(&candidate()),
     };
     Records {
         order: sign_order(secret, order),
@@ -401,6 +418,9 @@ fn a_certified_root_authenticates_the_binding_and_returns_the_owners_order() {
     let order = v.authenticated_order(&binding).unwrap();
     assert_eq!(order.owner, owner_address(OWNER_SECRET));
     assert_eq!(order.order, proof.bundle.order.clone().unwrap().record);
+    // The certified binding's candidate digest and executor travel with it.
+    assert_eq!(order.candidate_digest, candidate_digest(&candidate()));
+    assert_eq!(order.executor, Bytes(EXECUTOR.to_vec()));
     // A later head than the certified block is accepted.
     let mut later = binding.clone();
     later.cut.head = 150;

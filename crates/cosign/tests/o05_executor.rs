@@ -222,11 +222,21 @@ fn assert_signed_by_wallet(unsigned: &[u8], signature: &SignatureBytes, wallet: 
 /// The cut verifier for `f`: the keyed stand-in, authenticating the
 /// owner's order for `f`'s candidate.
 fn verifier(f: &Fixture) -> OrderedCut {
-    ordered(order_for(&unsigned_binding(&f.registry, &f.candidate, 104, 7), Some(&f.candidate.signing_payloads[0])), OWNER_SECRET)
+    ordered(f, order_for(&unsigned_binding(&f.registry, &f.candidate, 104, 7), Some(&f.candidate.signing_payloads[0])), OWNER_SECRET)
 }
 
-fn ordered(order: ExecutorOrder, secret: [u8; 32]) -> OrderedCut {
-    OrderedCut { key: KeyedCut(CUT_KEY), order: AuthenticatedOrder { order: sign_order(secret, order), owner: owner_address(OWNER_SECRET) } }
+/// The cut authenticating `order` signed by `secret`, with the certified
+/// binding naming `f`'s candidate digest and its executor address.
+fn ordered(f: &Fixture, order: ExecutorOrder, secret: [u8; 32]) -> OrderedCut {
+    OrderedCut {
+        key: KeyedCut(CUT_KEY),
+        order: AuthenticatedOrder {
+            order: sign_order(secret, order),
+            owner: owner_address(OWNER_SECRET),
+            candidate_digest: oic_cosign::release0::candidate_digest(&f.candidate),
+            executor: f.registry.wallet.address.clone(),
+        },
+    }
 }
 
 fn committee() -> Committee {
@@ -488,7 +498,7 @@ fn check_order(f: &Fixture, order: ExecutorOrder, secret: [u8; 32], named: Optio
     let mut b = unsigned_binding(&f.registry, &f.candidate, 104, 7);
     b.order_digest = named.unwrap_or_else(|| order.digest());
     let b = KeyedCut(CUT_KEY).sign(b);
-    check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &b, &ordered(order, secret), &committee())
+    check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &b, &ordered(f, order, secret), &committee())
 }
 
 /// A case name, the order, its signer, the digest the binding names
@@ -555,4 +565,31 @@ fn the_validator_refuses_to_build_without_a_verifier_or_with_another_policy_or_s
     }
     assert_eq!(build(SigningPolicy::Validator3of4, Some(&v), committee()), Ok(()));
     assert_eq!(ledger.writes(), 0);
+}
+
+/// The certified binding names the one candidate and the executor (D96):
+/// a requester's commitment to other bytes, or a key of another executor,
+/// is refused before the ledger even when every other check passes.
+#[test]
+fn the_certified_candidate_digest_and_executor_bind_the_co_sign() {
+    let f = fixture();
+    let b = binding_for(&f.registry, &f.candidate, 104, 7);
+    let check = |v: &OrderedCut| check_executor_candidate(&EvmAdapter, &f.candidate, &f.registry.ctx(), &f.reserved, &b, v, &committee());
+    let good = verifier(&f);
+    assert!(check(&good).is_ok());
+    // A certified digest of other bytes: the last byte flipped.
+    let mut other = f.candidate.clone();
+    *other.native_unsigned_bytes.0.last_mut().unwrap() ^= 1;
+    let mut wrong_digest = verifier(&f);
+    wrong_digest.order.candidate_digest = oic_cosign::release0::candidate_digest(&other);
+    assert_ne!(wrong_digest.order.candidate_digest, good.order.candidate_digest);
+    let refused = check(&wrong_digest).unwrap_err();
+    assert_eq!(refused, BindingRefusal::Order("candidate_digest"));
+    assert!(refused.before_ledger());
+    // A certified executor that is not the address this key signs from.
+    let mut wrong_executor = verifier(&f);
+    wrong_executor.order.executor.0[0] ^= 1;
+    let refused = check(&wrong_executor).unwrap_err();
+    assert_eq!(refused, BindingRefusal::Order("executor"));
+    assert!(refused.before_ledger());
 }

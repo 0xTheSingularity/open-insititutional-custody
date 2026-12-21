@@ -1,5 +1,5 @@
 //! O03.05-O03.07 (0xTheSingularity/uvm#2451, #2452, #2453) under K02's
-//! `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `4a5332209`),
+//! `OrderAccount` (uvm `contracts/evm/src/OrderAccount.sol` at `53ebf9776`),
 //! the default `K02Abi`: `executeSwap` on venue kinds 0 to 3, `executeBurn`
 //! and `executeDeposit` (D47, D75), each under the owner-signed
 //! `ExecutorOrder` (D97).
@@ -551,7 +551,9 @@ fn route_ids_match_cast() {
     // `cast keccak $(cast abi-encode ...)` over the vector's routes.
     let (v, m) = k02_vector();
     assert_eq!(m.venue_id(), h("0xae8f136f2de3c4d9280175bf139fb0b201fb3b627f1db5ba5dcfc152e4c81499"));
-    assert_eq!(vector_burn(&v).route_id(), h("0xa4f5ff229052c5bdbaffca73430ce7259c49f0ee380596231b1150527feb01da"));
+    // K02 53ebf9776 (D113 (c)): the vector's burn route has a zero caller.
+    assert_eq!(vector_burn(&v).destination_caller, [0; 32]);
+    assert_eq!(vector_burn(&v).route_id(), h("0x150021efbf4db5c744842d08a2e71c8059cc431e5cb114aeb34955ce10715d9e"));
     assert_eq!(vector_deposit(&v).0.route_id(), h("0x3af6ff430065f65d1813337ce77d758e8f122431fde18e44c0291a65ce6bdcc9"));
 }
 
@@ -700,12 +702,36 @@ fn aerodrome_kind_verifies_on_base() {
     assert_eq!(code(&action, "action"), ErrorCode::UnsupportedCapability);
 }
 
+/// Non-default since D113: an order may still pin a relay. With the relay
+/// in the account's burn route, the mandate and the order's caller policy,
+/// the burn verifies; the relay mandate on a zero-caller route does not.
+#[test]
+fn a_pinned_relay_burn_is_a_non_default_case() {
+    use oic_adapter_evm::spot::cctp::CallerPolicy;
+    let mut s = order_account_burn_scenario();
+    s.enrolled[0].order_account.as_mut().unwrap().burns[0].destination_caller = Hash32(RELAY);
+    repin(&mut s);
+    let SpotTerms::Burn(terms) = &mut s.order.terms else { panic!() };
+    terms.caller = CallerPolicy::Pinned(RELAY);
+    s.burn_mandate().destination_caller = RELAY;
+    s.resign();
+    let SpotEffect::OrderBurn { burn, .. } = s.verify().unwrap().effect else { panic!() };
+    assert_eq!(burn.destination_caller, RELAY);
+    // The pinned order refuses a zero-caller mandate even on a zero route.
+    let mut zero = order_account_burn_scenario();
+    let SpotTerms::Burn(terms) = &mut zero.order.terms else { panic!() };
+    terms.caller = CallerPolicy::Pinned(RELAY);
+    assert_eq!(code(&zero, "pinned order, zero caller"), ErrorCode::UnverifiableTransaction);
+}
+
 #[test]
 fn k02_burn_verifies_and_refuses_each_change() {
     let base = order_account_burn_scenario();
     let v = base.verify().unwrap();
     let SpotEffect::OrderBurn { burn, mandate_digest } = v.effect else { panic!() };
-    assert_eq!((burn.amount, burn.mint_recipient, burn.destination_caller), (99_400_000, [0x27; 32], RELAY));
+    // D113 (c): by default the caller is zero; anyone may mint to the fixed recipient.
+    assert_eq!((burn.amount, burn.mint_recipient, burn.destination_caller), (99_400_000, [0x27; 32], [0; 32]));
+    assert_eq!(base.policy, SpotPolicy::default());
     assert_eq!(mandate_digest, base.burn.as_ref().unwrap().mandate.digest());
 
     type BurnEdit = Box<dyn Fn(&mut BurnMandate)>;
@@ -716,7 +742,7 @@ fn k02_burn_verifies_and_refuses_each_change() {
         ("burn token", Box::new(|m| m.burn_token = addr(BASE_USDBC)), ErrorCode::UnverifiableTransaction),
         // Route fields: refused as unenrolled routes before the call checks.
         ("mint recipient", Box::new(|m| m.mint_recipient = [0x28; 32]), ErrorCode::ScopeMismatch),
-        ("zero caller", Box::new(|m| m.destination_caller = [0; 32]), ErrorCode::ScopeMismatch),
+        ("relay caller", Box::new(|m| m.destination_caller = RELAY), ErrorCode::ScopeMismatch),
         ("domain", Box::new(|m| m.destination_domain = 6), ErrorCode::ScopeMismatch),
         ("messenger", Box::new(|m| m.messenger = [0x28; 20]), ErrorCode::ScopeMismatch),
         // Outside the route: the order's burn terms.
@@ -1018,9 +1044,9 @@ fn orders_with_more_actions_than_the_bound_are_refused() {
     assert_eq!(decode_execute_swap(&encode_execute_swap(&call)).unwrap_err().code, ErrorCode::UnverifiableTransaction);
 }
 
-/// D97 on both swap and burn: the owner signs the order, the order names
-/// the executed mandate, and the order is the one the reservation
-/// authorizes. Each refusal is decided before any nonce claim.
+/// D97 and D100 on both swap and burn: the owner signs the order, the
+/// order and its one EVM action both name the executed mandate digest, and
+/// the order is the one the reservation authorizes. Each refusal is decided before any nonce claim.
 #[test]
 fn the_order_must_be_owner_signed_name_the_mandate_and_be_reserved() {
     for base in [order_account_scenario(Net::Ethereum), order_account_burn_scenario()] {
@@ -1038,6 +1064,40 @@ fn the_order_must_be_owner_signed_name_the_mandate_and_be_reserved() {
         let e = other.verify().expect_err(what);
         assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what}");
         assert!(e.detail.contains("MandateMismatch"), "{what}: {}", e.detail);
+
+        // D100, as K02 53ebf9776 enforces it: an owner-signed, reserved
+        // order with no actions, or with any action whose payloadDigest is
+        // not the mandate digest (the outer transaction's, say), whatever
+        // its role. The order's `mandate` field is still right.
+        type ActionsEdit = Box<dyn Fn(&mut Vec<ExecutorAction>)>;
+        let action_edits: Vec<(&str, ActionsEdit)> = vec![
+            ("payloadDigest", Box::new(|a| a[0].payload_digest = [0xb1; 32])),
+            ("no actions", Box::new(|a| a.clear())),
+            (
+                "a Solana action naming another payload",
+                Box::new(|a| a.push(ExecutorAction { role: 2, executor: [0xa2; 32], payload_digest: [0xb2; 32], nonce_slot: [0; 32] })),
+            ),
+        ];
+        for (edit_what, edit) in action_edits {
+            let mut wrong = base.clone();
+            let mut o = wrong.executor_order().clone();
+            edit(&mut o.actions);
+            *wrong.order_signature() = sign_order(&desk_sk(), &o);
+            wrong.oa_terms().order_digest = o.digest();
+            *wrong.executor_order() = o;
+            let e = wrong.verify().expect_err(edit_what);
+            assert_eq!(e.code, ErrorCode::UnverifiableTransaction, "{what} {edit_what}");
+            assert!(e.detail.contains("D100"), "{what} {edit_what}: {}", e.detail);
+        }
+        // The account reads no role: a second action naming the mandate passes.
+        let mut extra = base.clone();
+        let mut o = extra.executor_order().clone();
+        let mandate = o.mandate;
+        o.actions.push(ExecutorAction { role: 2, executor: [0xa2; 32], payload_digest: mandate, nonce_slot: [0; 32] });
+        *extra.order_signature() = sign_order(&desk_sk(), &o);
+        extra.oa_terms().order_digest = o.digest();
+        *extra.executor_order() = o;
+        extra.verify().unwrap_or_else(|e| panic!("{what} with a second action: {e:?}"));
 
         // An owner-signed order naming the right mandate that the reservation does not authorize.
         let mut stray = base.clone();

@@ -19,6 +19,7 @@ use oic_crypto_provider::*;
 use oic_domain_types::*;
 use serde_json::json;
 use sha3::{Digest, Keccak256};
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 /// An order whose `role` action is `native`'s candidate, declaring `slot`.
@@ -291,4 +292,112 @@ fn a_slot_bound_by_release0_refuses_the_executor_claim_before_any_share() {
         }
         record("o01-bound-slot", json!({"role": role_name(role), "slot": bound.slot.account, "refusal": format!("{:?}", err.abort), "opened": 0, "ledgers": rig.ledger_state()}));
     }
+}
+
+/// An adapter that delegates to a real one but reports another native nonce
+/// slot than the candidate's bytes spend.
+struct LyingAdapter(&'static dyn oic_adapter_api::ChainAdapter);
+
+fn lie(r: &NativeResource) -> NativeResource {
+    match r.clone() {
+        NativeResource::EvmNonce { network_id, sender, nonce } => NativeResource::EvmNonce { network_id, sender, nonce: nonce + 1 },
+        NativeResource::SolanaDurableNonce { network_id, nonce_account, mut nonce_value } => {
+            nonce_value.0[0] ^= 1;
+            NativeResource::SolanaDurableNonce { network_id, nonce_account, nonce_value }
+        }
+        other => panic!("no lie for {other:?}"),
+    }
+}
+
+impl oic_adapter_api::ChainAdapter for LyingAdapter {
+    fn manifest(&self) -> oic_adapter_api::AdapterManifest {
+        self.0.manifest()
+    }
+    fn identify_network(&self, p: &oic_adapter_api::ChainProfile, e: &EvidenceBundle) -> OicResult<oic_adapter_api::VerifiedNetworkContext> {
+        self.0.identify_network(p, e)
+    }
+    fn build_candidate(&self, ctx: &oic_adapter_api::BuildContext) -> OicResult<Candidate> {
+        self.0.build_candidate(ctx)
+    }
+    fn decode_candidate(&self, c: &Candidate, ctx: &oic_adapter_api::VerifyContext<'_>) -> OicResult<DecodedOperation> {
+        self.0.decode_candidate(c, ctx)
+    }
+    fn verify_candidate(&self, c: &Candidate, t: &oic_adapter_api::AuthorizationTarget<'_>, ctx: &oic_adapter_api::VerifyContext<'_>) -> OicResult<VerifiedOperation> {
+        let mut v = self.0.verify_candidate(c, t, ctx)?;
+        v.claims.resources = v.claims.resources.iter().map(lie).collect();
+        Ok(v)
+    }
+    fn signing_payloads(&self, b: &Bytes, k: &KeyDescriptor) -> OicResult<Vec<NativeSigningPayload>> {
+        self.0.signing_payloads(b, k)
+    }
+    fn assemble_signed_transaction(&self, c: &Candidate, k: &KeyDescriptor, s: &[SignatureBytes]) -> OicResult<oic_adapter_api::SignedTransaction> {
+        self.0.assemble_signed_transaction(c, k, s)
+    }
+    fn verify_signed_transaction(&self, s: &oic_adapter_api::SignedTransaction, c: &Candidate, k: &KeyDescriptor) -> OicResult<oic_adapter_api::VerifiedSignedTransaction> {
+        self.0.verify_signed_transaction(s, c, k)
+    }
+    fn observe(&self, id: &ChainTxId, p: &oic_adapter_api::ChainProfile, e: &EvidenceBundle) -> OicResult<ChainObservation> {
+        self.0.observe(id, p, e)
+    }
+    fn prove_invalidation(
+        &self,
+        f: &OperationFamilyId,
+        c: &[Candidate],
+        p: &oic_adapter_api::ChainProfile,
+        e: &EvidenceBundle,
+    ) -> OicResult<oic_adapter_api::InvalidationEvidence> {
+        self.0.prove_invalidation(f, c, p, e)
+    }
+    fn validity_constraints(&self, c: &Candidate, e: &EvidenceBundle) -> OicResult<ChainValidityConstraints> {
+        self.0.validity_constraints(c, e)
+    }
+    fn derive_address(&self, k: &PublicKey) -> OicResult<(Bytes, String)> {
+        self.0.derive_address(k)
+    }
+}
+
+/// Review finding M1: the coordinator runs a lying adapter that reports
+/// another slot than the candidate spends, and the order declares that
+/// slot. The coordinator's own pre-flight accepts it, but each validator
+/// derives the slot with its own adapter, refuses before any claim, and no
+/// share leaves. A request cannot carry an adapter at all.
+#[test]
+fn a_lying_coordinator_adapter_cannot_move_the_slot_a_validator_claims() {
+    static EVM: oic_adapter_evm::EvmAdapter = oic_adapter_evm::EvmAdapter;
+    static SOLANA: oic_adapter_solana::SolanaAdapter = oic_adapter_solana::SolanaAdapter;
+    static LYING_EVM: LyingAdapter = LyingAdapter(&EVM);
+    static LYING_SOLANA: LyingAdapter = LyingAdapter(&SOLANA);
+    let client = Client::new();
+    let auth = authorities(1);
+    for (n, role) in [ExecutorRole::EvmExecution, ExecutorRole::SolanaExecution].into_iter().enumerate() {
+        let key = &auth.binding(role).key;
+        let native = Native::build(role, key, "op-o01-m1", AMOUNT);
+        let spent = native.slot.clone();
+        let lied = NativeNonceSlot::from_resources(&[lie(&native_resource(&native))]).unwrap();
+        assert_ne!(lied, spent);
+        let (o, payloads) = order_with(&auth, role, native, lied.clone(), "op-o01-m1");
+        let signed = client.sign(&o).unwrap();
+
+        let rig = Rig::new(role, 1, &client, 950 + 10 * n as u64);
+        let vs = rig.validators();
+        let lying: Adapters<'static> =
+            BTreeMap::from([(NetworkId::unchecked(EVM_NETWORK), &LYING_EVM as &dyn oic_adapter_api::ChainAdapter), (NetworkId::unchecked(SOLANA_NETWORK), &LYING_SOLANA as _)]);
+        // The lie convinces a coordinator that trusts the adapter it runs...
+        let p = payloads.get(role);
+        assert!(check_order(&rig.authorities, &rig.orders, &signed, role, p, &lying, payloads.native(role).as_ref()).is_ok());
+        // ...but not the validators, which derive the spent slot themselves.
+        let coordinator = ExecutorCoordinator::new(&rig.authorities, &rig.orders, &rig.grants, lying);
+        let err = coordinator.sign(&SigningSessionId::unchecked(format!("o01-m1-{n}")), role, &signed, p, payloads.native(role), &links(&vs, &[0, 1, 2]), relay(role)).unwrap_err();
+        assert_eq!(err.abort, ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)));
+        assert_eq!(err.party, Some(pid("val-a")), "refused by the first validator at open");
+        assert!(err.opened.is_empty());
+        assert_eq!(rig.ledger_state(), vec![(0, 0, 0); 4], "no claim, no record, no share");
+        record("o01-m1-lying-adapter", json!({"role": role_name(role), "spent": spent.account, "lied": lied.account, "refusal": format!("{:?}", err.abort)}));
+    }
+}
+
+fn native_resource(native: &Native) -> NativeResource {
+    let v = native.adapter.verify_candidate(&native.candidate, &oic_adapter_api::AuthorizationTarget::Intent(&native.intent), &native.registry.ctx()).unwrap();
+    let [r] = v.claims.resources.as_slice() else { panic!("one resource") };
+    r.clone()
 }

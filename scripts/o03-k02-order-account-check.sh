@@ -18,7 +18,7 @@
 # in a temporary directory and changes nothing in either repository.
 set -euo pipefail
 
-UVM_REF="${UVM_REF:-4a5332209}"
+UVM_REF="${UVM_REF:-53ebf9776}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

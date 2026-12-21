@@ -780,7 +780,7 @@ pub fn burn_recipient() -> oic_adapter_evm::spot::cctp::SolanaRecipient {
     oic_adapter_evm::spot::cctp::SolanaRecipient { owner: [0x0a; 32], mint: [0x55; 32], token_program: [0x06; 32], token_account: [0x27; 32], account_exists: true }
 }
 
-/// The relay pinned as destination caller (D14).
+/// A relay an order may pin as destination caller (non-default since D113).
 pub const RELAY: [u8; 32] = [0xc8; 32];
 pub const BURN_UNITS: u64 = 99_400_000;
 pub const BURN_MAX_FEE: u128 = 10_000;
@@ -792,7 +792,7 @@ pub fn burn_terms() -> oic_adapter_evm::spot::cctp::BurnTerms {
         destination_domain: SOLANA_DOMAIN,
         recipient: burn_recipient(),
         approved_mint: [0x55; 32],
-        caller: CallerPolicy::Pinned(RELAY),
+        caller: CallerPolicy::Anyone,
         max_fee_ceiling: BURN_MAX_FEE,
         finality_threshold: 1000,
         account_creation_permitted: false,
@@ -800,7 +800,7 @@ pub fn burn_terms() -> oic_adapter_evm::spot::cctp::BurnTerms {
 }
 
 /// O03.08 under K02 `OrderAccount.executeBurn`: 99.4 USDC burned on Base
-/// to the authenticated Solana token account, caller pinned to the relay.
+/// to the authenticated Solana token account, destination caller zero (D113 (c)).
 pub fn order_account_burn_scenario() -> Scenario {
     let net = Net::Base;
     let mut s = cctp_scenario(BURN_UNITS, vec![], burn_terms());
@@ -816,7 +816,7 @@ pub fn order_account_burn_scenario() -> Scenario {
             burn_token: Bytes(addr(BASE_USDC).to_vec()),
             destination_domain: 5,
             mint_recipient: Hash32([0x27; 32]),
-            destination_caller: Hash32(RELAY),
+            destination_caller: Hash32([0; 32]),
         }],
         portals: vec![],
     });
@@ -845,7 +845,7 @@ pub fn order_account_burn_scenario() -> Scenario {
         amount: u128::from(BURN_UNITS),
         destination_domain: 5,
         mint_recipient: [0x27; 32],
-        destination_caller: RELAY,
+        destination_caller: [0; 32],
         max_fee: BURN_MAX_FEE,
         min_finality_threshold: 1000,
         deadline: DEADLINE,

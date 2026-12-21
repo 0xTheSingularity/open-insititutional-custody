@@ -2,7 +2,7 @@
 //! 0xTheSingularity/uvm#2451-#2454, #2456; decisions D47, D75).
 //!
 //! K02's funded order account (uvm `contracts/evm/src/OrderAccount.sol` at
-//! `4a5332209`, provisional) takes one of three typed calls per order. Each
+//! `53ebf9776`, provisional) takes one of three typed calls per order. Each
 //! carries the owner-signed EIP-712 [`ExecutorOrder`] (D97), the same type
 //! OIC's `oic_cosign::release0::ExecutorOrder` signs, and the mandate the
 //! order's `mandate` field names by its EIP-712 digest:

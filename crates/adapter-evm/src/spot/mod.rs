@@ -357,8 +357,12 @@ pub(crate) struct MandateRefs {
 /// make, in the account's order: network, account, grant and deadline
 /// against the reservation; the owner's signature over the order (D97);
 /// the order's `mandate` equal to `mandate_digest` (`MandateMismatch`).
-/// Then, beyond the account, the order must be the one the reservation
-/// authorizes, and entitlement, branch and order nonce must match.
+/// Then, as the account does since K02 `53ebf9776`: the order has at least
+/// one action (`NoActions`) and every action's `payloadDigest` is
+/// `mandate_digest` (`PayloadMismatch(i)`; D100: the executed mandate's
+/// EIP-712 digest, not the outer transaction's payload digest). Beyond the
+/// account: the order is the one the reservation authorizes, and
+/// entitlement, branch and order nonce match.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_mandate_authority(
     h: &order_account::MandateHeader,
@@ -382,6 +386,16 @@ pub(crate) fn check_mandate_authority(
     }
     if order.mandate != *mandate_digest {
         return Err(OicError::unverifiable(format!("order names mandate 0x{}, not the executed 0x{} (K02 MandateMismatch)", hex::encode(order.mandate), hex::encode(mandate_digest))));
+    }
+    if order.actions.is_empty() {
+        return Err(OicError::unverifiable("order has no actions (K02 NoActions, D100)"));
+    }
+    if let Some((i, a)) = order.actions.iter().enumerate().find(|(_, a)| a.payload_digest != *mandate_digest) {
+        return Err(OicError::unverifiable(format!(
+            "order action {i} payloadDigest 0x{} is not the executed mandate digest 0x{} (K02 PayloadMismatch({i}), D100)",
+            hex::encode(a.payload_digest),
+            hex::encode(mandate_digest)
+        )));
     }
     if order.digest() != refs.order_digest {
         return Err(OicError::unverifiable(format!("order 0x{} is not the reserved signed order 0x{}", hex::encode(order.digest()), hex::encode(refs.order_digest))));
