@@ -17,6 +17,7 @@
 //! | [`cctp`] | O04.05 | a CCTP v2 `receive_message` against the attested burn, destination and relay payer |
 //! | [`spot`] | O04.06 | one exact-input swap on a Raydium CLMM, CPMM or AMM v4 pool against pool, vaults, mints and the output floor |
 //! | [`lock`] | O04.07, O04.08 | one exclusive source lock per principal and one payout or refund per claim |
+//! | [`order_account`] | O04, D97, D108, D118 | the uvm order-account program's `Open`, `Swap`, `Lock`, `Cancel` and `CancelBelow` against the signed `SolanaOrder` mandate and the owner's nonce floor |
 //! | [`outcome`] | O04.10 | rooted evidence of a durable-nonce attempt: filled, failed with the nonce consumed, or unknown |
 //!
 //! Every verifier is pure: no I/O and no clock. Chain state arrives as
@@ -34,6 +35,7 @@
 
 pub mod cctp;
 pub mod lock;
+pub mod order_account;
 pub mod outcome;
 pub mod signers;
 pub mod spot;
