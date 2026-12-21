@@ -18,6 +18,14 @@
 //! fixtures is admitted only when [`OrderAccountBinding::admit_fixture_venue`]
 //! is set; the default is off.
 //!
+//! No signing path calls this module yet. O02 names an executor payload by
+//! the digest of the exact message, and an `Open` carries the owner's
+//! signature over the `actions` that digest would sit in, so no `Open` can
+//! satisfy it (#129 review 6450035511; `oic-cosign` test `o04_solana_open`).
+//! What a Solana action's `payloadDigest` and `nonceSlot` name instead waits
+//! on a ruling; until then the Solana adapter's candidate verifier refuses
+//! order-account messages and O02 admits only an EVM action.
+//!
 //! Proposal 0 of the order format is synthetic: F01.02 (uvm#2268) has not
 //! frozen it and nothing deploys the program. The layouts here follow uvm
 //! `b0c6b44a64d5504caa9a175a3b28a02747f37171`; the tests replay its golden
