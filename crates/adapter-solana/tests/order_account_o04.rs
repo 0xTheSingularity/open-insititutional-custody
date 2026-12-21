@@ -808,3 +808,60 @@ fn an_executor_message_spends_its_durable_nonce_not_the_order_nonce() {
     let v = verify_owner_cancel(&below, &binding(), &FIXTURE_LIMITS, &ev()).unwrap();
     assert_eq!(v.native_resource(&net), None);
 }
+
+#[test]
+fn a_nonce_advance_naming_another_sysvar_is_refused_for_orders_and_cancels() {
+    let b = binding();
+    // A sysvar the fixture does not otherwise carry, so the key stays unique.
+    let other = sysvar("SysvarS1otHashes111111111111111111111111111");
+    // The fixture swap with the advance's RecentBlockhashes replaced.
+    let swap = message("swap");
+    assert!(verify(&swap, &b, &signed(swap_order())).is_ok());
+    let wrong = patch(&swap, &SYSVAR_RECENT_BLOCKHASHES_ID, &other);
+    let (_, detail) = refusal(verify(&wrong, &b, &signed(swap_order())));
+    assert!(detail.contains("SysvarRecentB1ockHashes"), "{detail}");
+    // An owner CancelBelow behind a nonce advance, paid and advanced by the
+    // funder, takes the same check.
+    let funder = key(0x24);
+    let below = |sysvar_key: Pubkey| {
+        let specs = [
+            spec(
+                SYSTEM_PROGRAM_ID,
+                &[
+                    (b.nonce_account, false, true),
+                    (sysvar_key, false, false),
+                    (funder, true, false),
+                ],
+                advance_nonce_account_data(),
+            ),
+            spec(
+                COMPUTE_BUDGET_PROGRAM_ID,
+                &[],
+                set_compute_unit_limit_data(10_000),
+            ),
+            spec(
+                PROGRAM,
+                &[(b.recovery, true, false), (b.account, false, true)],
+                [&[CANCEL_BELOW][..], &2u64.to_le_bytes()].concat(),
+            ),
+        ];
+        compile_legacy_message(&funder, &specs, [0x77; 32])
+            .unwrap()
+            .encode()
+    };
+    let v = verify_owner_cancel(
+        &below(SYSVAR_RECENT_BLOCKHASHES_ID),
+        &b,
+        &FIXTURE_LIMITS,
+        &ev(),
+    )
+    .unwrap();
+    assert_eq!(v.envelope.durable_nonce, Some(b.nonce_account));
+    let (_, detail) = refusal(verify_owner_cancel(
+        &below(other),
+        &b,
+        &FIXTURE_LIMITS,
+        &ev(),
+    ));
+    assert!(detail.contains("SysvarRecentB1ockHashes"), "{detail}");
+}

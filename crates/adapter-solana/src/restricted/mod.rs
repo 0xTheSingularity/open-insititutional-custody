@@ -103,7 +103,8 @@ pub fn parse(bytes: &[u8], evidence: &EvidenceBundle) -> OicResult<Parsed> {
 /// Split a message into its envelope and its body. The envelope is an
 /// optional first `AdvanceNonceAccount` and at most one of each compute
 /// budget instruction, the limit being mandatory and bounded by `limits`.
-/// An `AdvanceNonceAccount` anywhere but first is refused.
+/// An `AdvanceNonceAccount` anywhere but first, or naming another sysvar
+/// than RecentBlockhashes, is refused.
 pub fn split_envelope(p: &Parsed, limits: &Limits) -> OicResult<Envelope> {
     let msg = &p.msg;
     let mut durable_nonce = None;
@@ -117,9 +118,12 @@ pub fn split_envelope(p: &Parsed, limits: &Limits) -> OicResult<Envelope> {
             continue;
         }
         match decode_instruction(msg, &p.keys, ix)? {
-            SolanaInstruction::AdvanceNonceAccount { nonce_account, .. } => {
+            SolanaInstruction::AdvanceNonceAccount { nonce_account, sysvar, .. } => {
                 if i != 0 || ix.accounts.first().is_none_or(|a| usize::from(*a) >= msg.account_keys.len()) {
                     return Err(OicError::unverifiable("AdvanceNonceAccount must be the first instruction, once, with a static nonce account"));
+                }
+                if sysvar != crate::address::SYSVAR_RECENT_BLOCKHASHES_ID {
+                    return Err(OicError::unverifiable("AdvanceNonceAccount sysvar account is not SysvarRecentB1ockHashes"));
                 }
                 durable_nonce = Some(nonce_account);
             }
