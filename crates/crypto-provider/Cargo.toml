@@ -12,3 +12,9 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 zeroize = { workspace = true }
 bs58 = { workspace = true }
+k256 = { workspace = true }
+curve25519-dalek = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+hex = { workspace = true }
