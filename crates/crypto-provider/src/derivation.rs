@@ -24,7 +24,8 @@
 //! `network` is the [`NetworkId`] of the chain profile the key signs for:
 //! `evm-<decimal chain id>` (such as `evm-1`, `evm-8453`), `solana-<cluster>`
 //! (`solana-mainnet`, `solana-devnet`) and, for uvm's own invocation leaf,
-//! uvm's network id (`uvm-r0-isolated` in the fixtures). `purpose` is one of
+//! uvm's release-0 network id `uvm-r0-isolated` (ruled D137: opaque, never
+//! displayed). `purpose` is one of
 //! [`PURPOSE_EVM_EXECUTOR`], [`PURPOSE_SOLANA_EXECUTOR`] and
 //! [`PURPOSE_INVOCATION_LEAF`]. Both strings follow the [`NetworkId`] rule:
 //! 1 to 128 bytes of printable ASCII with no space.
