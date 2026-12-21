@@ -309,6 +309,7 @@ fn session(
         candidate: &f.candidate,
         participants: participants.iter().map(|n| pid(n)).collect(),
         binding: binding_for(&f.registry, &f.candidate, 104, 7),
+        k02: None,
     };
     let mut out = Outcome::default();
     let mut queue = VecDeque::new();
@@ -439,6 +440,7 @@ fn a_message_from_outside_the_subset_is_refused_and_the_session_survives() {
         candidate: &f.candidate,
         participants: SUBSETS[0].iter().map(|n| pid(n)).collect(),
         binding: binding.clone(),
+        k02: None,
     };
     let first = match val.open(&request, &f.registry.ctx()).unwrap() {
         ProtocolStep::Send(m) => m[0].clone(),

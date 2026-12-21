@@ -236,6 +236,7 @@ fn records(r: &Registry, candidate: &Candidate) -> Records {
             height: RESERVED_AT,
             expiry_height: EXPIRY,
             open: true,
+            spot: None,
         },
     }
 }
@@ -678,6 +679,7 @@ fn request<'a>(bundle: &'a AuthorizationBundle, candidate: &'a Candidate, partic
         bundle,
         candidate,
         participants: participants.iter().map(|p| pid(p)).collect(),
+        k02: None,
     }
 }
 
@@ -1035,6 +1037,7 @@ fn run_executor(
         bundle,
         candidate,
         participants: participants.iter().map(|p| pid(p)).collect(),
+        k02: None,
     };
     let mut queue = std::collections::VecDeque::new();
     let mut shares: Vec<(ParticipantId, Bytes)> = Vec::new();
@@ -1452,6 +1455,7 @@ fn o02_09_every_round_rechecks_the_sender_and_the_authorization() {
         bundle: &bundle,
         candidate: &candidate,
         participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+        k02: None,
     };
     let mut transcript = Vec::new();
 
@@ -1546,6 +1550,7 @@ fn o02_10_the_validator_records_its_signature_and_answers_a_restart_with_it() {
             bundle: &bundle,
             candidate: &candidate,
             participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+            k02: None,
         };
         assert_eq!(va.open(&req, &cut_for(&bundle), &r.ctx()).unwrap(), ProtocolStep::Complete(sig.clone()), "reopen {reopen}");
         assert_eq!(v[0].sequence(), before, "no new write and no session");
@@ -1581,6 +1586,7 @@ fn o02_08_a_bound_slot_refuses_the_generic_claim_of_every_other_signer_path() {
         bundle: &bundle,
         candidate: &candidate,
         participants: ["va", "vb", "vc"].iter().map(|p| pid(p)).collect(),
+        k02: None,
     };
     let disk = Disk::new();
     let claim = {

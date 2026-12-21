@@ -212,6 +212,7 @@ fn records(secret: [u8; 32]) -> Records {
             height: b.reservation_height,
             expiry_height: b.expiry_height,
             open: true,
+            spot: None,
         },
     }
 }

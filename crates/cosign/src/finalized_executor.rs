@@ -42,7 +42,9 @@
 //! Verify: `cargo test --locked -p oic-cosign --test o05_executor`
 
 use crate::finalized::{candidate_binding_commitment, Admitted, AuthenticatedOrder, Binding, BindingRefusal, Committee, CommitteeRefusal, CutVerifier, OpenBinding, Seat};
+use crate::mandate::{check_mandate, ExecutedMandate, K02Inputs, MandateRefusal, OrderView};
 use crate::release0::{candidate_digest, payload_digest, recover_order_signer, ROLE_EVM};
+use crate::spot::check_binding;
 use crate::{CosignAbort, CosignTarget, FinalizedReservation, Field, ReservationSource};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
 use oic_crypto_provider::*;
@@ -102,7 +104,8 @@ pub struct ExecutorCandidate {
     pub nonce_slot: NativeNonceSlot,
 }
 
-/// The pre-ledger checks of an executor co-sign, in order. Writes nothing.
+/// The pre-ledger checks of an executor co-sign of a transfer reservation,
+/// in order. Writes nothing.
 pub fn check_executor_candidate(
     adapter: &dyn ChainAdapter,
     candidate: &Candidate,
@@ -112,39 +115,10 @@ pub fn check_executor_candidate(
     verifier: &dyn CutVerifier,
     committee: &Committee,
 ) -> Result<ExecutorCandidate, BindingRefusal> {
-    let order = verifier.authenticated_order(binding).map_err(BindingRefusal::Unverified)?;
-    binding.check_open()?;
-    binding.check_reservation(reservation)?;
-    if candidate_binding_commitment(candidate) != binding.candidate_commitment {
-        return Err(BindingRefusal::CandidateCommitment);
-    }
-    // The certified binding, not the requester's commitment, names the one
-    // candidate and the executor (D96).
-    if candidate_digest(candidate) != order.candidate_digest {
-        return Err(BindingRefusal::Order("candidate_digest"));
-    }
-    if ctx.wallet.address != order.executor {
-        return Err(BindingRefusal::Order("executor"));
-    }
-    if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
-        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongExecutor));
-    }
-    if ctx.key.key_epoch != binding.key_epoch {
-        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongEpoch { binding: binding.key_epoch, committee: ctx.key.key_epoch }));
-    }
+    let order = check_cut_and_executor(candidate, ctx, reservation, binding, verifier, committee)?;
     let differs = |field| BindingRefusal::Cosign(CosignAbort::Differs(field));
     let adapter_refused = |e| BindingRefusal::Cosign(CosignAbort::Adapter(e));
     let e = &reservation.expectation;
-    let h = reservation.heights;
-    if e.reservation_height > h.durable {
-        return Err(BindingRefusal::Cosign(CosignAbort::NotFinal { reservation_height: e.reservation_height, durable_height: h.durable }));
-    }
-    if h.head >= e.expiry_height {
-        return Err(BindingRefusal::Cosign(CosignAbort::Expired { expiry_height: e.expiry_height, head_height: h.head }));
-    }
-    if candidate.operation_family_id != e.operation {
-        return Err(differs(Field::Operation));
-    }
     let decoded = adapter.decode_candidate(candidate, ctx).map_err(adapter_refused)?;
     if decoded.network_id() != &e.network || e.nonce_slot.network != e.network {
         return Err(differs(Field::Network));
@@ -172,16 +146,114 @@ pub fn check_executor_candidate(
     if nonce_slot != e.nonce_slot || nonce_slot != binding.nonce_slot {
         return Err(differs(Field::NonceSlot));
     }
-    check_order(&order, binding, &payload)?;
+    let derived = payload_digest(&payload).map_err(adapter_refused)?;
+    check_order(&order, binding, &derived)?;
     Ok(ExecutorCandidate { payload, nonce_slot })
+}
+
+/// The pre-ledger checks of an executor co-sign of a K02 `OrderAccount`
+/// call, whose reservation carries a [`crate::spot::SpotBinding`] (D119),
+/// in order. The cut, binding, candidate commitment, executor and
+/// reservation checks are [`check_executor_candidate`]'s. Then: network;
+/// the executed-mandate check ([`check_mandate`]) over the bytes and the
+/// owner's order the cut authenticates, whose one EVM action must name the
+/// mandate's digest (D100) and the slot the bytes spend; the worst-case
+/// fee; the reserved and bound slot; the spot binding the candidate
+/// presents against the reserved one; and last the order against the
+/// binding. `inputs` may come from the requester: the reserved binding
+/// pins the digests of its profile, manifest and order. Writes nothing.
+#[allow(clippy::too_many_arguments)]
+pub fn check_spot_executor_candidate(
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+    reservation: &FinalizedReservation,
+    binding: &Binding,
+    verifier: &dyn CutVerifier,
+    committee: &Committee,
+    inputs: Option<&K02Inputs>,
+) -> Result<ExecutorCandidate, BindingRefusal> {
+    let order = check_cut_and_executor(candidate, ctx, reservation, binding, verifier, committee)?;
+    let differs = |field| BindingRefusal::Cosign(CosignAbort::Differs(field));
+    let e = &reservation.expectation;
+    let CosignTarget::Spot(reserved) = &e.target else {
+        return Err(differs(Field::Target));
+    };
+    if ctx.profile.network_id != e.network || e.nonce_slot.network != e.network {
+        return Err(differs(Field::Network));
+    }
+    let inputs = inputs.ok_or(BindingRefusal::Mandate(MandateRefusal::Adapter(OicError::invalid_request("a spot reservation needs the K02 call's inputs"))))?;
+    let o = &order.order.order;
+    let view = OrderView {
+        digest: o.digest(),
+        mandate: &o.mandate,
+        grant_id: &o.grant_id,
+        evm_actions: o.actions.iter().filter(|a| a.role == ROLE_EVM).map(|a| crate::mandate::OrderAction { payload_digest: &a.payload_digest, nonce_slot: a.nonce_slot.as_ref() }).collect(),
+    };
+    let checked = check_mandate(candidate, ctx, ExecutedMandate::EvmK02(inputs), &view).map_err(BindingRefusal::Mandate)?;
+    if checked.worst_case_fee > e.fee_ceiling.0 {
+        return Err(differs(Field::FeeCeiling));
+    }
+    if checked.nonce_slot != e.nonce_slot || checked.nonce_slot != binding.nonce_slot {
+        return Err(differs(Field::NonceSlot));
+    }
+    check_binding(reserved, &checked.binding(binding.order_digest, binding.authority_revision, binding.key_epoch.0)).map_err(BindingRefusal::Spot)?;
+    check_order(&order, binding, &checked.mandate_digest)?;
+    Ok(ExecutorCandidate { payload: checked.payload, nonce_slot: checked.nonce_slot })
+}
+
+/// The checks both kinds of reservation share: the cut, the binding, the
+/// certified candidate and executor, the committee's key and epoch, and
+/// the reservation's finality, expiry and operation. Returns the owner's
+/// order the cut authenticates.
+fn check_cut_and_executor(
+    candidate: &Candidate,
+    ctx: &VerifyContext<'_>,
+    reservation: &FinalizedReservation,
+    binding: &Binding,
+    verifier: &dyn CutVerifier,
+    committee: &Committee,
+) -> Result<AuthenticatedOrder, BindingRefusal> {
+    let order = verifier.authenticated_order(binding).map_err(BindingRefusal::Unverified)?;
+    binding.check_open()?;
+    binding.check_reservation(reservation)?;
+    if candidate_binding_commitment(candidate) != binding.candidate_commitment {
+        return Err(BindingRefusal::CandidateCommitment);
+    }
+    // The certified binding, not the requester's commitment, names the one
+    // candidate and the executor (D96).
+    if candidate_digest(candidate) != order.candidate_digest {
+        return Err(BindingRefusal::Order("candidate_digest"));
+    }
+    if ctx.wallet.address != order.executor {
+        return Err(BindingRefusal::Order("executor"));
+    }
+    if ctx.key.key_id != binding.executor || ctx.key.key_id != *committee.executor() {
+        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongExecutor));
+    }
+    if ctx.key.key_epoch != binding.key_epoch {
+        return Err(BindingRefusal::Committee(CommitteeRefusal::WrongEpoch { binding: binding.key_epoch, committee: ctx.key.key_epoch }));
+    }
+    let e = &reservation.expectation;
+    let h = reservation.heights;
+    if e.reservation_height > h.durable {
+        return Err(BindingRefusal::Cosign(CosignAbort::NotFinal { reservation_height: e.reservation_height, durable_height: h.durable }));
+    }
+    if h.head >= e.expiry_height {
+        return Err(BindingRefusal::Cosign(CosignAbort::Expired { expiry_height: e.expiry_height, head_height: h.head }));
+    }
+    if candidate.operation_family_id != e.operation {
+        return Err(BindingRefusal::Cosign(CosignAbort::Differs(Field::Operation)));
+    }
+    Ok(order)
 }
 
 /// The owner's order authorizes exactly this binding and payload: its
 /// EIP-712 digest is the binding's, the cut's owner signed it (low-s),
 /// wallet, operation and revision are the binding's, its actions have not
 /// expired at the cut's head, and its one EVM action names the bound slot
-/// and the digest of the payload derived from the candidate.
-fn check_order(order: &AuthenticatedOrder, binding: &Binding, payload: &NativeSigningPayload) -> Result<(), BindingRefusal> {
+/// and `payload_digest`: the digest of the payload derived from a transfer
+/// candidate, or the executed mandate's digest for a K02 call (D100).
+fn check_order(order: &AuthenticatedOrder, binding: &Binding, payload_digest: &Hash32) -> Result<(), BindingRefusal> {
     let o = &order.order.order;
     let digest = o.digest();
     if digest != binding.order_digest {
@@ -201,8 +273,7 @@ fn check_order(order: &AuthenticatedOrder, binding: &Binding, payload: &NativeSi
         [one] if one.nonce_slot.as_ref() == Some(&binding.nonce_slot) => *one,
         _ => return Err(BindingRefusal::Order("evm_action")),
     };
-    let derived = payload_digest(payload).map_err(|e| BindingRefusal::Cosign(CosignAbort::Adapter(e)))?;
-    if action.payload_digest != derived {
+    if action.payload_digest != *payload_digest {
         return Err(BindingRefusal::Order("payload_digest"));
     }
     Ok(())
@@ -217,6 +288,9 @@ pub struct ExecutorRequest<'a> {
     pub participants: Vec<ParticipantId>,
     /// The node's binding of the reservation.
     pub binding: Binding,
+    /// The K02 call's inputs, for a spot reservation
+    /// ([`check_spot_executor_candidate`]).
+    pub k02: Option<&'a K02Inputs>,
 }
 
 struct Session {
@@ -305,7 +379,10 @@ impl<'a> ExecutorValidator<'a> {
             .finalized(&b.wallet, &b.operation)
             .map_err(|e| BindingRefusal::Cosign(CosignAbort::Source(e)))?
             .ok_or(BindingRefusal::Cosign(CosignAbort::NoReservation))?;
-        let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &reservation, b, self.verifier, &self.committee)?;
+        let checked = match &reservation.expectation.target {
+            CosignTarget::Spot(_) => check_spot_executor_candidate(request.candidate, ctx, &reservation, b, self.verifier, &self.committee, request.k02)?,
+            _ => check_executor_candidate(self.adapter, request.candidate, ctx, &reservation, b, self.verifier, &self.committee)?,
+        };
         let seats: Vec<Seat> = request.participants.iter().map(|p| Seat { participant: p.clone(), key_epoch: b.key_epoch }).collect();
         let admitted = self.committee.admit(b, &seats).map_err(BindingRefusal::Committee)?;
         if !admitted.participants.contains(&self.participant) {
