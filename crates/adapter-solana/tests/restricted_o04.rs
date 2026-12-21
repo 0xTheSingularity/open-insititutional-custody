@@ -479,7 +479,7 @@ fn recipient_ata() -> Pubkey {
 
 impl Burn {
     fn synthetic() -> Self {
-        Burn { source: BASE_DOMAIN, destination: SOLANA_DOMAIN, nonce: [0x42; 32], caller: pk(7), mint_recipient: recipient_ata(), amount: BURN_AMOUNT, max_fee: DEDUCTION, fee_executed: DEDUCTION }
+        Burn { source: BASE_DOMAIN, destination: SOLANA_DOMAIN, nonce: [0x42; 32], caller: [0; 32], mint_recipient: recipient_ata(), amount: BURN_AMOUNT, max_fee: DEDUCTION, fee_executed: DEDUCTION }
     }
 
     /// Byte layout of circlefin/solana-cctp-contracts programs/v2 message.rs and burn_message.rs.
@@ -577,12 +577,21 @@ fn receive_expectation() -> CctpReceiveExpectation {
         recipient_token_account: recipient_ata(),
         recipient_owner: pk(3),
         usdc_mint: usdc(),
-        caller: DestinationCallerPolicy::PinnedTo(pk(7)),
+        caller: DEFAULT_DESTINATION_CALLER,
         max_payer_lamports: 2 * LAMPORTS_PER_SIG + USED_NONCE_RENT,
     }
 }
 
-/// Independent payer 8 and pinned relay 7. No trading signer.
+/// The non-default pinned-relay case: a burn naming relay 7 as caller.
+fn pinned_burn() -> Burn {
+    Burn { caller: pk(7), ..Burn::synthetic() }
+}
+
+fn pinned_expectation() -> CctpReceiveExpectation {
+    CctpReceiveExpectation { attested_message_sha256: sha(&pinned_burn().encode()), caller: DestinationCallerPolicy::PinnedTo(pk(7)), ..receive_expectation() }
+}
+
+/// Independent payer 8 and submitter 7. No trading signer.
 fn relay_policy() -> SignerPolicy {
     SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(8)), (SignerRole::Relay, pk(7))], shared: vec![] }
 }
@@ -623,17 +632,18 @@ fn altered_messages_destinations_and_signers_are_refused() {
         Burn { mint_recipient: [0x99; 32], ..burn.clone() },
         Burn { amount: BURN_AMOUNT + 1, ..burn.clone() },
         Burn { fee_executed: DEDUCTION - 1, ..burn.clone() },
-        Burn { caller: [0; 32], ..burn.clone() },
+        Burn { caller: pk(7), ..burn.clone() },
     ] {
         assert_eq!(code(check(&altered, &receive_keys(&altered), &exp, &relay_policy())), ErrorCode::UnverifiableTransaction);
     }
     // Redirected recipient account in the instruction.
     let redirected = ReceiveKeys { recipient: [0x99; 32], ..receive_keys(&burn) };
     assert_eq!(code(check(&burn, &redirected, &exp, &relay_policy())), ErrorCode::UnverifiableTransaction);
-    // A trading signer instead of the relay, and a substituted payer.
-    let trader = ReceiveKeys { relay: pk(10), ..receive_keys(&burn) };
-    let trader_policy = SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(8)), (SignerRole::Relay, pk(10))], shared: vec![] };
-    assert_eq!(code(check(&burn, &trader, &exp, &trader_policy)), ErrorCode::UnverifiableTransaction);
+    // With the zero caller (D113) any submitter may deliver the fixed credit.
+    let anyone = ReceiveKeys { relay: pk(11), ..receive_keys(&burn) };
+    let anyone_policy = SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(8)), (SignerRole::Relay, pk(11))], shared: vec![] };
+    assert_eq!(check(&burn, &anyone, &exp, &anyone_policy).unwrap().credit, 99_800_000);
+    // A substituted payer.
     let payer = ReceiveKeys { payer: pk(10), ..receive_keys(&burn) };
     assert_eq!(code(check(&burn, &payer, &exp, &relay_policy())), ErrorCode::UnverifiableTransaction);
     // Deduction above the order's maximum, with a matching attestation.
@@ -643,9 +653,30 @@ fn altered_messages_destinations_and_signers_are_refused() {
     // SOL payer budget one lamport short.
     let poor = CctpReceiveExpectation { max_payer_lamports: exp.max_payer_lamports - 1, ..exp.clone() };
     assert_eq!(code(check(&burn, &keys, &poor, &relay_policy())), ErrorCode::BudgetExceeded);
-    // Unrestricted caller policy refuses a pinned burn; pinned policy refuses a zero-caller burn.
-    let open = CctpReceiveExpectation { caller: DestinationCallerPolicy::Unrestricted, ..exp.clone() };
-    assert_eq!(code(check(&burn, &keys, &open, &relay_policy())), ErrorCode::UnverifiableTransaction);
+    // The default (zero caller) refuses a burn that pins a caller.
+    let pinned = CctpReceiveExpectation { attested_message_sha256: sha(&pinned_burn().encode()), ..exp.clone() };
+    assert_eq!(code(check(&pinned_burn(), &receive_keys(&pinned_burn()), &pinned, &relay_policy())), ErrorCode::UnverifiableTransaction);
+}
+
+#[test]
+fn the_non_default_pinned_relay_policy_still_holds() {
+    let exp = pinned_expectation();
+    let burn = pinned_burn();
+    let check = |burn: &Burn, keys: &ReceiveKeys, exp: &CctpReceiveExpectation, policy: &SignerPolicy| {
+        let (bytes, e) = receive_tx(burn, keys);
+        verify_cctp_receive(&bytes, exp, policy, &LIMITS, &e)
+    };
+    assert_eq!(check(&burn, &receive_keys(&burn), &exp, &relay_policy()).unwrap().credit, 99_800_000);
+    // A trading signer, or any other submitter, instead of the pinned relay.
+    for other in [pk(10), pk(11)] {
+        let keys = ReceiveKeys { relay: other, ..receive_keys(&burn) };
+        let policy = SignerPolicy { roles: vec![(SignerRole::FeePayer, pk(8)), (SignerRole::Relay, other)], shared: vec![] };
+        assert_eq!(code(check(&burn, &keys, &exp, &policy)), ErrorCode::UnverifiableTransaction);
+    }
+    // The pinned policy refuses a zero-caller burn.
+    let zero = Burn::synthetic();
+    let zero_exp = CctpReceiveExpectation { attested_message_sha256: sha(&zero.encode()), ..exp.clone() };
+    assert_eq!(code(check(&zero, &receive_keys(&zero), &zero_exp, &relay_policy())), ErrorCode::UnverifiableTransaction);
 }
 
 #[test]
@@ -658,7 +689,7 @@ fn a_reattested_burn_with_any_changed_field_is_still_refused() {
         Burn { mint_recipient: [0x99; 32], ..burn.clone() },
         Burn { amount: BURN_AMOUNT + 1, ..burn.clone() },
         Burn { fee_executed: DEDUCTION - 1, ..burn.clone() },
-        Burn { caller: [0; 32], ..burn.clone() },
+        Burn { caller: pk(7), ..burn.clone() },
     ] {
         let exp = CctpReceiveExpectation { attested_message_sha256: sha(&altered.encode()), ..receive_expectation() };
         let (bytes, e) = receive_tx(&altered, &receive_keys(&altered));

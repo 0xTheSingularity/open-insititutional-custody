@@ -498,6 +498,14 @@ pub fn solana_registry(key: &KeyDescriptor) -> Registry {
 
 pub const SOLANA_FEE_CEILING: u128 = 10_000_000;
 
+/// Each party's own honest adapters: EVM and Solana on their test networks.
+pub fn adapters() -> Adapters<'static> {
+    BTreeMap::from([
+        (NetworkId::unchecked(EVM_NETWORK), &oic_adapter_evm::EvmAdapter as &dyn ChainAdapter),
+        (NetworkId::unchecked(SOLANA_NETWORK), &oic_adapter_solana::SolanaAdapter as &dyn ChainAdapter),
+    ])
+}
+
 /// A real adapter candidate for an execution key, with the payload and
 /// native slot the adapter derives from its bytes.
 pub struct Native {
@@ -531,7 +539,7 @@ impl Native {
     }
 
     pub fn view(&self) -> NativeCandidate<'_> {
-        NativeCandidate { adapter: self.adapter.as_ref(), candidate: &self.candidate, target: AuthorizationTarget::Intent(&self.intent), ctx: self.registry.ctx() }
+        NativeCandidate { candidate: &self.candidate, target: AuthorizationTarget::Intent(&self.intent), ctx: self.registry.ctx() }
     }
 }
 
@@ -654,6 +662,7 @@ impl Rig {
                     &self.authorities,
                     &self.orders,
                     &self.grants,
+                    adapters(),
                     BTreeMap::from([(self.role, self.enrolled[i].clone())]),
                     Epoch(1),
                 )
@@ -662,7 +671,7 @@ impl Rig {
     }
 
     pub fn coordinator(&self) -> ExecutorCoordinator<'_> {
-        ExecutorCoordinator::new(&self.authorities, &self.orders, &self.grants)
+        ExecutorCoordinator::new(&self.authorities, &self.orders, &self.grants, adapters())
     }
 
     /// Allocated records, consumed records and nonce claims of every member.

@@ -55,8 +55,9 @@ of an order: a reserved durable nonce held to its reservation digest and to
 rooted nonce evidence at the reservation's slot; an exact signer set with
 named roles, privilege checks, and per-role signature verification; one
 authorized associated token account creation with bounded rent; a CCTP v2
-`receive_message` bound to the attested burn, the exact recipient account, a
-pinned relay and an independent SOL payer; one exact-input Raydium swap on a
+`receive_message` bound to the attested burn, the exact recipient account and
+an independent SOL payer, with a zero destination caller by default (a pinned
+relay is optional); one exact-input Raydium swap on a
 CLMM (`swap_v2`), CPMM (`swap_base_input`) or AMM v4 (`SwapBaseInV2`) pool
 against the signed floor with no unrequested unwrap; one exclusive
 source lock per principal with a single payout or refund per claim; and the

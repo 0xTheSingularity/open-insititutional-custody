@@ -1,15 +1,17 @@
 # Spot vectors (O03)
 
 - `k02_order_account_mandate_v0.json` is a verbatim copy of uvm
-  `contracts/evm/test/vectors/order_account_mandate_v0.json` at `fcda29af9`,
-  unchanged through `4a5332209` (branch `r0/pkg-evm-order-account`). K02
+  `contracts/evm/test/vectors/order_account_mandate_v0.json` at `53ebf9776`
+  (branch `r0/pkg-evm-order-account`), where the burn's `destinationCaller` is
+  zero (D113 (c)). K02
   generated it with `cast`, which does not share code with this adapter or
   with K02's contract. It holds the three mandate digests and signatures and
   the exact call bytes for every venue kind, the burn and the deposit. Its
   signatures are over the mandate digests and predate D97. Don't edit it here.
   Replace it when K02 publishes a new version.
 - `k02_oic_executor_order_v0.json` is a verbatim copy of uvm
-  `contracts/evm/test/vectors/oic_executor_order_v0.json` at `4a5332209`. K02
+  `contracts/evm/test/vectors/oic_executor_order_v0.json` at `4a5332209`,
+  unchanged at `53ebf9776`. K02
   copied it from OIC's eth-account O01 vector
   (`crates/cosign/tests/fixtures/o01_order_eip712_vector.json`) and added the
   order fields. `tests/spot_order_account.rs` checks the adapter's

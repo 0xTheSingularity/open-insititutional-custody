@@ -1,9 +1,12 @@
 //! CCTP v2 receive (O04.05, 0xTheSingularity/uvm#2461).
 //!
 //! A completed burn on the source chain may produce one fixed credit on
-//! Solana, delivered by an independently funded SOL payer and, under the
-//! D14 default, the pinned relay as destination caller. No trading signer
-//! takes part. [`verify_cctp_receive`] decodes the `receive_message`
+//! Solana, delivered by an independently funded SOL payer. Under the
+//! approved default (D113, which replaced D14) the burn names the zero
+//! destination caller, so anyone may submit the receive, and the credit
+//! still goes only to the fixed recipient. A relay pinned as destination
+//! caller ([`DestinationCallerPolicy::PinnedTo`]) remains available as a
+//! non-default policy. [`verify_cctp_receive`] decodes the `receive_message`
 //! instruction of Circle's MessageTransmitterV2 and its attested message,
 //! then binds source and destination domains, the message nonce, sender,
 //! burn token, the exact recipient token account and the credit
@@ -53,17 +56,21 @@ pub const ATTESTER_SIGNATURE_LEN: usize = 65;
 const HEADER_LEN: usize = 148;
 const BURN_LEN: usize = 228;
 
-/// Who may submit the receive (D14). The default pins the approved relay.
+/// Who may submit the receive. [`DEFAULT_DESTINATION_CALLER`] is the
+/// approved default (D113).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DestinationCallerPolicy {
     /// The burn names `relay` as destination caller and `relay` signs.
-    /// Approved default (D14): nobody else can mint first.
+    /// Non-default since D113 replaced D14; kept for a route that pins
+    /// its relay.
     PinnedTo(Pubkey),
-    /// The burn names the zero caller; any signer may submit. Rejected by
-    /// D14 and never chosen by default; kept so a zero-caller burn can be
-    /// recognized and refused.
+    /// The burn names the zero caller; any signer may submit, and the
+    /// credit still reaches only the fixed recipient. The default (D113).
     Unrestricted,
 }
+
+/// Approved destination caller rule (D113): the zero caller.
+pub const DEFAULT_DESTINATION_CALLER: DestinationCallerPolicy = DestinationCallerPolicy::Unrestricted;
 
 /// A decoded CCTP v2 message carrying a burn.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +175,7 @@ pub struct CctpReceiveExpectation {
     pub recipient_owner: Pubkey,
     /// Solana USDC mint.
     pub usdc_mint: Pubkey,
-    /// Destination caller rule (D14).
+    /// Destination caller rule; normally [`DEFAULT_DESTINATION_CALLER`].
     pub caller: DestinationCallerPolicy,
     /// Most lamports the payer may spend: signature fees, priority fee and
     /// the `used_nonce` rent.

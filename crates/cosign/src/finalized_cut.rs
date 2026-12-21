@@ -563,6 +563,8 @@ impl Release0Cut {
         Ok(AuthenticatedOrder {
             order: order.record,
             owner,
+            candidate_digest: a.candidate_digest,
+            executor: a.executor.clone(),
         })
     }
 }

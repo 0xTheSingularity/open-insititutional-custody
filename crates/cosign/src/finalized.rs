@@ -464,11 +464,18 @@ impl Binding {
 }
 
 /// The wallet owner's signed order a cut authenticates, with the owner's
-/// enrolled 20-byte Ethereum address from the same cut.
+/// enrolled 20-byte Ethereum address, the executor and the candidate digest
+/// the reservation's certified binding names, all from the same cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthenticatedOrder {
     pub order: SignedOrder,
     pub owner: [u8; 20],
+    /// O02's [`crate::release0::candidate_digest`] of the one candidate the
+    /// certified reservation binding authorizes (D96).
+    pub candidate_digest: Hash32,
+    /// The certified binding's executor: the chain address the executor key
+    /// signs from.
+    pub executor: Bytes,
 }
 
 /// Authenticates a binding's cut: its state commitment is finalized and
