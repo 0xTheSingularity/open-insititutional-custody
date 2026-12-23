@@ -147,27 +147,74 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn 
     Ok(descriptor)
 }
 
+/// What one signer's core answered while [`wait_for_all`] polled it. Times
+/// count from the start of the wait.
+#[derive(Default)]
+struct Progress {
+    descriptor: Option<KeyDescriptor>,
+    state: Option<(&'static str, Duration)>,
+    error: Option<(OicError, Duration)>,
+}
+
+/// Poll `status` of every signer until all `count` completed, and return
+/// their descriptors in signer order. An abort by any signer
+/// (`SessionRejected`) and the `budget` passing (`AuthorityUnavailable`)
+/// report each signer's last state and last status error.
+///
+/// A status error does not end the wait: a core answers `NotFound` until the
+/// open reaches it. It answers `NotFound` again once it drops an unfinished
+/// ceremony at the ceremony's deadline, so the last state is kept from every
+/// poll rather than read when the budget passes.
+fn wait_for_all(count: usize, budget: Duration, status: impl Fn(usize) -> OicResult<CeremonyStatus>) -> OicResult<Vec<KeyDescriptor>> {
+    let started = Instant::now();
+    let mut signers: Vec<Progress> = (0..count).map(|_| Progress::default()).collect();
+    loop {
+        let mut aborted = None;
+        for (index, signer) in signers.iter_mut().enumerate().filter(|(_, s)| s.descriptor.is_none()) {
+            let answer = status(index);
+            let at = started.elapsed();
+            match answer {
+                Ok(CeremonyStatus::Running) => signer.state = Some(("running", at)),
+                Ok(CeremonyStatus::Complete(descriptor)) => {
+                    signer.state = Some(("complete", at));
+                    signer.descriptor = Some(*descriptor);
+                }
+                Ok(CeremonyStatus::Aborted) => {
+                    signer.state = Some(("aborted", at));
+                    aborted = aborted.or(Some(index));
+                }
+                Err(e) => signer.error = Some((e, at)),
+            }
+        }
+        if let Some(index) = aborted {
+            return Err(OicError::new(ErrorCode::SessionRejected, format!("node-{index} aborted the key ceremony: {}", report(&signers))));
+        }
+        if signers.iter().all(|s| s.descriptor.is_some()) {
+            return Ok(signers.into_iter().filter_map(|s| s.descriptor).collect());
+        }
+        if started.elapsed() >= budget {
+            return Err(OicError::new(ErrorCode::AuthorityUnavailable, format!("the key ceremony did not complete in {}s: {}", budget.as_secs(), report(&signers))));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Every signer's last state and last status error, on one line.
+fn report(signers: &[Progress]) -> String {
+    let one = |(index, signer): (usize, &Progress)| {
+        let state = signer.state.map_or("never reported a state".into(), |(state, at)| format!("last {state} at {}s", at.as_secs()));
+        let error = signer.error.as_ref().map_or("no status error".into(), |(e, at)| format!("last status error at {}s: {:?} ({})", at.as_secs(), e.code, e.detail));
+        format!("node-{index} {state}, {error}")
+    };
+    signers.iter().enumerate().map(one).collect::<Vec<_>>().join("; ")
+}
+
 /// Open `open` on signer `opener`'s core, wait until every signer's core
 /// completed it with the same descriptor, then enroll that descriptor.
 fn run(base: &Path, signers: &[std::path::PathBuf], opener: usize, open: CeremonyOpen, budget: Duration) -> OicResult<KeyDescriptor> {
     let clients: Vec<ipc::Client> = signers.iter().map(|dir| ipc::Client::new(dir.join("core.sock"))).collect();
     clients[opener].open_ceremony(open.clone())?;
-    let deadline = Instant::now() + budget;
-    let mut descriptors = Vec::new();
-    for (index, client) in clients.iter().enumerate() {
-        let descriptor = loop {
-            match client.ceremony_status(&open.ceremony_id) {
-                Ok(CeremonyStatus::Complete(descriptor)) => break *descriptor,
-                Ok(CeremonyStatus::Aborted) => return Err(OicError::new(ErrorCode::SessionRejected, format!("node-{index} aborted the key ceremony"))),
-                // NotFound until the open reaches this core.
-                Ok(CeremonyStatus::Running) | Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
-                Ok(CeremonyStatus::Running) | Err(_) => {
-                    return Err(OicError::new(ErrorCode::AuthorityUnavailable, format!("node-{index} did not complete the key ceremony in time")))
-                }
-            }
-        };
-        descriptors.push(descriptor);
-    }
+    let descriptors = wait_for_all(clients.len(), budget, |index| clients[index].ceremony_status(&open.ceremony_id))?;
     let descriptor = descriptors[0].clone();
     if descriptors.iter().any(|d| *d != descriptor) {
         return Err(OicError::internal("signers completed the ceremony with different descriptors"));
@@ -304,4 +351,70 @@ fn enroll_all(base: &Path, descriptors: &[KeyDescriptor]) -> OicResult<MaterialE
         files::replace_canonical(&dir.join("roots.bin"), &roots)?;
     }
     Ok(roots.material_enrollment)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn descriptor() -> KeyDescriptor {
+        KeyDescriptor {
+            key_id: files::key_id(),
+            key_epoch: Epoch(2),
+            scheme: SchemeId::Ed25519Pure,
+            public_key: PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(vec![7; 32]) },
+            backend_id: "test".into(),
+            backend_commit: "test".into(),
+            participants: (0..3).map(files::participant).collect(),
+            threshold: 2,
+            institution_id: files::institution(),
+            environment_id: files::environment(),
+            networks: vec![],
+            recovery_profile: "none".into(),
+        }
+    }
+
+    /// Issue #134: the timeout named only node-0, whichever signer stalled.
+    #[test]
+    fn a_ceremony_timeout_reports_every_signers_last_state_and_error() {
+        let node_0_polls = RefCell::new(0);
+        let error = wait_for_all(3, Duration::from_millis(100), |index| match index {
+            // Running, then dropped at the ceremony's deadline.
+            0 => {
+                *node_0_polls.borrow_mut() += 1;
+                if *node_0_polls.borrow() == 1 { Ok(CeremonyStatus::Running) } else { Err(OicError::new(ErrorCode::NotFound, "dropped")) }
+            }
+            1 => Ok(CeremonyStatus::Complete(Box::new(descriptor()))),
+            _ => Err(OicError::new(ErrorCode::AuthorityUnavailable, "no socket")),
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthorityUnavailable);
+        for expected in [
+            "node-0 last running at 0s, last status error at 0s: NotFound (dropped)",
+            "node-1 last complete at 0s, no status error",
+            "node-2 never reported a state, last status error at 0s: AuthorityUnavailable (no socket)",
+        ] {
+            assert!(error.detail.contains(expected), "{expected:?} missing from {:?}", error.detail);
+        }
+    }
+
+    #[test]
+    fn an_abort_ends_the_wait_while_an_earlier_signer_still_runs() {
+        let started = Instant::now();
+        let error = wait_for_all(3, Duration::from_secs(60), |index| Ok(if index == 2 { CeremonyStatus::Aborted } else { CeremonyStatus::Running })).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30), "the abort did not end the wait");
+        assert_eq!(error.code, ErrorCode::SessionRejected);
+        assert!(error.detail.starts_with("node-2 aborted") && error.detail.contains("node-0 last running"), "{:?}", error.detail);
+    }
+
+    #[test]
+    fn a_status_error_before_the_open_arrives_does_not_end_the_wait() {
+        let polls = RefCell::new(0);
+        let descriptors = wait_for_all(3, Duration::from_secs(60), |index| {
+            *polls.borrow_mut() += 1;
+            if index == 1 && *polls.borrow() < 4 { Err(OicError::new(ErrorCode::NotFound, "not open yet")) } else { Ok(CeremonyStatus::Complete(Box::new(descriptor()))) }
+        });
+        assert_eq!(descriptors.unwrap(), vec![descriptor(); 3]);
+    }
 }
