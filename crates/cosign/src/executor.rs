@@ -201,7 +201,8 @@ pub enum AuthorityRefusal {
 /// The approved bindings of the three roles and the approved mandate.
 #[derive(Clone, Debug)]
 pub struct ExecutorAuthorities {
-    /// Digest of the approved mandate an order must name.
+    /// Digest of the approved mandate a transfer order must name. A K02
+    /// order names its own executed mandate instead (D97, D119).
     pub mandate: Hash32,
     bindings: BTreeMap<ExecutorRole, (ExecutorBinding, Hash32)>,
 }
@@ -568,6 +569,8 @@ pub enum ExecutorAbort {
     /// The adapter refused the candidate, or a role that spends a native
     /// nonce came without one.
     Candidate(OicError),
+    /// The executed-mandate check refused a K02 call (D119).
+    Mandate(crate::mandate::MandateRefusal),
     /// The ledger already binds the slot or operation elsewhere.
     SlotClaimed(OicError),
     Ledger(OicError),
@@ -651,6 +654,12 @@ pub struct NativeCandidate<'a> {
     /// What the adapter checks the candidate against.
     pub target: AuthorizationTarget<'a>,
     pub ctx: VerifyContext<'a>,
+    /// For an EVM K02 `OrderAccount` call: what the executed-mandate check
+    /// needs ([`crate::mandate`], D119). The action's `payloadDigest` is
+    /// then the mandate's digest (D100) and the order's mandate is that
+    /// digest rather than [`ExecutorAuthorities::mandate`], and `target`
+    /// is not read. `None` keeps the transfer checks.
+    pub k02: Option<&'a crate::mandate::K02Inputs>,
 }
 
 impl fmt::Debug for NativeCandidate<'_> {
@@ -661,12 +670,28 @@ impl fmt::Debug for NativeCandidate<'_> {
 
 /// The one payload for the role's key and the slot that this party's own
 /// adapter for the binding's network derives from `native`; the payload
-/// must be `payload`. Writes nothing.
-fn derive_native(binding: &ExecutorBinding, adapters: &Adapters<'_>, payload: &NativeSigningPayload, native: &NativeCandidate<'_>) -> Result<NativeNonceSlot, ExecutorAbort> {
+/// must be `payload`. A K02 call goes through the executed-mandate check
+/// instead ([`crate::mandate::check_mandate`]), which also checks the
+/// order's mandate, its one EVM action and that action's slot. Writes
+/// nothing.
+fn derive_native(binding: &ExecutorBinding, adapters: &Adapters<'_>, payload: &NativeSigningPayload, native: &NativeCandidate<'_>, order: &ExecutorOrder) -> Result<NativeNonceSlot, ExecutorAbort> {
     let role = binding.role;
     let network = binding.key.networks.first().ok_or(ExecutorAbort::OrderDiffers(OrderField::NonceSlot(role)))?;
     if native.ctx.key.key_id != binding.key.key_id || native.ctx.key.public_key != binding.key.public_key || native.ctx.profile.network_id != *network {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
+    }
+    if let Some(inputs) = native.k02 {
+        let view = crate::mandate::OrderView {
+            digest: order.digest().map_err(ExecutorAbort::OrderSignature)?,
+            mandate: &order.mandate,
+            grant_id: &order.grant_id,
+            evm_actions: order.actions.iter().filter(|a| a.role == ExecutorRole::EvmExecution).map(|a| crate::mandate::OrderAction { payload_digest: &a.payload_digest, nonce_slot: a.nonce_slot.as_ref() }).collect(),
+        };
+        let checked = crate::mandate::check_mandate(native.candidate, &native.ctx, crate::mandate::ExecutedMandate::EvmK02(inputs), &view).map_err(ExecutorAbort::Mandate)?;
+        if checked.payload != *payload {
+            return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
+        }
+        return Ok(checked.nonce_slot);
     }
     let adapter = adapters.get(network).ok_or_else(|| ExecutorAbort::Candidate(OicError::unsupported(format!("this party has no adapter for {network}"))))?;
     let verified = adapter.verify_candidate(native.candidate, &native.target, &native.ctx).map_err(ExecutorAbort::Candidate)?;
@@ -700,7 +725,13 @@ pub fn check_order(
     if o.wallet_revision != binding.wallet_revision {
         return Err(ExecutorAbort::OrderDiffers(OrderField::WalletRevision));
     }
-    if o.mandate != authorities.mandate {
+    // D97, D119: a K02 order names its own executed mandate, which
+    // `derive_native` checks; any other order names the approved one.
+    let k02 = native.is_some_and(|n| n.k02.is_some());
+    if k02 && role != ExecutorRole::EvmExecution {
+        return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
+    }
+    if !k02 && o.mandate != authorities.mandate {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Mandate));
     }
     // D97: per order, the UIH root is the ticket's order id.
@@ -714,12 +745,13 @@ pub fn check_order(
     if action.executor != authorities.digest(role) {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Executor(role)));
     }
+    // D100: a K02 action names the mandate digest, checked in `derive_native`.
     let digest = payload_digest(payload).map_err(|_| ExecutorAbort::OrderDiffers(OrderField::Action(role)))?;
-    if payload.required_key_id != binding.key.key_id || payload.scheme_id != role.scheme() || digest != action.payload_digest {
+    if payload.required_key_id != binding.key.key_id || payload.scheme_id != role.scheme() || (!k02 && digest != action.payload_digest) {
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
     }
     let derived = match native {
-        Some(n) if role.spends_native_nonce() => Some(derive_native(binding, adapters, payload, n)?),
+        Some(n) if role.spends_native_nonce() => Some(derive_native(binding, adapters, payload, n, o)?),
         Some(_) => return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role))),
         None if role.spends_native_nonce() => return Err(ExecutorAbort::Candidate(OicError::unsupported("an execution role signs only a candidate the adapter verifies"))),
         None => None,
