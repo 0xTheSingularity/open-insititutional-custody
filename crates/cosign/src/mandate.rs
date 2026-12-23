@@ -44,7 +44,7 @@ use oic_adapter_api::VerifyContext;
 use oic_adapter_evm::spot::envelope::{verify_envelope, EnvelopeExpectation};
 use oic_adapter_evm::spot::fallback::{verify_k02_deposit, DepositRefs, FallbackPlan};
 use oic_adapter_evm::spot::order_account::decode_header;
-use oic_adapter_evm::spot::profile::{select_profile, OrderAccountDeployment, SpotActionKind, SpotPolicy, SpotProfile, SpotProfileRef};
+use oic_adapter_evm::spot::profile::{select_profile, SpotActionKind, SpotPolicy, SpotProfile, SpotProfileRef};
 use oic_adapter_evm::spot::{assets::UthManifest, candidate_digest, verify_spot_action, SpotOrder};
 use oic_adapter_evm::tx::EvmTx;
 use oic_crypto_provider::NativeNonceSlot;
@@ -63,7 +63,8 @@ pub enum ExecutedMandate<'a> {
 /// A requester may supply these. The reservation pins their digests
 /// ([`crate::spot::SpotBinding`]: profile, UTH manifest, order, mandate and
 /// candidate), and the owner's signature covers the order and so the
-/// mandate, so another profile, manifest or order is refused.
+/// mandate, so another profile, manifest or order is refused. O01 has no
+/// reservation to pin them, so it refuses a deposit ([`crate::executor`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct K02Inputs {
     /// The spot profiles the validator enrolled.
@@ -78,21 +79,20 @@ pub struct K02Inputs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum K02Call {
     /// `executeSwap` or `executeBurn`, per [`SpotOrder::action`].
-    Spot(SpotOrder),
+    Spot(Box<SpotOrder>),
     /// `executeDeposit` on the L1 account (O03.10).
-    Deposit(K02Deposit),
+    Deposit(Box<K02Deposit>),
 }
 
 /// What an `executeDeposit` reservation fixes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct K02Deposit {
     /// The L1 profile the reservation pins; its action is
-    /// [`SpotActionKind::OpPortalDeposit`].
+    /// [`SpotActionKind::OpPortalDeposit`]. Its portal route carries the
+    /// Base account's `l1Counterpart`, so the reservation pins that too.
     pub profile_ref: SpotProfileRef,
     /// Outer transaction expectation.
     pub envelope: EnvelopeExpectation,
-    /// The Base account's record.
-    pub base_account: OrderAccountDeployment,
     pub plan: FallbackPlan,
     pub refs: DepositRefs,
 }
@@ -258,7 +258,7 @@ fn check_k02(bytes: &[u8], ctx: &VerifyContext<'_>, inputs: &K02Inputs, order: &
         K02Call::Deposit(d) => {
             let l1 = select_profile(&inputs.enrolled, Some(&d.profile_ref), SpotActionKind::OpPortalDeposit).map_err(adapter)?;
             let env = verify_envelope(bytes, chain, l1, key, &d.envelope, evidence).map_err(adapter)?;
-            let call = verify_k02_deposit(&env.tx.data, l1, &d.base_account, &d.plan, &d.refs).map_err(adapter)?;
+            let call = verify_k02_deposit(&env.tx.data, l1, &d.plan, &d.refs).map_err(adapter)?;
             (call.mandate.digest(), l1, env.signing_digest, env.worst_case_fee)
         }
     };

@@ -6,14 +6,18 @@
 //! * K02's owner-signed fixture orders (uvm `r0/pkg-evm-order-account`
 //!   `ba548b540`, `.orders`) hash, recover and derive their slots the same
 //!   way in all three `ExecutorOrder` shapes.
-//! * A disposable 3-of-4 cggmp24 executor key signs a K02 `executeSwap`
-//!   through O05's finalized executor with each three-member subset.
+//! * A disposable 3-of-4 cggmp24 executor key signs a K02 `executeSwap`,
+//!   `executeBurn` and `executeDeposit` through O05's finalized executor
+//!   with each three-member subset.
 //! * Negative controls refuse before any ledger write: an action naming
 //!   the outer transaction's payload digest, an order whose mandate is that
 //!   digest, the executor's transaction-nonce slot instead of the account's
 //!   order-nonce slot, a grant id that is not D107 hex, two EVM actions, a
 //!   reserved spot binding that differs, missing K02 inputs, and a transfer
 //!   reservation.
+//! * A requester cannot say that the Base account admits the L1 account's
+//!   deposit: O02 and O05 pin it with the reserved profile, and O01, which
+//!   has no reservation, refuses deposits.
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test d119_k02_mandate`
 
@@ -30,6 +34,7 @@ use oic_adapter_evm::address::keccak256;
 use oic_adapter_evm::evidence::{code_key, nonce_key, EMPTY_CODE_HASH};
 use oic_adapter_evm::spot::envelope::native_balance_key;
 use oic_adapter_evm::spot::order_account as oa;
+use oic_adapter_evm::spot::profile::SpotProfile;
 use oic_adapter_evm::tx::{Eip1559Tx, EvmTx};
 use oic_adapter_evm::EvmAdapter;
 use oic_cosign::executor::{self, Eip712OrderVerifier, ExecutorAbort, ExecutorAuthorities, ExecutorBinding, ExecutorRole, NativeCandidate, OrderTicket};
@@ -45,7 +50,10 @@ use oic_domain_types::*;
 use rand::rngs::StdRng;
 use rand::SeedableRng;
 use serde_json::Value;
-use spot_fixtures::{desk, desk_sk, order_account_scenario, put, repin, Net, Scenario, FEE_BUDGET, NONCE, RESERVATION};
+use spot_fixtures::{
+    desk, desk_sk, envelope_expectation, k02_order, order_account_burn_scenario, order_account_deposit_scenario, order_account_scenario, profile_ref, put, repin, sign_order, DepositScenario, Net, Scenario,
+    FEE_BUDGET, NONCE,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::OnceLock;
 
@@ -281,8 +289,8 @@ struct Enrolled {
     key: KeyDescriptor,
 }
 
-/// A disposable 3-of-4 cggmp24 key on `evm-1`, generated once per test
-/// binary from fixed seeds and the test prime fixtures.
+/// A disposable 3-of-4 cggmp24 key on `evm-1` and `evm-8453`, generated once
+/// per test binary from fixed seeds and the test prime fixtures.
 fn enrolled() -> &'static Enrolled {
     static ENROLLED: OnceLock<Enrolled> = OnceLock::new();
     ENROLLED.get_or_init(|| {
@@ -313,7 +321,7 @@ fn enrolled() -> &'static Enrolled {
                 environment_id: EnvironmentId::unchecked("isolated"),
                 participants: NAMES.iter().map(|n| pid(n)).collect(),
                 threshold: 3,
-                networks: vec![Net::Ethereum.network_id()],
+                networks: vec![Net::Ethereum.network_id(), Net::Base.network_id()],
                 recovery_profile: "dkg".into(),
             },
             primes,
@@ -328,9 +336,31 @@ fn evm_address(key: &[u8]) -> [u8; 20] {
     keccak256(&pk.to_encoded_point(false).as_bytes()[1..])[12..].try_into().unwrap()
 }
 
-/// One K02 swap ready for an executor co-sign.
+/// The three calls an executor makes on a K02 account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    /// `executeSwap` on Ethereum.
+    Swap,
+    /// `executeBurn` on Base.
+    Burn,
+    /// `executeDeposit` on Ethereum.
+    Deposit,
+}
+
+const CALLS: [Call; 3] = [Call::Swap, Call::Burn, Call::Deposit];
+
+impl Call {
+    fn net(self) -> Net {
+        match self {
+            Call::Burn => Net::Base,
+            Call::Swap | Call::Deposit => Net::Ethereum,
+        }
+    }
+}
+
+/// One K02 call ready for an executor co-sign.
 struct K02 {
-    scenario: Scenario,
+    call: Call,
     order: release0::ExecutorOrder,
     signed: release0::SignedOrder,
     candidate: Candidate,
@@ -342,15 +372,44 @@ struct K02 {
     executor: [u8; 20],
 }
 
-/// The adapter's Ethereum `executeSwap` with the 3-of-4 key as the
-/// profile's executor and order nonce [`ORDER_NONCE`], under an owner order
-/// built by K02's rules (D107 grant id, the mandate as payload digest, the
-/// call's account and order nonce as slot). `edit` changes the order before
-/// the owner signs it and the call carries it.
-fn k02(edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> K02 {
+/// The unsigned outer transaction of `call`, carrying `order`.
+fn carry(call: Call, s: &mut Scenario, d: &DepositScenario, order: oa::ExecutorOrder, signature: Vec<u8>) -> Vec<u8> {
+    match call {
+        Call::Deposit => {
+            let mut tx = s.tx.clone();
+            tx.data = d.calldata(order, signature);
+            return EvmTx::Type2(tx).encode_unsigned();
+        }
+        Call::Swap => {
+            let c = s.swap.as_mut().unwrap();
+            (c.order, c.signature) = (order, signature);
+        }
+        Call::Burn => {
+            let c = s.burn.as_mut().unwrap();
+            (c.order, c.signature) = (order, signature);
+        }
+    }
+    s.bytes()
+}
+
+/// The adapter's fixture of `call` with the 3-of-4 key as the profile's
+/// executor and order nonce [`ORDER_NONCE`], under an owner order built by
+/// K02's rules (D107 grant id, the mandate as payload digest, the call's
+/// account and order nonce as slot). `edit` changes the order before the
+/// owner signs it and the call carries it.
+fn k02(call: Call, edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> K02 {
+    k02_deposit(call, order_account_deposit_scenario(), edit)
+}
+
+/// [`k02`] with the deposit fixture `d`.
+fn k02_deposit(call: Call, mut d: DepositScenario, edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> K02 {
+    let net = call.net();
     let key = &enrolled().key;
     let executor = evm_address(key.public_key.bytes.as_slice());
-    let mut s = order_account_scenario(Net::Ethereum);
+    let mut s = if call == Call::Burn { order_account_burn_scenario() } else { order_account_scenario(net) };
+    if call == Call::Deposit {
+        s.enrolled = vec![d.l1.clone()];
+    }
     s.enrolled[0].executor = Bytes(executor.to_vec());
     s.enrolled[0].executor_epoch = key.key_epoch.0;
     repin(&mut s);
@@ -358,10 +417,20 @@ fn k02(edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -
     put(&mut s.evidence.items, nonce_key(&executor), NONCE.to_be_bytes());
     put(&mut s.evidence.items, code_key(&executor), EMPTY_CODE_HASH);
     put(&mut s.evidence.items, native_balance_key(&executor), (10u128.pow(17)).to_be_bytes());
-    s.mandate().order_nonce = ORDER_NONCE;
-    s.order.order_account.as_mut().unwrap().order_nonce = ORDER_NONCE;
-    let mandate = Hash32(s.mandate().digest());
-    let (slot, _) = k02_nonce_slot(&Net::Ethereum.network_id(), &s.bytes()).unwrap();
+    s.oa_terms().order_nonce = ORDER_NONCE;
+    d.mandate.order_nonce = ORDER_NONCE;
+    d.refs.order_nonce = ORDER_NONCE;
+    let (mandate, entitlement) = match call {
+        Call::Swap => {
+            s.mandate().order_nonce = ORDER_NONCE;
+            (s.mandate().digest(), s.mandate().entitlement)
+        }
+        Call::Burn => {
+            s.burn_mandate().order_nonce = ORDER_NONCE;
+            (s.burn_mandate().digest(), s.burn_mandate().entitlement)
+        }
+        Call::Deposit => (d.mandate.digest(), d.mandate.entitlement),
+    };
     let outer = |bytes: &[u8]| NativeSigningPayload {
         payload_index: 0,
         scheme_id: EVM,
@@ -370,27 +439,29 @@ fn k02(edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -
         native_signing_context: oic_adapter_evm::SIGNING_CONTEXT_TYPE2.into(),
     };
     // An order the call carries cannot name the digest of that same call,
-    // so `edit` sees the payload of the call before it carries the order.
-    let unembedded = outer(&s.bytes());
+    // so `edit` sees the payload of the call while it carries another order.
+    let other = k02_order(mandate);
+    let signature = sign_order(&desk_sk(), &other);
+    let unembedded = carry(call, &mut s, &d, other, signature);
+    let (slot, _) = k02_nonce_slot(&net.network_id(), &unembedded).unwrap();
+    let mandate = Hash32(mandate);
     let mut order = release0::ExecutorOrder {
         operation: op(OPERATION),
         wallet: root(),
         wallet_revision: 7,
         mandate,
-        uih_root: Hash32(RESERVATION),
+        uih_root: Hash32(entitlement),
         grant_id: grant().to_hex(),
         action_expiry_height: 200,
         actions: vec![release0::OrderAction { role: ROLE_EVM, executor: Hash32(keccak256(b"k02 evm executor")), payload_digest: mandate, nonce_slot: Some(slot.clone()) }],
     };
-    edit(&mut order, &unembedded);
+    edit(&mut order, &outer(&unembedded));
     let signed = o05_support::sign_order(desk_sk().to_bytes().into(), order.clone());
-    let call = s.swap.as_mut().unwrap();
-    call.order = oa_order(&order);
-    call.signature = signed.signature.as_slice().to_vec();
-    s.order.order_account.as_mut().unwrap().order_digest = order.digest().0;
-    let bytes = s.bytes();
+    s.oa_terms().order_digest = order.digest().0;
+    d.refs.order_digest = order.digest().0;
+    let bytes = carry(call, &mut s, &d, oa_order(&order), signed.signature.as_slice().to_vec());
     let candidate = Candidate {
-        candidate_id: CandidateId::unchecked("k02-swap"),
+        candidate_id: CandidateId::unchecked("k02-call"),
         candidate_revision: 1,
         intent_id: IntentId::unchecked("intent-k02"),
         operation_family_id: op(OPERATION),
@@ -418,20 +489,28 @@ fn k02(edit: impl FnOnce(&mut release0::ExecutorOrder, &NativeSigningPayload)) -
         profile,
         key: key.clone(),
     };
-    let inputs = K02Inputs { enrolled: s.enrolled.clone(), manifest: s.manifest.clone(), policy: s.policy, call: K02Call::Spot(s.order.clone()) };
+    let (k02_call, permitted_action) = match call {
+        Call::Swap => (K02Call::Spot(Box::new(s.order.clone())), "UniswapV3ExactInputSingle"),
+        Call::Burn => (K02Call::Spot(Box::new(s.order.clone())), "CctpV2DepositForBurn"),
+        Call::Deposit => (
+            K02Call::Deposit(Box::new(K02Deposit { profile_ref: profile_ref(&s.enrolled[0]), envelope: envelope_expectation(), plan: d.plan, refs: d.refs })),
+            "OpPortalDeposit",
+        ),
+    };
+    let inputs = K02Inputs { enrolled: s.enrolled.clone(), manifest: s.manifest.clone(), policy: s.policy, call: k02_call };
     let slot = order.actions.first().and_then(|a| a.nonce_slot.clone()).unwrap_or(slot);
     let spot = SpotBinding {
         order_digest: order.digest(),
         mandate_digest: mandate,
         wallet_revision: 7,
         executor_epoch: key.key_epoch.0,
-        funded_account: Bytes(Net::Ethereum.funded().to_vec()),
+        funded_account: Bytes(net.funded().to_vec()),
         uth_manifest_digest: s.manifest.digest().unwrap(),
         profile_digest: s.enrolled[0].digest().unwrap(),
-        permitted_action: "UniswapV3ExactInputSingle".into(),
+        permitted_action: permitted_action.into(),
         candidate_digest: candidate_digest(&candidate),
     };
-    K02 { scenario: s, order, signed, candidate, registry, inputs, slot, spot, executor }
+    K02 { call, order, signed, candidate, registry, inputs, slot, spot, executor }
 }
 
 fn committee() -> Committee {
@@ -453,7 +532,7 @@ fn reservation(k: &K02, target: CosignTarget) -> FinalizedReservation {
         expectation: CosignExpectation {
             wallet: root(),
             operation: op(OPERATION),
-            network: Net::Ethereum.network_id(),
+            network: k.call.net().network_id(),
             asset: AssetKind::Native,
             target,
             amount: Amount(0),
@@ -522,19 +601,15 @@ fn ledgers() -> Vec<CountingLedger> {
     (0..4).map(|_| CountingLedger::default()).collect()
 }
 
-#[test]
-fn each_three_of_four_subset_signs_the_k02_swap_with_the_executor_key_alone() {
-    let k = k02(|_, _| {});
-    // The adapter accepts the scenario as built, and the order the call
-    // carries is the owner's order the cut authenticates.
-    k.scenario.verify().unwrap();
-    assert_eq!(k.scenario.swap.as_ref().unwrap().order.digest(), k.order.digest().0);
-    assert_eq!((k.slot.account.as_str(), k.slot.nonce), (format!("0x{}", hex::encode(Net::Ethereum.funded())).as_str(), ORDER_NONCE));
+/// Every three-member subset signs `call` with the executor key alone.
+fn each_subset_signs(call: Call) {
+    let k = k02(call, |_, _| {});
+    assert_eq!((k.slot.network.clone(), k.slot.account.as_str(), k.slot.nonce), (call.net().network_id(), format!("0x{}", hex::encode(call.net().funded())).as_str(), ORDER_NONCE));
     let reserved = spot_reservation(&k);
     let e = enrolled();
     for subset in SUBSETS {
         let ledgers = ledgers();
-        let id = format!("k02-{}", subset.join(""));
+        let id = format!("k02-{call:?}-{}", subset.join(""));
         let (shares, refusals) = session(&k, &reserved, Some(&k.inputs), &ledgers, &id, &subset);
         assert!(refusals.is_empty(), "{subset:?}: {refusals:?}");
         assert_eq!(shares.len(), 3, "{subset:?}");
@@ -555,6 +630,21 @@ fn each_three_of_four_subset_signs_the_k02_swap_with_the_executor_key_alone() {
     }
 }
 
+#[test]
+fn each_three_of_four_subset_signs_the_k02_swap() {
+    each_subset_signs(Call::Swap);
+}
+
+#[test]
+fn each_three_of_four_subset_signs_the_k02_burn() {
+    each_subset_signs(Call::Burn);
+}
+
+#[test]
+fn each_three_of_four_subset_signs_the_k02_deposit() {
+    each_subset_signs(Call::Deposit);
+}
+
 /// Every validator of the first subset refuses `k` before its ledger.
 fn refused_before_ledger(k: &K02, reserved: &FinalizedReservation, inputs: Option<&K02Inputs>, case: &str) -> BindingRefusal {
     let ledgers = ledgers();
@@ -568,16 +658,20 @@ fn refused_before_ledger(k: &K02, reserved: &FinalizedReservation, inputs: Optio
 
 #[test]
 fn outer_payload_orders_and_executor_nonce_slots_are_refused_before_the_ledger() {
+    CALLS.into_iter().for_each(refuses_outer_payloads_and_executor_slots);
+}
+
+fn refuses_outer_payloads_and_executor_slots(call: Call) {
     // The pre-D100 rule: the action names a transaction payload digest
     // (here the call's before it carries the order; the exact outer-only
     // match is `the_shared_check_refuses_outer_only_matches_on_its_own`).
     // The account itself would revert it (PayloadMismatch).
-    let k = k02(|o, outer| o.actions[0].payload_digest = payload_digest(outer).unwrap());
+    let k = k02(call, |o, outer| o.actions[0].payload_digest = payload_digest(outer).unwrap());
     let r = refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), "outer-action");
     assert!(matches!(&r, BindingRefusal::Mandate(MandateRefusal::Adapter(e)) if e.code == ErrorCode::UnverifiableTransaction && e.detail.contains("PayloadMismatch")), "{r:?}");
 
     // Both the order's mandate and its action name the outer digest.
-    let k = k02(|o, outer| {
+    let k = k02(call, |o, outer| {
         o.mandate = payload_digest(outer).unwrap();
         o.actions[0].payload_digest = o.mandate;
     });
@@ -587,31 +681,44 @@ fn outer_payload_orders_and_executor_nonce_slots_are_refused_before_the_ledger()
     // The executor's transaction-nonce slot, everywhere consistent, is not the
     // account's order-nonce slot the call spends. The adapter does not read
     // the slot, so only the shared check refuses it.
-    let k = k02(|o, _| {
+    let k = k02(call, |o, _| {
         let executor = evm_address(enrolled().key.public_key.bytes.as_slice());
-        o.actions[0].nonce_slot = Some(NativeNonceSlot { network: Net::Ethereum.network_id(), account: format!("0x{}", hex::encode(executor)), nonce: NONCE });
+        o.actions[0].nonce_slot = Some(NativeNonceSlot { network: call.net().network_id(), account: format!("0x{}", hex::encode(executor)), nonce: NONCE });
     });
     assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), "executor-slot"), BindingRefusal::Mandate(MandateRefusal::NonceSlot));
 
     // The right account at the executor's transaction nonce.
-    let k = k02(|o, _| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE);
+    let k = k02(call, |o, _| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE);
     assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), "tx-nonce"), BindingRefusal::Mandate(MandateRefusal::NonceSlot));
 
     // D107: an uppercase or synthetic grant id.
     for (case, id) in [("upper", grant().to_hex().to_uppercase()), ("synthetic", "k02-grant-synthetic".to_string())] {
-        let k = k02(|o, _| o.grant_id = id.clone());
+        let k = k02(call, |o, _| o.grant_id = id.clone());
         assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), case), BindingRefusal::Mandate(MandateRefusal::GrantId), "{case}");
     }
 
     // A second EVM action, also naming the mandate: the account accepts it,
     // the shared check wants exactly one.
-    let k = k02(|o, _| o.actions.push(o.actions[0].clone()));
+    let k = k02(call, |o, _| o.actions.push(o.actions[0].clone()));
     assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), "two-actions"), BindingRefusal::Mandate(MandateRefusal::Action));
+}
+
+/// Name the requester's edited profile in its call.
+fn repin_inputs(inputs: &mut K02Inputs) {
+    let named = profile_ref(&inputs.enrolled[0]);
+    match &mut inputs.call {
+        K02Call::Spot(order) => order.profile_ref = Some(named),
+        K02Call::Deposit(d) => d.profile_ref = named,
+    }
 }
 
 #[test]
 fn the_reserved_spot_binding_pins_every_input_and_transfer_checks_stay() {
-    let k = k02(|_, _| {});
+    CALLS.into_iter().for_each(reserved_binding_pins_every_input);
+}
+
+fn reserved_binding_pins_every_input(call: Call) {
+    let k = k02(call, |_, _| {});
     for (field, edit) in [
         (SpotField::Order, Box::new(|b: &mut SpotBinding| b.order_digest = Hash32([1; 32])) as Box<dyn Fn(&mut SpotBinding)>),
         (SpotField::Mandate, Box::new(|b| b.mandate_digest = Hash32([2; 32]))),
@@ -620,7 +727,7 @@ fn the_reserved_spot_binding_pins_every_input_and_transfer_checks_stay() {
         (SpotField::FundedAccount, Box::new(|b| b.funded_account = Bytes(vec![0xf2; 20]))),
         (SpotField::UthManifest, Box::new(|b| b.uth_manifest_digest = Hash32([3; 32]))),
         (SpotField::Profile, Box::new(|b| b.profile_digest = Hash32([4; 32]))),
-        (SpotField::Action, Box::new(|b| b.permitted_action = "CctpV2DepositForBurn".into())),
+        (SpotField::Action, Box::new(|b| b.permitted_action = "NonceBurnNoop".into())),
         (SpotField::Candidate, Box::new(|b| b.candidate_digest = Hash32([5; 32]))),
     ] {
         let mut spot = k.spot.clone();
@@ -632,9 +739,7 @@ fn the_reserved_spot_binding_pins_every_input_and_transfer_checks_stay() {
     // Requester inputs the reservation did not pin: another enrolled profile.
     let mut inputs = k.inputs.clone();
     inputs.enrolled[0].max_gas_limit += 1;
-    if let K02Call::Spot(order) = &mut inputs.call {
-        order.profile_ref = Some(spot_fixtures::profile_ref(&inputs.enrolled[0]));
-    }
+    repin_inputs(&mut inputs);
     assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&inputs), "other-profile"), BindingRefusal::Spot(SpotField::Profile));
 
     // A spot reservation with no K02 inputs.
@@ -650,9 +755,13 @@ fn the_reserved_spot_binding_pins_every_input_and_transfer_checks_stay() {
 
 #[test]
 fn the_shared_check_refuses_outer_only_matches_on_its_own() {
+    CALLS.into_iter().for_each(refuses_outer_only_matches);
+}
+
+fn refuses_outer_only_matches(call: Call) {
     // The order view is what each executor passes in; here it differs from
     // the call's order only where the check, not the adapter, decides.
-    let k = k02(|_, _| {});
+    let k = k02(call, |_, _| {});
     let ctx = k.registry.ctx();
     let mandate = k.order.mandate;
     let outer = payload_digest(&k.candidate.signing_payloads[0]).unwrap();
@@ -670,6 +779,30 @@ fn the_shared_check_refuses_outer_only_matches_on_its_own() {
     assert_eq!(check(&mandate, &[], Some(&k.slot), k.order.digest()).unwrap_err(), MandateRefusal::Action);
     assert_eq!(check(&mandate, &[&mandate], None, k.order.digest()).unwrap_err(), MandateRefusal::NonceSlot);
     assert_eq!(check(&mandate, &[&mandate], Some(&k.slot), Hash32([9; 32])).unwrap_err(), MandateRefusal::OrderDigest);
+}
+
+#[test]
+fn a_false_base_account_record_is_refused_before_the_ledger() {
+    fn counterpart(profile: &mut SpotProfile) -> &mut Option<Bytes> {
+        &mut profile.order_account.as_mut().unwrap().portals[0].l1_counterpart
+    }
+    // The reviewed Base account admits another L1 account, or none is
+    // recorded: the deposit would revert on Base after spending the L1 fee.
+    for reviewed in [Some(Bytes(vec![0x0b; 20])), None] {
+        let mut d = order_account_deposit_scenario();
+        *counterpart(&mut d.l1) = reviewed.clone();
+        let k = k02_deposit(Call::Deposit, d, |_, _| {});
+        let r = refused_before_ledger(&k, &spot_reservation(&k), Some(&k.inputs), "reviewed-record");
+        assert!(matches!(&r, BindingRefusal::Mandate(MandateRefusal::Adapter(e)) if e.code == ErrorCode::ScopeMismatch && e.detail.contains("l1Counterpart")), "{r:?}");
+        // The requester claims it admits the L1 account. The call itself
+        // then verifies; the reserved profile digest refuses it.
+        let mut claimed = k.inputs.clone();
+        *counterpart(&mut claimed.enrolled[0]) = Some(Bytes(Net::Ethereum.funded().to_vec()));
+        repin_inputs(&mut claimed);
+        assert_eq!(refused_before_ledger(&k, &spot_reservation(&k), Some(&claimed), "claimed-record"), BindingRefusal::Spot(SpotField::Profile), "{reviewed:?}");
+        let auth = authorization(&k, Some(k.spot.clone()));
+        assert_eq!(release0::check_spot_candidate(&k.candidate, &k.registry.ctx(), &auth, Some(&claimed)).unwrap_err(), release0::Refusal::Spot(SpotField::Profile), "{reviewed:?}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -694,14 +827,15 @@ fn ed25519_key(id: &str, seed: u8, network: &str) -> KeyDescriptor {
     }
 }
 
-fn authorities() -> ExecutorAuthorities {
+/// The enrollment whose executor key serves `net`.
+fn authorities(net: Net) -> ExecutorAuthorities {
     let binding = |role, key| ExecutorBinding { role, key, wallet: root(), wallet_revision: 7 };
     ExecutorAuthorities::new(
         // The approved transfer mandate; a K02 order names its own.
         Hash32([0x02; 32]),
         vec![
             binding(ExecutorRole::Invocation, ed25519_key("key-invocation", 0x21, "uvm-local")),
-            binding(ExecutorRole::EvmExecution, enrolled().key.clone()),
+            binding(ExecutorRole::EvmExecution, KeyDescriptor { networks: vec![net.network_id()], ..enrolled().key.clone() }),
             binding(ExecutorRole::SolanaExecution, ed25519_key("key-solana", 0x22, "solana-devnet")),
         ],
         &[],
@@ -712,10 +846,10 @@ fn authorities() -> ExecutorAuthorities {
 
 /// `k02` re-signed as an O01 order: its UIH root is the ticket's order id
 /// (D97) and its EVM action names the EVM binding.
-fn o01(edit: impl Fn(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> (K02, executor::SignedOrder) {
+fn o01(call: Call, edit: impl Fn(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> (K02, executor::SignedOrder) {
     let ticket = OrderTicket { desk: "desk".into(), client_order_id: "k02-1".into() };
-    let executor = authorities().digest(ExecutorRole::EvmExecution);
-    let k = k02(|o, outer| {
+    let executor = authorities(call.net()).digest(ExecutorRole::EvmExecution);
+    let k = k02(call, |o, outer| {
         o.uih_root = ticket.order_id();
         o.actions[0].executor = executor;
         edit(o, outer);
@@ -728,15 +862,28 @@ fn o01(edit: impl Fn(&mut release0::ExecutorOrder, &NativeSigningPayload)) -> (K
 }
 
 fn o01_check(k: &K02, signed: &executor::SignedOrder, role: ExecutorRole, k02: Option<&K02Inputs>) -> Result<executor::OrderAction, ExecutorAbort> {
-    let intent = k.registry.build_ctx("k02-swap", 1, OPERATION, 0, 0).intent;
+    let intent = k.registry.build_ctx("k02-call", 1, OPERATION, 0, 0).intent;
     let native = NativeCandidate { candidate: &k.candidate, target: AuthorizationTarget::Intent(&intent), ctx: k.registry.ctx(), k02 };
-    let adapters: executor::Adapters<'_> = BTreeMap::from([(Net::Ethereum.network_id(), &EvmAdapter as &dyn oic_adapter_api::ChainAdapter)]);
-    executor::check_order(&authorities(), &Eip712OrderVerifier { owner: desk() }, signed, role, &k.candidate.signing_payloads[0], &adapters, Some(&native))
+    let adapters: executor::Adapters<'_> = BTreeMap::from([(k.call.net().network_id(), &EvmAdapter as &dyn oic_adapter_api::ChainAdapter)]);
+    executor::check_order(&authorities(k.call.net()), &Eip712OrderVerifier { owner: desk() }, signed, role, &k.candidate.signing_payloads[0], &adapters, Some(&native))
 }
 
 #[test]
 fn o01_checks_a_k02_order_by_its_executed_mandate() {
-    let (k, signed) = o01(|_, _| {});
+    [Call::Swap, Call::Burn].into_iter().for_each(o01_checks);
+}
+
+#[test]
+fn o01_refuses_a_k02_deposit() {
+    // Everything O02 and O05 accept, but no reservation pins the profile.
+    let (k, signed) = o01(Call::Deposit, |_, _| {});
+    let abort = o01_check(&k, &signed, ExecutorRole::EvmExecution, Some(&k.inputs)).unwrap_err();
+    assert!(abort.before_claim());
+    assert!(matches!(abort, ExecutorAbort::Candidate(e) if e.code == ErrorCode::UnsupportedCapability));
+}
+
+fn o01_checks(call: Call) {
+    let (k, signed) = o01(call, |_, _| {});
     let action = o01_check(&k, &signed, ExecutorRole::EvmExecution, Some(&k.inputs)).unwrap();
     assert_eq!((action.payload_digest, action.nonce_slot.as_ref()), (k.order.mandate, Some(&k.slot)));
     // The same order as a transfer: its mandate is not the approved one.
@@ -746,10 +893,10 @@ fn o01_checks_a_k02_order_by_its_executed_mandate() {
 
     // An action naming the outer payload digest is refused (the adapter sees
     // the same order in the call and reports K02's PayloadMismatch).
-    let (k, signed) = o01(|o, outer| o.actions[0].payload_digest = payload_digest(outer).unwrap());
+    let (k, signed) = o01(call, |o, outer| o.actions[0].payload_digest = payload_digest(outer).unwrap());
     assert!(matches!(o01_check(&k, &signed, ExecutorRole::EvmExecution, Some(&k.inputs)), Err(ExecutorAbort::Mandate(MandateRefusal::Adapter(e))) if e.detail.contains("PayloadMismatch")));
     // The executor's transaction-nonce slot.
-    let (k, signed) = o01(|o, _| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE);
+    let (k, signed) = o01(call, |o, _| o.actions[0].nonce_slot.as_mut().unwrap().nonce = NONCE);
     assert_eq!(o01_check(&k, &signed, ExecutorRole::EvmExecution, Some(&k.inputs)).unwrap_err(), ExecutorAbort::Mandate(MandateRefusal::NonceSlot));
 }
 
@@ -775,7 +922,11 @@ fn authorization(k: &K02, spot: Option<SpotBinding>) -> release0::Authorization 
 
 #[test]
 fn o02_checks_a_k02_order_by_its_executed_mandate() {
-    let k = k02(|_, _| {});
+    CALLS.into_iter().for_each(o02_checks);
+}
+
+fn o02_checks(call: Call) {
+    let k = k02(call, |_, _| {});
     let ctx = k.registry.ctx();
     let checked = release0::check_spot_candidate(&k.candidate, &ctx, &authorization(&k, Some(k.spot.clone())), Some(&k.inputs)).unwrap();
     assert_eq!(checked.payload, k.candidate.signing_payloads[0]);
