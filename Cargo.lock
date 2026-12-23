@@ -4756,8 +4756,12 @@ name = "oic-crypto-provider"
 version = "0.1.0"
 dependencies = [
  "bs58",
+ "curve25519-dalek 4.1.3",
+ "hex",
+ "k256 0.13.4",
  "oic-domain-types",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "zeroize",

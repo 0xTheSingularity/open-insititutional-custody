@@ -42,11 +42,13 @@
 //! [`DistributedKeyResult`]) have no `Serialize` and a redacting `Debug`;
 //! the `compile_fail` doctests on each keep it that way.
 
+pub mod derivation;
 pub mod user_share;
 
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+pub use derivation::*;
 pub use user_share::*;
 
 /// Threshold topology the backend has been reviewed to support.
@@ -410,6 +412,39 @@ pub trait CryptoProvider: Send + Sync {
         _signer_generation: Epoch,
     ) -> OicResult<ProtocolStep> {
         Err(OicError::unsupported("backend does not support a user party"))
+    }
+
+    /// Begin a signing session like [`Self::start_signing_session`], but for
+    /// the child key of `key_id` that `derivation` names (D112, see
+    /// [`derivation`]): this instance signs with its share plus the public
+    /// tweak, and [`Self::aggregate`] verifies under
+    /// [`Self::derived_public_key`]. The one-time record, nonce and set
+    /// checks are those of a plain session.
+    ///
+    /// The default returns [`ErrorCode::UnsupportedCapability`]. No backend
+    /// implements it yet: FROST Ed25519 and cggmp24 secp256k1 keep the
+    /// default until they sign and verify under the derived key, so a child
+    /// key from [`KeyDerivation::child_public_key`] is not yet a signing
+    /// identity.
+    #[allow(clippy::too_many_arguments)]
+    fn start_derived_signing_session(
+        &self,
+        _session_id: &SigningSessionId,
+        _key_id: &KeyId,
+        _derivation: &KeyDerivation,
+        _payload: &NativeSigningPayload,
+        _participants: &[ParticipantId],
+        _ledger: &dyn OneTimeStateLedger,
+        _signer_generation: Epoch,
+    ) -> OicResult<ProtocolStep> {
+        Err(OicError::unsupported("backend signs with no derived child keys"))
+    }
+
+    /// The child public key of the loaded key `key_id` for `derivation`.
+    /// The default returns [`ErrorCode::UnsupportedCapability`]; no backend
+    /// implements it yet (see [`Self::start_derived_signing_session`]).
+    fn derived_public_key(&self, _key_id: &KeyId, _derivation: &KeyDerivation) -> OicResult<PublicKey> {
+        Err(OicError::unsupported("backend signs with no derived child keys"))
     }
 
     /// The address key `X_u` of a user registered under the network key

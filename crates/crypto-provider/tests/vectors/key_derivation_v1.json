@@ -1,0 +1,66 @@
+{
+  "domain": "6f69632f6b65792d64657269766174696f6e2f763100",
+  "note": "Synthetic roots; the secrets are in this file and protect nothing. digest = SHA-512(domain || lp(curve) || lp(root) || lp(network) || lp(purpose)), lp = u32le length prefix. tweak = digest mod n read big-endian for secp256k1 (32 bytes big-endian) and little-endian for ed25519 (32 bytes little-endian). child = root + tweak*G, compressed SEC1 or Ed25519 encoding. root_secret is read in the same byte order as the tweak.",
+  "vectors": [
+    {
+      "child": "0348ce2c8ef4994db735348fb9e5c864966925cdcd9ced360323204edbc72fd571",
+      "curve": "secp256k1",
+      "digest": "fd7d9abb134013807db8bf77079f7127e579c7ee8fd01f2c57262155469126b7da2061f43d3d3cf6c05662b53c00cf78609b4dbfef5e630704131649b19e3767",
+      "network": "evm-1",
+      "purpose": "evm-executor",
+      "root": "02db5f9c2e60ebfb9e9174aaf90ca2ab518bb49a5675d636501d2f05843154b841",
+      "root_secret": "060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425",
+      "tweak": "0178e577e48f85e98a80d263e19bc6766b4f0b46d15e5de3645a4d84bd0c24cb"
+    },
+    {
+      "child": "03affa2744766078f015925c2643cec10af98f911a09b5d6ee75e9faba4c836712",
+      "curve": "secp256k1",
+      "digest": "f9d36484ddb00a06033e3d21e770825cef8b987803b9a359288aa21aba14071a6aae0450a1468511b648dccc20137e092df7125032f834600b0acfa37c1e6c42",
+      "network": "evm-8453",
+      "purpose": "evm-executor",
+      "root": "02db5f9c2e60ebfb9e9174aaf90ca2ab518bb49a5675d636501d2f05843154b841",
+      "root_secret": "060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425",
+      "tweak": "3fee84ed033709fdfec3d5c704cbf886bc628462c2481693e9714777ea7e4d10"
+    },
+    {
+      "child": "039f61afc9b51f278fef7986fc40e078e24e43ab16bd5812468d989d98259569d7",
+      "curve": "secp256k1",
+      "digest": "ea3eb9ef7265ce83ab131e712c6c65e3d157721d1f97b63dc8a7f9963928bcbe5e27ae268c49409e4e35576d366a59c1e76abf391d0c7813131d1c5fa8bb80c6",
+      "network": "evm-11155111",
+      "purpose": "evm-executor",
+      "root": "02db5f9c2e60ebfb9e9174aaf90ca2ab518bb49a5675d636501d2f05843154b841",
+      "root_secret": "060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425",
+      "tweak": "92d6e3b85ebf65257d31d5e31d40af87c2f185005f4863f649a228d8d1d3ecd2"
+    },
+    {
+      "child": "15531d635460a15dada008e6ca6b5746bcf37f84f430691cbab8ce8699b19e5f",
+      "curve": "ed25519",
+      "digest": "252bff33e39ec06d540033b4fee35c52419aa4e2f18df585e18030c8adf665524564d38c114c8bde1fc3ebf17beff7a7393eb55204a5d306f7d31747d709f710",
+      "network": "solana-mainnet",
+      "purpose": "solana-executor",
+      "root": "a352de64953fb599b038c9ac97ad80e811d61af7e50a7337dc0cdd5b228144c5",
+      "root_secret": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526",
+      "tweak": "c5d660a1a3b067aafaa7887e46580cd3cd9059212c8f88b1d086d7fd5b9b6a0a"
+    },
+    {
+      "child": "91c0cdac16cedbf8d1b6d21452aecec8a79917a079155cd27722cabe3f0865c9",
+      "curve": "ed25519",
+      "digest": "a5abf2f9c76a591215c9990406f5e125ad9bb7706c0c8413714b925f2fa98fa00f49046d5d7a49d55748d8c02a0f1cd3b1e171040cfb45183ca9047a93c9027c",
+      "network": "solana-devnet",
+      "purpose": "solana-executor",
+      "root": "a352de64953fb599b038c9ac97ad80e811d61af7e50a7337dc0cdd5b228144c5",
+      "root_secret": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526",
+      "tweak": "9e43cd51562502488311a8b8b37f8d96874aeee267e8ba643a4a168b3af96d02"
+    },
+    {
+      "child": "ce76b85623aad1f35a831174c76a12cf14f3861e72ded1be4ec29e8895a2f3c5",
+      "curve": "ed25519",
+      "digest": "5921a555e8164db4c023c8f4fa12f8d69cc5e15f9ecd961f7d24d5c4ac41391020d3cd095569995dc4f5e384ebe7ea11eef42c1a28853adf660b48f00f1f1e0b",
+      "network": "uvm-r0-isolated",
+      "purpose": "invocation-leaf",
+      "root": "a352de64953fb599b038c9ac97ad80e811d61af7e50a7337dc0cdd5b228144c5",
+      "root_secret": "0708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20212223242526",
+      "tweak": "1b6cb432b23c35aae06ef15a01eec461f3213f244e6c10654dab35155a575700"
+    }
+  ]
+}
