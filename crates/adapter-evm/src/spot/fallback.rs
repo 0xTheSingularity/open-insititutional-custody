@@ -231,11 +231,12 @@ pub struct DepositRefs {
 /// Verify the L1 funded account's K02 `executeDeposit` as the authorized
 /// operation deposit (D75); returns the decoded call.
 ///
-/// `l1` is the L1 profile (OP portal venue, the L1 account's record) and
-/// `base_account` is the Base account's record. Refuses: a plan that does
-/// not validate, a venue that is not the OP portal into the plan's L2, or
-/// a Base account that does not admit the L1 alias as a caller, so the
-/// deposit would revert there (`ScopeMismatch`); a mandate for another
+/// `l1` is the L1 profile: OP portal venue, the L1 account's record and,
+/// on its portal route, the Base account's `l1Counterpart`. Refuses: a plan
+/// that does not validate, a venue that is not the OP portal into the
+/// plan's L2, a portal route the L1 account does not have, or a route whose
+/// Base account does not admit the L1 alias as a caller, so the deposit
+/// would revert there (`ScopeMismatch`); a mandate for another
 /// network, account, grant, branch, order nonce, deadline or lane
 /// reservation, another portal or L2 target, any value, another gas
 /// limit, data other than the authorized payload or not hashing to
@@ -243,7 +244,7 @@ pub struct DepositRefs {
 /// the Base account, an order that names another mandate or is not the
 /// reserved order (`UnverifiableTransaction`); an order signature other
 /// than the L1 owner's (`InvalidSignature`).
-pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_account: &super::profile::OrderAccountDeployment, plan: &FallbackPlan, refs: &DepositRefs) -> OicResult<super::order_account::ExecuteDeposit> {
+pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, plan: &FallbackPlan, refs: &DepositRefs) -> OicResult<super::order_account::ExecuteDeposit> {
     use super::order_account as oa;
     plan.validate()?;
     let VenueDeployment::OpPortal { portal, l2_chain_id } = &l1.venue else {
@@ -256,10 +257,6 @@ pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_ac
     let l1_funded = to_address(plan.l1_funded_contract.as_slice(), "L1 funded contract")?;
     if l1.funded_contract_address()? != l1_funded {
         return Err(OicError::scope("the L1 profile's funded contract is not the plan's"));
-    }
-    let admits = base_account.l1_counterpart.as_ref().map(|c| c.as_slice() == l1_funded.as_slice()).unwrap_or(false);
-    if !admits {
-        return Err(OicError::scope("the Base account does not admit the L1 account's alias as a caller (l1Counterpart, D76)"));
     }
     let call = oa::decode_execute_deposit(data)?;
     let m = &call.mandate;
@@ -283,11 +280,16 @@ pub fn verify_k02_deposit(data: &[u8], l1: &super::profile::SpotProfile, base_ac
         return Err(OicError::unverifiable("deposit must call the Base funded contract with zero value"));
     }
     let id = m.route_id();
-    let enrolled = record.portals.iter().try_fold(false, |found, r| -> OicResult<bool> {
-        Ok(found || oa::portal_route_id(&to_address(r.portal.as_slice(), "route portal")?, &to_address(r.to.as_slice(), "route target")?) == id)
-    })?;
-    if !enrolled {
-        return Err(OicError::scope(format!("portal route 0x{} is not one of the account's constructor routes", hex::encode(id))));
+    let mut enrolled = None;
+    for r in &record.portals {
+        if oa::portal_route_id(&to_address(r.portal.as_slice(), "route portal")?, &to_address(r.to.as_slice(), "route target")?) == id {
+            enrolled = Some(r);
+            break;
+        }
+    }
+    let route = enrolled.ok_or_else(|| OicError::scope(format!("portal route 0x{} is not one of the account's constructor routes", hex::encode(id))))?;
+    if route.l1_counterpart.as_ref().map(Bytes::as_slice) != Some(l1_funded.as_slice()) {
+        return Err(OicError::scope("the Base account does not admit the L1 account's alias as a caller (l1Counterpart, D76)"));
     }
     if m.gas_limit != plan.deposit_gas_limit {
         return Err(OicError::unverifiable(format!("deposit gas limit {} is not the planned {}", m.gas_limit, plan.deposit_gas_limit)));

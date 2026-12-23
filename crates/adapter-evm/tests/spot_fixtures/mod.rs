@@ -13,7 +13,7 @@ use oic_adapter_evm::evidence::*;
 use oic_adapter_evm::spot::action::{encode_approve, encode_k02_action, ExecutorCall, K02Action};
 use oic_adapter_evm::spot::assets::{AssetExpectation, Representation, UthAssetEntry, UthManifest, UTH_MANIFEST_SCHEMA_VERSION};
 use oic_adapter_evm::spot::envelope::{native_balance_key, EnvelopeExpectation};
-use oic_adapter_evm::spot::order_account::{encode_execute_burn, encode_execute_swap, signature_bytes, BurnMandate, ExecuteBurn, ExecuteSwap, ExecutorAction, ExecutorOrder, Mandate, KIND_SWAP_ROUTER_02};
+use oic_adapter_evm::spot::order_account::{encode_execute_burn, encode_execute_deposit, encode_execute_swap, signature_bytes, BurnMandate, DepositMandate, ExecuteBurn, ExecuteDeposit, ExecuteSwap, ExecutorAction, ExecutorOrder, Mandate, KIND_SWAP_ROUTER_02};
 use oic_adapter_evm::spot::profile::*;
 use oic_adapter_evm::spot::swap::{encode_exact_input_single, encode_swap_exact_tokens_for_tokens, ExactInputSingle, SwapExactTokensForTokens};
 use oic_adapter_evm::spot::*;
@@ -853,4 +853,77 @@ pub fn order_account_burn_scenario() -> Scenario {
     s.burn = Some(ExecuteBurn { order: k02_order([0; 32]), mandate, signature: vec![] });
     s.resign();
     s
+}
+
+/// O03.10 under K02 `OrderAccount.executeDeposit`: the L1 account deposits
+/// the Base `executeSwap` of [`order_account_scenario`] through the portal.
+#[derive(Clone)]
+pub struct DepositScenario {
+    /// The L1 profile, with the portal route to the Base account.
+    pub l1: SpotProfile,
+    pub plan: fallback::FallbackPlan,
+    pub refs: fallback::DepositRefs,
+    pub mandate: DepositMandate,
+}
+
+impl DepositScenario {
+    /// `executeDeposit` calldata carrying `order`.
+    pub fn calldata(&self, order: ExecutorOrder, signature: Vec<u8>) -> Vec<u8> {
+        encode_execute_deposit(&ExecuteDeposit { order, mandate: self.mandate.clone(), signature, data: self.plan.authorized_payload.as_slice().to_vec() })
+    }
+}
+
+/// The deposit lane's reservation id.
+pub const DEPOSIT_RESERVATION: [u8; 32] = [0x53; 32];
+
+pub fn order_account_deposit_scenario() -> DepositScenario {
+    use fallback::*;
+    let base = order_account_scenario(Net::Base);
+    let payload = encode_execute_swap(base.swap.as_ref().unwrap());
+    let lane = |l, id| LaneReservation { lane: l, reservation_id: Hash32(id), parent: Hash32([0x50; 32]), fee_budget: Amount(10u128.pow(16)) };
+    let mut l1 = spot_profile(Net::Ethereum, SpotActionKind::OpPortalDeposit);
+    l1.order_account = Some(OrderAccountDeployment {
+        owner: Bytes(desk().to_vec()),
+        destination: Bytes(destination(Net::Ethereum).to_vec()),
+        l1_counterpart: None,
+        venues: vec![],
+        burns: vec![],
+        portals: vec![OrderAccountPortalRoute {
+            portal: Bytes(addr(BASE_PORTAL_ON_L1).to_vec()),
+            to: Bytes(Net::Base.funded().to_vec()),
+            l1_counterpart: base.enrolled[0].order_account.as_ref().unwrap().l1_counterpart.clone(),
+        }],
+    });
+    let mandate = DepositMandate {
+        network: 1,
+        account: Net::Ethereum.funded(),
+        grant_id: GRANT_ID,
+        entitlement: DEPOSIT_RESERVATION,
+        branch: BRANCH,
+        order_nonce: 9,
+        portal: addr(BASE_PORTAL_ON_L1),
+        to: Net::Base.funded(),
+        value: 0,
+        gas_limit: 300_000,
+        data_hash: oic_adapter_evm::address::keccak256(&payload),
+        deadline: DEADLINE,
+    };
+    DepositScenario {
+        l1,
+        plan: FallbackPlan {
+            parent: Hash32([0x50; 32]),
+            principal_units: Amount(99_400_000),
+            lanes: vec![lane(Lane::Direct, RESERVATION), lane(Lane::NonceBurn, [0x51; 32]), lane(Lane::OperationDeposit, DEPOSIT_RESERVATION)],
+            base_executor: Bytes(executor(Net::Base).to_vec()),
+            base_chain_id: 8453,
+            disputed_nonce: NONCE,
+            base_funded_contract: Bytes(Net::Base.funded().to_vec()),
+            l1_funded_contract: Bytes(Net::Ethereum.funded().to_vec()),
+            authorized_payload: Bytes(payload),
+            deadline: DEADLINE,
+            deposit_gas_limit: 300_000,
+        },
+        refs: DepositRefs { order_digest: k02_order(mandate.digest()).digest(), grant_id: GRANT_ID, branch: BRANCH, order_nonce: 9 },
+        mandate,
+    }
 }

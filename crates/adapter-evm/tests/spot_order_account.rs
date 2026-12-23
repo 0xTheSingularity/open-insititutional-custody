@@ -783,62 +783,20 @@ fn k02_burn_verifies_and_refuses_each_change() {
 #[test]
 fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
     use oic_adapter_evm::spot::fallback::*;
-    use oic_adapter_evm::spot::profile::{OrderAccountDeployment, OrderAccountPortalRoute, SpotActionKind};
-    let base_s = order_account_scenario(Net::Base);
-    let base_record = base_s.enrolled[0].order_account.clone().unwrap();
-    let payload = encode_execute_swap(base_s.swap.as_ref().unwrap());
-    let deposit_lane = [0x53; 32];
-    let lane = |l, id| LaneReservation { lane: l, reservation_id: Hash32(id), parent: Hash32([0x50; 32]), fee_budget: Amount(10u128.pow(16)) };
-    let plan = FallbackPlan {
-        parent: Hash32([0x50; 32]),
-        principal_units: Amount(99_400_000),
-        lanes: vec![lane(Lane::Direct, RESERVATION), lane(Lane::NonceBurn, [0x51; 32]), lane(Lane::OperationDeposit, deposit_lane)],
-        base_executor: Bytes(executor(Net::Base).to_vec()),
-        base_chain_id: 8453,
-        disputed_nonce: NONCE,
-        base_funded_contract: Bytes(Net::Base.funded().to_vec()),
-        l1_funded_contract: Bytes(Net::Ethereum.funded().to_vec()),
-        authorized_payload: Bytes(payload.clone()),
-        deadline: DEADLINE,
-        deposit_gas_limit: 300_000,
-    };
-    let mut l1 = spot_profile(Net::Ethereum, SpotActionKind::OpPortalDeposit);
-    l1.order_account = Some(OrderAccountDeployment {
-        owner: Bytes(desk().to_vec()),
-        destination: Bytes(destination(Net::Ethereum).to_vec()),
-        l1_counterpart: None,
-        venues: vec![],
-        burns: vec![],
-        portals: vec![OrderAccountPortalRoute { portal: Bytes(addr(BASE_PORTAL_ON_L1).to_vec()), to: Bytes(Net::Base.funded().to_vec()) }],
-    });
-    let refs = DepositRefs { order_digest: [0; 32], grant_id: GRANT_ID, branch: BRANCH, order_nonce: 9 };
+    let DepositScenario { l1, plan, refs, mandate } = order_account_deposit_scenario();
+    let payload = plan.authorized_payload.as_slice().to_vec();
     // The reservation authorizes the order that names the mandate under test.
     let refs_for = |m: &DepositMandate| DepositRefs { order_digest: k02_order(m.digest()).digest(), ..refs.clone() };
-    let mandate = DepositMandate {
-        network: 1,
-        account: Net::Ethereum.funded(),
-        grant_id: GRANT_ID,
-        entitlement: deposit_lane,
-        branch: BRANCH,
-        order_nonce: 9,
-        portal: addr(BASE_PORTAL_ON_L1),
-        to: Net::Base.funded(),
-        value: 0,
-        gas_limit: 300_000,
-        data_hash: oic_adapter_evm::address::keccak256(&payload),
-        deadline: DEADLINE,
-    };
     let build = |m: &DepositMandate, data: &[u8]| {
         let order = k02_order(m.digest());
         encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&desk_sk(), &order), order, mandate: m.clone(), data: data.to_vec() })
     };
-    let refs = refs_for(&mandate);
-    let ok = verify_k02_deposit(&build(&mandate, &payload), &l1, &base_record, &plan, &refs).unwrap();
+    let ok = verify_k02_deposit(&build(&mandate, &payload), &l1, &plan, &refs).unwrap();
     assert_eq!(deposit_call(&ok.mandate, &ok.data)[..4], [0xe9, 0xe0, 0x5c, 0x42]);
     // The Base account admits exactly this alias (D76).
     assert_eq!(effective_base_caller(&plan).unwrap(), apply_l1_to_l2_alias(&Net::Ethereum.funded()));
 
-    let check = |m: &DepositMandate, data: &[u8], what: &str| verify_k02_deposit(&build(m, data), &l1, &base_record, &plan, &refs_for(m)).expect_err(what).code;
+    let check = |m: &DepositMandate, data: &[u8], what: &str| verify_k02_deposit(&build(m, data), &l1, &plan, &refs_for(m)).expect_err(what).code;
     assert_eq!(check(&DepositMandate { value: 1, ..mandate.clone() }, &payload, "value"), ErrorCode::UnverifiableTransaction);
     assert_eq!(check(&DepositMandate { to: [0x0b; 20], ..mandate.clone() }, &payload, "target"), ErrorCode::UnverifiableTransaction);
     assert_eq!(check(&DepositMandate { gas_limit: 300_001, ..mandate.clone() }, &payload, "gas"), ErrorCode::UnverifiableTransaction);
@@ -848,23 +806,27 @@ fn k02_deposit_verifies_the_alias_lane_and_refuses_each_change() {
     let mut other = payload.clone();
     *other.last_mut().unwrap() ^= 1;
     let other_hash = DepositMandate { data_hash: oic_adapter_evm::address::keccak256(&other), ..mandate.clone() };
-    assert!(verify_k02_deposit(&build(&other_hash, &other), &l1, &base_record, &plan, &refs_for(&other_hash)).is_err(), "other payload");
+    assert!(verify_k02_deposit(&build(&other_hash, &other), &l1, &plan, &refs_for(&other_hash)).is_err(), "other payload");
     // A Base account that does not admit the alias would revert the deposit.
-    let no_alias = OrderAccountDeployment { l1_counterpart: None, ..base_record.clone() };
-    assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1, &no_alias, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
+    for counterpart in [None, Some(Bytes(vec![0x0b; 20]))] {
+        let mut no_alias = l1.clone();
+        no_alias.order_account.as_mut().unwrap().portals[0].l1_counterpart = counterpart;
+        assert_ne!(no_alias.digest().unwrap(), l1.digest().unwrap(), "the reserved digest covers it");
+        assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &no_alias, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
+    }
     // An unenrolled portal route.
     let mut l1_none = l1.clone();
     l1_none.order_account.as_mut().unwrap().portals.clear();
-    assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1_none, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
+    assert_eq!(verify_k02_deposit(&build(&mandate, &payload), &l1_none, &plan, &refs).unwrap_err().code, ErrorCode::ScopeMismatch);
     // The order signed by the executor instead of the owner.
     let order = k02_order(mandate.digest());
     let bad = encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&executor_sk(Net::Ethereum), &order), order, mandate: mandate.clone(), data: payload.clone() });
-    assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::InvalidSignature);
+    assert_eq!(verify_k02_deposit(&bad, &l1, &plan, &refs).unwrap_err().code, ErrorCode::InvalidSignature);
     // An owner-signed order that is not the one the reservation authorizes.
     let mut stray = k02_order(mandate.digest());
     stray.action_expiry_height += 1;
     let bad = encode_execute_deposit(&ExecuteDeposit { signature: sign_order(&desk_sk(), &stray), order: stray, mandate: mandate.clone(), data: payload.clone() });
-    assert_eq!(verify_k02_deposit(&bad, &l1, &base_record, &plan, &refs).unwrap_err().code, ErrorCode::UnverifiableTransaction);
+    assert_eq!(verify_k02_deposit(&bad, &l1, &plan, &refs).unwrap_err().code, ErrorCode::UnverifiableTransaction);
 }
 
 /// K02 `fcda29af9`: a kind-3 mandate's fee is the stable flag. The vector's

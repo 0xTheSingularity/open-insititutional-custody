@@ -658,7 +658,9 @@ pub struct NativeCandidate<'a> {
     /// needs ([`crate::mandate`], D119). The action's `payloadDigest` is
     /// then the mandate's digest (D100) and the order's mandate is that
     /// digest rather than [`ExecutorAuthorities::mandate`], and `target`
-    /// is not read. `None` keeps the transfer checks.
+    /// is not read. `None` keeps the transfer checks. A deposit is refused:
+    /// O01 has no reservation to pin the profile that says whether the Base
+    /// account admits the L1 account (D76).
     pub k02: Option<&'a crate::mandate::K02Inputs>,
 }
 
@@ -681,6 +683,9 @@ fn derive_native(binding: &ExecutorBinding, adapters: &Adapters<'_>, payload: &N
         return Err(ExecutorAbort::OrderDiffers(OrderField::Action(role)));
     }
     if let Some(inputs) = native.k02 {
+        if let crate::mandate::K02Call::Deposit(_) = &inputs.call {
+            return Err(ExecutorAbort::Candidate(OicError::unsupported("O01 has no reservation to pin a K02 deposit's profile")));
+        }
         let view = crate::mandate::OrderView {
             digest: order.digest().map_err(ExecutorAbort::OrderSignature)?,
             mandate: &order.mandate,

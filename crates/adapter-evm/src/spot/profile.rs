@@ -140,6 +140,13 @@ pub struct OrderAccountPortalRoute {
     pub portal: Bytes,
     /// L2 target (20 bytes).
     pub to: Bytes,
+    /// The reviewed `l1Counterpart` of the `OrderAccount` at `to`: the L1
+    /// account whose OP alias it admits as a caller (D76). Not part of the
+    /// route id. It lives here so [`SpotProfile::digest`], which the
+    /// reservation pins, covers it. `None` refuses every deposit and is
+    /// absent from the encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_counterpart: Option<Bytes>,
 }
 
 /// The reviewed immutables of a K02 `OrderAccount`: who signs mandates,
