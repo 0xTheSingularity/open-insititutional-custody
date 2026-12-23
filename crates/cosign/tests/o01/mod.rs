@@ -539,7 +539,7 @@ impl Native {
     }
 
     pub fn view(&self) -> NativeCandidate<'_> {
-        NativeCandidate { candidate: &self.candidate, target: AuthorizationTarget::Intent(&self.intent), ctx: self.registry.ctx() }
+        NativeCandidate { candidate: &self.candidate, target: AuthorizationTarget::Intent(&self.intent), ctx: self.registry.ctx(), k02: None }
     }
 }
 

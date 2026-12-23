@@ -4731,6 +4731,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "ed25519-dalek",
+ "hex",
  "k256 0.13.4",
  "oic-adapter-api",
  "oic-adapter-evm",
