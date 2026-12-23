@@ -17,6 +17,7 @@
 //! | [`cctp`] | O04.05 | a CCTP v2 `receive_message` against the attested burn, destination and relay payer |
 //! | [`spot`] | O04.06 | one exact-input swap on a Raydium CLMM, CPMM or AMM v4 pool against pool, vaults, mints and the output floor |
 //! | [`lock`] | O04.07, O04.08 | one exclusive source lock per principal and one payout or refund per claim |
+//! | [`order_account`] | O04, D97, D108, D118 | the uvm order-account program's `Open`, `Swap`, `Lock`, `Cancel` and `CancelBelow` against the signed `SolanaOrder` mandate and the owner's nonce floor |
 //! | [`outcome`] | O04.10 | rooted evidence of a durable-nonce attempt: filled, failed with the nonce consumed, or unknown |
 //!
 //! Every verifier is pure: no I/O and no clock. Chain state arrives as
@@ -34,6 +35,7 @@
 
 pub mod cctp;
 pub mod lock;
+pub mod order_account;
 pub mod outcome;
 pub mod signers;
 pub mod spot;
@@ -101,7 +103,8 @@ pub fn parse(bytes: &[u8], evidence: &EvidenceBundle) -> OicResult<Parsed> {
 /// Split a message into its envelope and its body. The envelope is an
 /// optional first `AdvanceNonceAccount` and at most one of each compute
 /// budget instruction, the limit being mandatory and bounded by `limits`.
-/// An `AdvanceNonceAccount` anywhere but first is refused.
+/// An `AdvanceNonceAccount` anywhere but first, or naming another sysvar
+/// than RecentBlockhashes, is refused.
 pub fn split_envelope(p: &Parsed, limits: &Limits) -> OicResult<Envelope> {
     let msg = &p.msg;
     let mut durable_nonce = None;
@@ -115,9 +118,12 @@ pub fn split_envelope(p: &Parsed, limits: &Limits) -> OicResult<Envelope> {
             continue;
         }
         match decode_instruction(msg, &p.keys, ix)? {
-            SolanaInstruction::AdvanceNonceAccount { nonce_account, .. } => {
+            SolanaInstruction::AdvanceNonceAccount { nonce_account, sysvar, .. } => {
                 if i != 0 || ix.accounts.first().is_none_or(|a| usize::from(*a) >= msg.account_keys.len()) {
                     return Err(OicError::unverifiable("AdvanceNonceAccount must be the first instruction, once, with a static nonce account"));
+                }
+                if sysvar != crate::address::SYSVAR_RECENT_BLOCKHASHES_ID {
+                    return Err(OicError::unverifiable("AdvanceNonceAccount sysvar account is not SysvarRecentB1ockHashes"));
                 }
                 durable_nonce = Some(nonce_account);
             }

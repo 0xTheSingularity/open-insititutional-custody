@@ -39,6 +39,8 @@
 //!
 //! Verify: `cargo test --locked -p oic-cosign --test o02_release0`
 
+use crate::mandate::{check_mandate, ExecutedMandate, K02Inputs, MandateRefusal, OrderView};
+use crate::spot::{check_binding, SpotBinding, SpotField};
 use crate::{reserved_intent, CosignAbort, CosignExpectation, CosignTarget, EtoHeights, Field, FinalizedReservation};
 use oic_adapter_api::{AuthorizationTarget, ChainAdapter, VerifyContext};
 use oic_canonical_encoding::{canonical_bytes, domain_hash, sha256};
@@ -481,6 +483,13 @@ pub struct ReservationRecord {
     pub expiry_height: u64,
     /// `false` once settled.
     pub open: bool,
+    /// Set for a K02 `OrderAccount` call (D119): what the reservation binds
+    /// beside the candidate. Its executor co-sign is
+    /// [`check_spot_candidate`]; `asset`, `recipient` and `amount` are not
+    /// read. Absent from the record's encoding when `None`, so transfer
+    /// records keep their digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot: Option<SpotBinding>,
 }
 
 /// The eight record kinds of a cut, in state-root order.
@@ -689,6 +698,10 @@ pub enum Refusal {
     Roster(String),
     /// The candidate failed a field or adapter check.
     Candidate(CosignAbort),
+    /// The executed-mandate check refused a K02 call (D119).
+    Mandate(MandateRefusal),
+    /// The K02 call does not match the reserved spot binding.
+    Spot(SpotField),
     /// The ledger refused or failed the digest-bound claim.
     Claim(OicError),
     /// The backend refused or failed the session.
@@ -730,6 +743,8 @@ impl Refusal {
             Refusal::Roster(_) => "roster".into(),
             Refusal::Candidate(CosignAbort::Differs(f)) => format!("differs:{f:?}"),
             Refusal::Candidate(_) => "candidate".into(),
+            Refusal::Mandate(m) => format!("mandate:{}", m.code()),
+            Refusal::Spot(f) => format!("spot:{f:?}"),
             Refusal::Claim(e) => format!("claim:{:?}", e.code),
             Refusal::Session(e) => format!("session:{:?}", e.code),
             Refusal::Sender(_) => "sender".into(),
@@ -873,7 +888,10 @@ pub fn verify(bundle: &AuthorizationBundle, cut: &FinalizedCut) -> Result<Author
             operation: b.operation.clone(),
             network: res.network.clone(),
             asset: res.asset.clone(),
-            target: CosignTarget::Recipient(res.recipient.clone()),
+            target: match &res.spot {
+                Some(spot) => CosignTarget::Spot(Box::new(spot.clone())),
+                None => CosignTarget::Recipient(res.recipient.clone()),
+            },
             amount: res.amount,
             fee_ceiling: res.fee_ceiling,
             nonce_slot: b.nonce_slot.clone(),
@@ -965,6 +983,59 @@ pub fn check_executor_candidate(
     Ok(ExecutorCandidate { payload, claim: BoundNonceClaim { slot, operation: b.operation.clone(), candidate_digest: digest } })
 }
 
+/// Check a K02 `OrderAccount` candidate against an [`Authorization`] whose
+/// reservation carries a [`SpotBinding`] (D119), for the executor key in
+/// `ctx`.
+///
+/// In order: the wallet in `ctx` is the bound executor at the bound epoch;
+/// the operation and network; the executed-mandate check
+/// ([`check_mandate`]) over the bytes and the order [`verify`] authorized,
+/// whose EVM action must name the mandate's digest (D100) and the slot
+/// the bytes spend; the worst-case fee; the bound slot and candidate
+/// digest; and last the spot binding the candidate presents against the
+/// reserved one ([`check_binding`]). `inputs` may come from the requester:
+/// the reserved binding pins the digests of its profile, manifest and
+/// order. Writes nothing.
+pub fn check_spot_candidate(candidate: &Candidate, ctx: &VerifyContext<'_>, auth: &Authorization, inputs: Option<&K02Inputs>) -> Result<ExecutorCandidate, Refusal> {
+    let b = &auth.binding;
+    let e = &auth.reservation.expectation;
+    let differs = |f: Field| Refusal::Candidate(CosignAbort::Differs(f));
+    let CosignTarget::Spot(reserved) = &e.target else {
+        return Err(differs(Field::Target));
+    };
+    if ctx.wallet.address != b.executor {
+        return Err(Refusal::ExecutorMismatch);
+    }
+    if ctx.key.key_epoch.0 != b.executor_epoch {
+        return Err(Refusal::WrongEpoch { bound: b.executor_epoch, current: ctx.key.key_epoch.0 });
+    }
+    if candidate.operation_family_id != b.operation {
+        return Err(differs(Field::Operation));
+    }
+    if ctx.profile.network_id != e.network {
+        return Err(differs(Field::Network));
+    }
+    let inputs = inputs.ok_or(Refusal::Mandate(MandateRefusal::Adapter(OicError::invalid_request("a spot reservation needs the K02 call's inputs"))))?;
+    // `verify` matched the order's digest, mandate, grant (D107) and its one
+    // EVM action at the bound slot to the binding.
+    let grant = b.grant.to_hex();
+    let action = crate::mandate::OrderAction { payload_digest: &auth.action.payload_digest, nonce_slot: auth.action.nonce_slot.as_ref() };
+    let view = OrderView { digest: b.signed_order_digest, mandate: &b.mandate, grant_id: &grant, evm_actions: vec![action] };
+    let checked = check_mandate(candidate, ctx, ExecutedMandate::EvmK02(inputs), &view).map_err(Refusal::Mandate)?;
+    if checked.worst_case_fee > e.fee_ceiling.0 {
+        return Err(differs(Field::FeeCeiling));
+    }
+    if checked.nonce_slot != b.nonce_slot {
+        return Err(differs(Field::NonceSlot));
+    }
+    if checked.candidate_digest != b.candidate_digest {
+        return Err(Refusal::CandidateMismatch);
+    }
+    check_binding(reserved, &checked.binding(b.signed_order_digest, b.wallet_revision, b.executor_epoch)).map_err(Refusal::Spot)?;
+    let claim = BoundNonceClaim { slot: checked.nonce_slot, operation: b.operation.clone(), candidate_digest: checked.candidate_digest };
+    Ok(ExecutorCandidate { payload: checked.payload, claim })
+}
+
 // ---------------------------------------------------------------------------
 // O02.09: the validator executor
 // ---------------------------------------------------------------------------
@@ -977,6 +1048,8 @@ pub struct ExecutorRequest<'a> {
     pub candidate: &'a Candidate,
     /// The validators taking part, in session order. No user party.
     pub participants: Vec<ParticipantId>,
+    /// The K02 call's inputs, for a spot reservation ([`check_spot_candidate`]).
+    pub k02: Option<&'a K02Inputs>,
 }
 
 /// What a validator keeps for one session it opened.
@@ -1021,7 +1094,10 @@ impl<'a> ExecutorValidator<'a> {
     /// candidate is never signed again.
     pub fn open(&self, request: &ExecutorRequest<'_>, cut: &FinalizedCut, ctx: &VerifyContext<'_>) -> Result<ProtocolStep, Refusal> {
         let auth = verify(request.bundle, cut)?;
-        let checked = check_executor_candidate(self.adapter, request.candidate, ctx, &auth)?;
+        let checked = match &auth.reservation.expectation.target {
+            CosignTarget::Spot(_) => check_spot_candidate(request.candidate, ctx, &auth, request.k02)?,
+            _ => check_executor_candidate(self.adapter, request.candidate, ctx, &auth)?,
+        };
         roster(ctx.key, &request.participants)?;
         if let Some(held) = self.ledger.bound_nonce(&checked.claim.slot).map_err(Refusal::Claim)? {
             if let (true, Some(signature)) = (held.claim == checked.claim, held.signature) {

@@ -59,6 +59,8 @@ pub mod finalized_cut;
 pub mod finalized_executor;
 #[cfg(feature = "frost-ed25519")]
 pub mod frost;
+/// D119: the executed-mandate check O01, O02 and O05 share for K02 orders.
+pub mod mandate;
 /// Release 0 (O02): validator-executor signing for a finalized, authenticated reservation.
 pub mod release0;
 pub mod spot;
@@ -73,6 +75,10 @@ pub enum CosignTarget {
     /// `calldata_hash`. No adapter decodes program calls yet, so every
     /// candidate is refused against this target.
     Program { program: Bytes, calldata_hash: Hash32 },
+    /// A K02 `OrderAccount` call (O03.02): the reserved spot binding.
+    /// Executor co-signs check it with [`mandate::check_mandate`]; the
+    /// user-key path ([`check_candidate`]) refuses it.
+    Spot(Box<spot::SpotBinding>),
 }
 
 /// What one finalized ETO reservation lets the validators co-sign.

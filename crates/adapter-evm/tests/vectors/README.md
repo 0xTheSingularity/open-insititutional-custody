@@ -1,9 +1,13 @@
 # Spot vectors (O03)
 
 - `k02_order_account_mandate_v0.json` is a verbatim copy of uvm
-  `contracts/evm/test/vectors/order_account_mandate_v0.json` at `53ebf9776`
+  `contracts/evm/test/vectors/order_account_mandate_v0.json` at `ba548b540`
   (branch `r0/pkg-evm-order-account`), where the burn's `destinationCaller` is
-  zero (D113 (c)). K02
+  zero (D113 (c)). `ba548b540` adds `.orders`: one owner-signed
+  `ExecutorOrder` per mandate under D107 and D119, whose `grantId` is 64
+  lowercase hex digits and whose EVM action names the mandate digest and
+  the `NonceSlot("evm-1", account, orderNonce)` hash. oic-cosign's
+  `tests/d119_k02_mandate.rs` checks them in all three order shapes. K02
   generated it with `cast`, which does not share code with this adapter or
   with K02's contract. It holds the three mandate digests and signatures and
   the exact call bytes for every venue kind, the burn and the deposit. Its

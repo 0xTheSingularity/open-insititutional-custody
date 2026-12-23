@@ -23,17 +23,19 @@ sha2 = { workspace = true }
 # Release 0 (O01 and O02, decision D81): EIP-712 order digests and signer recovery.
 k256 = { workspace = true }
 sha3 = { workspace = true }
+# D119: the executed-mandate check calls O03's K02 verifiers (mandate.rs).
+oic-adapter-evm = { workspace = true }
 oic-crypto-provider-frost-ed25519 = { workspace = true, optional = true }
 oic-crypto-provider-cggmp24-secp256k1 = { workspace = true, optional = true }
 
 [dev-dependencies]
 oic-cosign = { path = ".", features = ["frost-ed25519", "cggmp24"] }
 oic-one-time-state-ledger = { workspace = true }
-oic-adapter-evm = { workspace = true }
 oic-adapter-solana = { workspace = true }
 ed25519-dalek = { workspace = true }
 alloy-primitives = { workspace = true }
 serde_json = { workspace = true }
+hex = { workspace = true }
 rand = { workspace = true }
 tempfile = { workspace = true }
 sha2 = { workspace = true }

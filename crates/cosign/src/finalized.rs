@@ -161,6 +161,10 @@ pub enum BindingRefusal {
     Committee(CommitteeRefusal),
     /// The co-sign engine refused or failed.
     Cosign(CosignAbort),
+    /// The executed-mandate check refused a K02 call (D119).
+    Mandate(crate::mandate::MandateRefusal),
+    /// The K02 call does not match the reserved spot binding.
+    Spot(crate::spot::SpotField),
 }
 
 impl BindingRefusal {
@@ -198,6 +202,8 @@ impl fmt::Display for BindingRefusal {
             BindingRefusal::Changed(field) => write!(f, "{field} changed since the session opened"),
             BindingRefusal::Reservation(field) => write!(f, "binding {field} differs from the reservation"),
             BindingRefusal::CandidateCommitment => f.write_str("candidate bytes are not the authorized candidate"),
+            BindingRefusal::Mandate(m) => write!(f, "{m}"),
+            BindingRefusal::Spot(field) => write!(f, "spot binding {field:?} differs from the reservation"),
             BindingRefusal::Order(field) => write!(f, "owner's order refused: {field}"),
             BindingRefusal::Committee(r) => write!(f, "committee refused: {r}"),
             BindingRefusal::Cosign(a) => write!(f, "{a}"),
