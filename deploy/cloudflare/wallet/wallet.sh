@@ -1,0 +1,35 @@
+#!/bin/bash
+# Runs inside the container, called by the front door (wallet.js).
+#   wallet.sh run            start the wallet; the state is already unpacked
+#   wallet.sh pack           write the state to standard output
+#   wallet.sh unpack         read the state from standard input
+set -euo pipefail
+export OIC_HOME=/var/lib/oic
+case ${1:-} in
+  unpack) tar -xzf - -C "$OIC_HOME" ;;
+  pack)
+    # Stopped, the files stand still: a copy is then what a power cut would
+    # leave, which every store here already recovers from.
+    writers='oic-local-stack|node|next-server.*'
+    trap 'pkill -CONT -x "$writers" || true' EXIT
+    pkill -STOP -x "$writers" || true
+    tar -czf - -C "$OIC_HOME" --exclude=./run --exclude=./approval-web . ;;
+  run)
+    export OIC_RELEASE=1 OIC_PREBUILT=1
+    # Each chain gets a loopback port that leads to the front door (gate.js).
+    port=9900
+    for host in ${OIC_GATE_HOSTS:?}; do
+      port=$((port + 1))
+      socat "TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr" "TCP:$host:80" &
+    done
+    # The services listen on loopback; these two let the front door in.
+    socat TCP-LISTEN:8174,fork,reuseaddr TCP:127.0.0.1:4174 &
+    socat TCP-LISTEN:8188,fork,reuseaddr TCP:127.0.0.1:8788 &
+    ln -sfn /srv/approval-web "$OIC_HOME/approval-web"
+    /opt/oic/scripts/oic-up.sh init
+    /opt/oic/scripts/oic-up.sh stack &
+    /opt/oic/scripts/oic-up.sh console &
+    wait -n # any of them stopping stops the wallet
+    exit 1 ;;
+  *) echo 'usage: wallet.sh run|pack|unpack' >&2; exit 2 ;;
+esac

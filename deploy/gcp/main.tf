@@ -199,5 +199,21 @@ resource "google_compute_instance_iam_member" "waker" {
   member        = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.wallet.name}/*"
 }
 
+# Unlocks the state of the wallet on Cloudflare (deploy/cloudflare/wallet).
+# Only a team member's Access sign-in can use it. Losing it loses the wallet.
+resource "google_kms_crypto_key" "state" {
+  name            = "state"
+  key_ring        = google_kms_key_ring.wallet.id
+  rotation_period = "7776000s" # 90 days; older versions still decrypt
+  lifecycle { prevent_destroy = true }
+}
+
+resource "google_kms_crypto_key_iam_member" "state" {
+  crypto_key_id = google_kms_crypto_key.state.id
+  role          = "roles/cloudkms.cryptoKeyEncrypterDecrypter"
+  member        = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.wallet.name}/*"
+}
+
 output "instance" { value = google_compute_instance.wallet.id }
 output "waker_provider" { value = google_iam_workload_identity_pool_provider.access.name }
+output "state_key" { value = google_kms_crypto_key.state.id }

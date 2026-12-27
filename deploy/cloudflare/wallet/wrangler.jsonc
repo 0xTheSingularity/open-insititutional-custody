@@ -1,0 +1,34 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "oic-wallet",
+  "main": "wallet.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Behind one Cloudflare Access application; create that first.
+  "routes": [
+    { "pattern": "wallet.example.com", "custom_domain": true },
+    { "pattern": "approve.wallet.example.com", "custom_domain": true }
+  ],
+  // Records the chain's blocks, awake or not (blocks.js).
+  "triggers": { "crons": ["* * * * *"] },
+  "containers": [
+    { "class_name": "Wallet", "scheduling_policy": "durable_object", "images": { "wallet": { "image": "registry.cloudflare.com/ACCOUNT/oic-wallet:TAG" } } }
+  ],
+  "durable_objects": { "bindings": [{ "name": "WALLET", "class_name": "Wallet" }] },
+  "exports": { "Wallet": { "type": "durable-object", "storage": "sqlite" } },
+  "r2_buckets": [{ "binding": "STATE", "bucket_name": "oic-wallet-state" }],
+  "vars": {
+    "APPROVER_HOST": "approve.wallet.example.com",
+    "INSTANCE": "standard-1",
+    // Outputs of deploy/gcp/main.tf.
+    "GCP_PROVIDER": "projects/NUMBER/locations/global/workloadIdentityPools/oic-wallet/providers/cloudflare-access",
+    "KMS_KEY": "projects/PROJECT/locations/REGION/keyRings/oic-wallet/cryptoKeys/state",
+    // The only addresses the wallet can reach. The first is 127.0.0.1:9901
+    // inside the container, the next 9902, and so on.
+    "ROUTES": "{\"singularity\":{\"url\":\"https://rpc.example.com\",\"recorded\":true}}",
+    // Settings of scripts/oic-up.sh, as JSON.
+    "WALLET_ENV": "{\"OIC_NETWORK\":\"testnet\",\"OIC_REQUIRED_APPROVALS\":\"2\",\"OIC_SINGULARITY_RPC_URL\":\"http://127.0.0.1:9901\"}"
+  }
+}
