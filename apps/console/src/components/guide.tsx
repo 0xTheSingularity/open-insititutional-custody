@@ -184,8 +184,8 @@ export function GuideView({ approverOrigin }: { approverOrigin?: string }) {
           </Table>
           <p>
             The Approver role lets someone see what is waiting. To approve, they also need an
-            approval key that two Admins confirmed. The first account created on a new install is an
-            Admin only.
+            approval key that two Admins confirmed. The first person to use company sign-in is Admin,
+            Proposer and Approver, and still cannot approve their own transfer.
           </p>
         </Section>
 

@@ -12,6 +12,7 @@ import { test, type TestContext } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { handleConsoleRoute } from "../src/lib/console-routes";
 import { ssoConfig } from "../src/lib/sso";
+import { openStore } from "../src/lib/store";
 import { SoftPasskey } from "./passkey";
 
 async function access(t: TestContext) {
@@ -54,8 +55,29 @@ async function access(t: TestContext) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any -- asserted field by field
     return { status: result.status, body: result.body as Record<string, any>, cookie: result.cookie ?? "" };
   };
-  return { env, token, call };
+  return { directory, env, token, call };
 }
+
+const everything = ["security_admin", "treasury_operator", "business_approver"];
+
+test("SSO: a first Admin created with Admin only gets every role until somebody else has signed in", async (t) => {
+  const { directory, token, call } = await access(t);
+  const login = async (who: string) => (await call("session/sso", "POST", {}, await token(`${who}@eto.test`))).cookie.split(";")[0];
+  const held = async (cookie: string) => (await call("session", "GET", {}, "", cookie)).body.principal.roles;
+  const adminOnly = () => {
+    const db = openStore(directory);
+    db.prepare("UPDATE users SET roles = ? WHERE username = 'naman'").run('["security_admin"]');
+    db.close();
+  };
+  const cookie = await login("naman");
+  await call("people", "POST", { username: "priya", display_name: "Priya", roles: ["viewer"], vaults: ["*"] }, "", cookie);
+  adminOnly();
+  assert.deepEqual(await held(await login("naman")), everything, "an invitation nobody used does not count");
+  await login("priya");
+  adminOnly();
+  assert.deepEqual(await held(await login("naman")), ["security_admin"], "from now on another Admin decides");
+  assert.deepEqual(await held(await login("priya")), ["viewer"]);
+});
 
 test("SSO is the only way in: first Admin, added people, nobody else", async (t) => {
   const { token, call } = await access(t);
@@ -66,7 +88,7 @@ test("SSO is the only way in: first Admin, added people, nobody else", async (t)
   assert.equal(admin.status, 200);
   assert.match(admin.cookie, /; Secure$/);
   const cookie = admin.cookie.split(";")[0];
-  assert.deepEqual((await call("session", "GET", {}, "", cookie)).body.principal.roles, ["security_admin"]);
+  assert.deepEqual((await call("session", "GET", {}, "", cookie)).body.principal.roles, everything);
 
   assert.match((await sso(await token("priya@eto.test"))).body.error, /Ask an Admin/);
   const added = await call("people", "POST", { username: "priya", display_name: "Priya", roles: ["treasury_operator"], vaults: ["*"] }, "", cookie);

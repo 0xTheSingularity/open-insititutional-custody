@@ -525,6 +525,9 @@ export function passkeyLogin(db: DatabaseSync, body: Record<string, unknown>, en
   return { session: startSession(db, row.user_id) };
 }
 
+/** Every console capability. The custody authority still refuses a person's approval of their own transfer. */
+const FOUNDER_ROLES: Role[] = ["security_admin", "treasury_operator", "business_approver"];
+
 /**
  * Sign in a person whose company email {@link ssoIdentity} verified. The
  * first Admin named in the settings is created on an empty console; everyone
@@ -539,8 +542,8 @@ export function ssoLogin(db: DatabaseSync, directory: string, email: string, adm
     db.prepare(
       `INSERT INTO users (user_id, username, display_name, roles, vaults, status, created_by, created_at, updated_at)
        VALUES (?, ?, ?, ?, '["*"]', 'active', 'sso', ?, ?)`,
-    ).run(user_id, username, username, JSON.stringify(["security_admin"]), now(), now());
-    audit(db, username, "identity.bootstrap", user_id, "security_admin via company sign-in");
+    ).run(user_id, username, username, JSON.stringify(FOUNDER_ROLES), now(), now());
+    audit(db, username, "identity.bootstrap", user_id, `${FOUNDER_ROLES.join(",")} via company sign-in`);
     rmSync(join(directory, "bootstrap-code"), { force: true });
     return { session: startSession(db, user_id) };
   }
@@ -554,6 +557,16 @@ export function ssoLogin(db: DatabaseSync, directory: string, email: string, adm
       "UPDATE users SET status = 'active', invite_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE user_id = ?",
     ).run(now(), row.user_id);
     audit(db, username, "people.enroll_sso", row.user_id);
+  }
+  // A wallet whose first Admin was created with Admin only. While nobody else
+  // has signed in this is the same as the bootstrap above, and nobody else
+  // could grant the roles.
+  const alone = !db.prepare("SELECT 1 FROM users WHERE status = 'active' AND user_id != ?").get(row.user_id);
+  if (email === admin && alone) {
+    const granted = db
+      .prepare("UPDATE users SET roles = ?, updated_at = ? WHERE user_id = ? AND roles = ?")
+      .run(JSON.stringify(FOUNDER_ROLES), now(), row.user_id, JSON.stringify(["security_admin"]));
+    if (granted.changes) audit(db, username, "people.update", row.user_id, `roles=${FOUNDER_ROLES.join(",")} first Admin`);
   }
   audit(db, username, "identity.sso_login", row.user_id);
   return { session: startSession(db, row.user_id) };
