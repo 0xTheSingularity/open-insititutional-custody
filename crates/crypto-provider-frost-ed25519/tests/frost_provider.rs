@@ -630,6 +630,50 @@ fn replayed_round2_produces_no_second_share() {
 }
 
 #[test]
+fn terminal_sessions_are_bounded() {
+    let (ps, res) = dkg3();
+    let alice = &ps[0];
+    // A spent session (share released) and an open one, both older than the flood.
+    let spent = Run::start(vec![&ps[0], &ps[1]], "spent", b"m");
+    let pkg = spent.package(b"m");
+    let _ = spent.shares(&pkg);
+    let spent_record = alice.session_record_id(&spent.session).unwrap();
+    let open = Run::start(vec![&ps[0], &ps[1]], "open", b"o");
+
+    let ledger = InMemoryLedger::new();
+    let set = [pid("alice"), pid("bob")];
+    let flood = |i: usize| {
+        let id = sid(&format!("failed-{i}"));
+        alice.start_signing_session(&id, &key(), &payload(b"f"), &set, &ledger, Epoch(1)).unwrap();
+        alice.abort_session(&id, "attempt failed").unwrap();
+    };
+    for i in 0..MAX_TERMINAL_SESSIONS {
+        flood(i);
+    }
+    // MAX_TERMINAL_SESSIONS + 1 terminal entries: nothing is dropped until the next start.
+    assert_eq!(alice.session_record_id(&spent.session).unwrap(), spent_record);
+    flood(MAX_TERMINAL_SESSIONS);
+    assert_eq!(alice.session_record_id(&spent.session).unwrap_err().code, ErrorCode::NotFound);
+    assert!(alice.session_record_id(&sid("failed-0")).is_ok());
+    for i in MAX_TERMINAL_SESSIONS + 1..MAX_TERMINAL_SESSIONS + 100 {
+        flood(i);
+    }
+    for i in 0..MAX_TERMINAL_SESSIONS + 100 {
+        assert_eq!(alice.session_record_id(&sid(&format!("failed-{i}"))).is_ok(), i >= 99, "failed-{i}");
+    }
+
+    // The evicted spent session yields no share and its record stays consumed.
+    let replay = alice.advance_protocol(&spent.session, &round2_msg(&spent.session, alice.participant(), &pkg, 99), spent.ledger(alice));
+    assert_eq!(replay.unwrap_err().code, ErrorCode::NotFound);
+    assert!(spent.ledger(alice).get(&spent_record).unwrap().unwrap().consumed);
+    assert_eq!(spent.ledger(alice).sequence(), 2, "one allocate + one consume");
+    assert_eq!(alice.aggregate(&spent.session, &[]).unwrap_err().code, ErrorCode::NotFound);
+
+    // The open session is never reclaimed and still signs.
+    dalek_verify(&res.descriptor.public_key, b"o", &open.sign(b"o").unwrap());
+}
+
+#[test]
 fn consume_failure_produces_no_share_and_aborts() {
     let (ps, res) = dkg3();
     let fail = Arc::new(AtomicBool::new(true));

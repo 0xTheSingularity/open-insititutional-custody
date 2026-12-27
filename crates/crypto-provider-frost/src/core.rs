@@ -50,6 +50,37 @@ pub const MAX_PARTICIPANTS: u16 = 16;
 /// Smallest threshold `t`; 1-of-n is refused (test
 /// `topology_rejects_1_of_1_and_oversize`).
 pub const MIN_THRESHOLD: u16 = 2;
+/// Released and aborted signing sessions an instance keeps. Starting a
+/// session past it drops the oldest of them (by start order): `aggregate`
+/// and `session_record_id` then answer `NotFound`, and a replayed message
+/// for the session gets `NotFound` and no share. Its one-time record stays
+/// consumed in the ledger. Test: `terminal_sessions_are_bounded`.
+pub const MAX_TERMINAL_SESSIONS: usize = 1024;
+
+/// Start order of signing sessions, oldest first.
+static SESSION_STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_session_start() -> u64 {
+    SESSION_STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Drop the oldest released or aborted sessions beyond
+/// [`MAX_TERMINAL_SESSIONS`]. Sessions still awaiting their package stay.
+fn reclaim_terminal_sessions(sessions: &mut BTreeMap<SigningSessionId, Session>) {
+    if sessions.len() <= MAX_TERMINAL_SESSIONS {
+        return;
+    }
+    let mut terminal: Vec<(u64, &SigningSessionId)> =
+        sessions.iter().filter(|(_, s)| s.state != SessionState::AwaitingPackage).map(|(id, s)| (s.started, id)).collect();
+    let Some(excess) = terminal.len().checked_sub(MAX_TERMINAL_SESSIONS).filter(|n| *n > 0) else {
+        return;
+    };
+    terminal.sort_unstable();
+    let evict: Vec<SigningSessionId> = terminal[..excess].iter().map(|(_, id)| (*id).clone()).collect();
+    for id in evict {
+        sessions.remove(&id);
+    }
+}
 
 fn frost_err(what: &str, e: frost::Error) -> OicError {
     OicError::invalid_request(format!("{what}: {e}"))
@@ -129,6 +160,8 @@ struct Session {
     state: SessionState,
     /// Present for user-party sessions: ad-hoc packages, user party, peers' identity keys.
     user: Option<user_share::UserSessionCtx>,
+    /// [`next_session_start`] at start; orders eviction of terminal sessions.
+    started: u64,
 }
 
 impl Session {
@@ -1019,6 +1052,7 @@ impl CryptoProvider for FrostProvider {
             frost::round1::commit(&signing_share, &mut rng)
         };
         let commitment_bytes = commitments.serialize().map_err(|e| frost_err("signing commitments", e))?;
+        reclaim_terminal_sessions(&mut sessions);
         sessions.insert(
             session_id.clone(),
             Session {
@@ -1035,6 +1069,7 @@ impl CryptoProvider for FrostProvider {
                 signing_package: None,
                 state: SessionState::AwaitingPackage,
                 user: None,
+                started: next_session_start(),
             },
         );
         Ok(ProtocolStep::Send(vec![PeerMessage {
