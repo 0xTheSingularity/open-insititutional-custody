@@ -100,8 +100,11 @@ export class Wallet extends DurableObject {
   /** Keeps the wallet's last output for the log, and stops the container with it. */
   async #watch(wallet) {
     let tail = "";
-    for await (const chunk of wallet.stdout.pipeThrough(new TextDecoderStream())) tail = (tail + chunk).slice(-2000);
-    console.error(`wallet: stopped with ${await wallet.exitCode}: ${tail}`);
+    const reading = (async () => { for await (const chunk of wallet.stdout.pipeThrough(new TextDecoderStream())) tail = (tail + chunk).slice(-2000); })();
+    reading.catch((error) => console.error(`wallet: lost its output: ${error.message}`));
+    // Not the end of the output: helpers it leaves behind hold that open.
+    const code = await wallet.exitCode;
+    console.error(`wallet: stopped with ${code}: ${tail}`);
     this.failed = true;
     if (this.ctx.container.running) await this.ctx.container.destroy();
   }
