@@ -13,9 +13,12 @@ case ${1:-} in
     [[ -f $OIC_HOME/state/ready.json ]] || { echo 'the wallet is still being created' >&2; exit 3; }
     # Stopped, the files stand still: a copy is then what a power cut would
     # leave, which every store here already recovers from.
-    writers='oic-local-stack|node|next-server.*'
-    trap 'pkill -CONT -x "$writers" || true' EXIT
-    pkill -STOP -x "$writers" || true
+    signal() {
+      # One name at a time: pkill matches at most 15 characters. 1 means none runs.
+      for name in oic-local-stack node 'next-server.*'; do pkill "-$1" -x "$name" || [[ $? == 1 ]]; done
+    }
+    trap 'signal CONT' EXIT
+    signal STOP
     tar -czf - -C "$OIC_HOME" --exclude=./run --exclude=./approval-web . ;;
   run)
     export OIC_RELEASE=1 OIC_PREBUILT=1
