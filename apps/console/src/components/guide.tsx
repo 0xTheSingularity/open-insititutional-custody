@@ -190,26 +190,27 @@ export function GuideView({ approverOrigin }: { approverOrigin?: string }) {
         </Section>
 
         <Section id="sign-in">
-          <Steps who="anyone with an invitation">
-            <li>Get your username and one-time code from an Admin. The code expires after 24 hours.</li>
-            <li>On the sign-in page, choose <b>Have an invitation?</b></li>
-            <li>Enter the username and code, then choose <b>Register a passkey and sign in</b>.</li>
-            <li>Confirm with Touch ID, Face ID, Windows Hello or a security key.</li>
+          <Steps who="anyone an Admin has added">
+            <li>Open the wallet and sign in with your company Google account.</li>
+            <li>Choose <b>Continue with ETO SSO</b>.</li>
+            <li>Choose <b>Add passkey</b> and confirm with Touch ID, Face ID, Windows Hello or a security key. You do this once.</li>
           </Steps>
-          <p>After that, enter your username and choose <b>Sign in with passkey</b>. A session lasts 8 hours.</p>
+          <p>
+            A session lasts 8 hours. On a wallet without company sign-in, choose <b>Have an
+            invitation?</b> and enter the username and one-time code an Admin gave you.
+          </p>
         </Section>
 
         <Section id="invite">
           <Steps who="Admin">
             <li>Open <To href="/team" /> and choose <b>Invite person</b>.</li>
-            <li>Enter a username and name, then pick their roles and vaults.</li>
-            <li>Choose <b>Create invitation</b> and copy the code. It is shown only once.</li>
-            <li>Send them the code privately, with a link to this guide.</li>
+            <li>Enter their company email and name, then pick their roles and vaults.</li>
+            <li>Send them the wallet address and this guide. They can sign in right away.</li>
           </Steps>
           <p>
-            Give proposing and approving to different people. The Admin role cannot be given by
-            invitation. Later role changes wait in <b>Pending changes</b> until enough Admins approve
-            them.
+            Nobody can change their own roles or approve their own transfer. In a team of three where
+            two approve, give everyone both Proposer and Approver, and make a second person Admin so
+            they can add your roles.
           </p>
         </Section>
 

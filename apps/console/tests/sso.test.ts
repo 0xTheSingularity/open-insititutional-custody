@@ -103,12 +103,15 @@ test("SSO: a stolen session cannot add a first passkey, and a half-set configura
   const { env, token, call } = await access(t);
   const jwt = await token("naman@eto.test");
   const cookie = (await call("session/sso", "POST", {}, jwt)).cookie.split(";")[0];
+  const needsPasskey = async () => (await call("session", "GET", {}, "", cookie)).body.needs_passkey;
+  assert.equal(await needsPasskey(), true, "asked for right after the first sign-in");
   const options = await call("passkeys/options", "POST", {}, "", cookie);
   assert.equal(options.body.proof.kind, "sso");
   const credential = new SoftPasskey("https://wallet.eto.test", "wallet.eto.test").create(options.body.challenge);
   assert.equal((await call("passkeys", "POST", { credential }, "", cookie)).status, 401);
   assert.equal((await call("passkeys", "POST", { credential }, await token("priya@eto.test"), cookie)).status, 403);
   assert.equal((await call("passkeys", "POST", { credential }, jwt, cookie)).status, 201);
+  assert.equal(await needsPasskey(), false);
 
   assert.equal(ssoConfig({}), null);
   for (const drop of Object.keys(env).filter((k) => k.includes("SSO")))

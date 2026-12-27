@@ -280,7 +280,13 @@ async function route(
     } catch {
       principal = null;
     }
-    return { status: 200, body: { bootstrap_required: needsBootstrap(db), sso: sso ? { domain: sso.domain } : null, principal } };
+    return { status: 200, body: {
+      bootstrap_required: needsBootstrap(db),
+      sso: sso ? { domain: sso.domain } : null,
+      principal,
+      // Company sign-in alone leaves nothing to confirm admin changes with.
+      needs_passkey: sso !== null && principal !== null && !passkeyCounts(db).get(principal.user_id),
+    } };
   }
   if (path === "session/sso") {
     if (!sso) throw new AuthError(403, "Company sign-in is not set up on this console.");

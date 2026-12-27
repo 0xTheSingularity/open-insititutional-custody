@@ -30,20 +30,23 @@ import {
 import { consoleApi } from "@/lib/console-client";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 
-type Mode = "bootstrap" | "passkey" | "login" | "enroll" | "sso";
+type Mode = "bootstrap" | "passkey" | "login" | "enroll" | "sso" | "add-passkey";
 
 /** Sign-in card. Shows bootstrap when `bootstrapRequired`, otherwise login
  * and invitation enrollment; calls `onSignedIn` once a session exists. */
 export function SignIn({
   bootstrapRequired,
   sso,
+  addPasskey = false,
   onSignedIn,
 }: {
   bootstrapRequired: boolean;
   sso: { domain: string } | null;
+  /** Signed in with ETO SSO, but without a passkey yet. */
+  addPasskey?: boolean;
   onSignedIn: () => void;
 }) {
-  const [mode, setMode] = useState<Mode>(sso ? "sso" : bootstrapRequired ? "bootstrap" : "passkey");
+  const [mode, setMode] = useState<Mode>(addPasskey ? "add-passkey" : sso ? "sso" : bootstrapRequired ? "bootstrap" : "passkey");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -57,6 +60,9 @@ export function SignIn({
     try {
       if (mode === "sso") {
         await consoleApi("session/sso", "POST", {});
+      } else if (mode === "add-passkey") {
+        const credential = await createPasskey(await consoleApi<CreateOptions>("passkeys/options", "POST"));
+        await consoleApi("passkeys", "POST", { credential, label: "Passkey" });
       } else if (mode === "passkey") {
         const options = await consoleApi<GetOptions>("session/passkey/options", "POST", { username: fields.username ?? "" });
         const credential = await getPasskey(options);
@@ -130,12 +136,16 @@ export function SignIn({
                   ? "Accept an invitation"
                   : mode === "login"
                     ? "Sign in with a password"
-                    : "Sign in"}
+                    : mode === "add-passkey"
+                      ? "Add your passkey"
+                      : "Sign in"}
             </h1>
           </CardTitle>
           <CardDescription>
             {mode === "sso"
               ? `Use your @${sso?.domain} account. Approving a transfer still needs your own approval key.`
+              : mode === "add-passkey"
+              ? "You are signed in. Add a passkey to open the wallet. You confirm admin changes with it, and you only do this once."
               : mode === "bootstrap"
               ? "No console account exists yet. Read the one-time code from the bootstrap-code file in this console's state directory (OIC_CONSOLE_STATE_DIR). The file is deleted once used."
               : mode === "enroll"
@@ -148,7 +158,7 @@ export function SignIn({
         <CardContent>
           <form className="space-y-4" onSubmit={(e) => void submit(e)}>
             {mode === "bootstrap" && field("bootstrap_code", "Bootstrap code", "password")}
-            {mode !== "sso" && field(
+            {mode !== "sso" && mode !== "add-passkey" && field(
               "username",
               "Username",
               "text",
@@ -161,13 +171,15 @@ export function SignIn({
             {mode === "bootstrap" && field("confirm", "Repeat password", "password")}
             {error && (
               <Alert variant="destructive" role="alert">
-                <AlertTitle>Not signed in</AlertTitle>
+                <AlertTitle>{mode === "add-passkey" ? "Passkey not added" : "Not signed in"}</AlertTitle>
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
             )}
             <Button type="submit" className="h-11 w-full justify-between" disabled={busy}>
               {mode === "sso"
                 ? "Continue with ETO SSO"
+                : mode === "add-passkey"
+                ? "Add passkey"
                 : mode === "bootstrap"
                 ? "Create administrator"
                 : mode === "enroll"
@@ -177,7 +189,7 @@ export function SignIn({
                     : "Sign in with passkey"}
               <ArrowRight aria-hidden="true" />
             </Button>
-            {mode === "passkey" && (
+            {(mode === "passkey" || mode === "add-passkey") && (
               <p className="text-xs text-muted-foreground">
                 Your browser asks for Touch ID, Face ID, Windows Hello or a security key.
               </p>

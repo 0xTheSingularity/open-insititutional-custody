@@ -124,6 +124,7 @@ export default function Console() {
     bootstrap_required: boolean;
     sso: { domain: string } | null;
     principal: Principal | null;
+    needs_passkey?: boolean;
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
   const [search, setSearch] = useState("");
@@ -291,7 +292,7 @@ export default function Console() {
   ] as const;
 
   // People need the guide before their first sign-in; it holds no wallet data.
-  if (pathname === "/guide" && !demoMode && session && !session.principal)
+  if (pathname === "/guide" && !demoMode && session && (!session.principal || session.needs_passkey))
     return (
       <main id="main" className="mx-auto max-w-6xl space-y-8 p-6 sm:p-12">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -310,9 +311,11 @@ export default function Console() {
       </main>
     );
 
-  if (!demoMode && session && !session.principal)
+  if (!demoMode && session && (!session.principal || session.needs_passkey))
     return (
       <SignIn
+        key={session.principal ? "passkey" : "sign-in"}
+        addPasskey={session.principal !== null}
         bootstrapRequired={session.bootstrap_required}
         sso={session.sso}
         onSignedIn={() => void reload()}
