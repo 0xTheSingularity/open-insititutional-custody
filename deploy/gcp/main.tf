@@ -15,6 +15,15 @@ terraform {
 }
 
 variable "project" { type = string }
+variable "access_issuer" {
+  type        = string
+  description = "https://TEAM.cloudflareaccess.com"
+}
+variable "access_audience" {
+  type        = string
+  description = "AUD tag of the wallet's Cloudflare Access application"
+}
+variable "email_domain" { type = string }
 variable "region" {
   type    = string
   default = "us-east4"
@@ -40,7 +49,7 @@ provider "google" {
 data "google_project" "this" {}
 
 resource "google_project_service" "api" {
-  for_each           = toset(["compute.googleapis.com", "cloudkms.googleapis.com", "iam.googleapis.com", "iap.googleapis.com"])
+  for_each           = toset(["compute.googleapis.com", "cloudkms.googleapis.com", "iam.googleapis.com", "iap.googleapis.com", "sts.googleapis.com"])
   service            = each.key
   disable_on_destroy = false
 }
@@ -157,12 +166,24 @@ resource "google_compute_disk_resource_policy_attachment" "daily" {
   zone = local.zone
 }
 
-# The Cloudflare waker signs in as this account. All it can do is see and
-# start this one server.
-resource "google_service_account" "waker" {
-  account_id   = "oic-waker"
-  display_name = "Starts the wallet server (Cloudflare waker)"
-  depends_on   = [google_project_service.api]
+# The Cloudflare waker has no key. Google accepts a Cloudflare Access sign-in to
+# this one application by somebody on the team, and all it allows is seeing and
+# starting this one server.
+resource "google_iam_workload_identity_pool" "wallet" {
+  workload_identity_pool_id = "oic-wallet"
+  display_name              = "Wallet sign-ins"
+  depends_on                = [google_project_service.api]
+}
+
+resource "google_iam_workload_identity_pool_provider" "access" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.wallet.workload_identity_pool_id
+  workload_identity_pool_provider_id = "cloudflare-access"
+  attribute_mapping                  = { "google.subject" = "assertion.sub" }
+  attribute_condition                = "assertion.email.endsWith('@${var.email_domain}')"
+  oidc {
+    issuer_uri        = var.access_issuer
+    allowed_audiences = [var.access_audience]
+  }
 }
 
 resource "google_project_iam_custom_role" "waker" {
@@ -175,8 +196,8 @@ resource "google_compute_instance_iam_member" "waker" {
   zone          = local.zone
   instance_name = google_compute_instance.wallet.name
   role          = google_project_iam_custom_role.waker.id
-  member        = "serviceAccount:${google_service_account.waker.email}"
+  member        = "principalSet://iam.googleapis.com/${google_iam_workload_identity_pool.wallet.name}/*"
 }
 
 output "instance" { value = google_compute_instance.wallet.id }
-output "waker_account" { value = google_service_account.waker.email }
+output "waker_provider" { value = google_iam_workload_identity_pool_provider.access.name }

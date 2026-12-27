@@ -1,38 +1,61 @@
 /**
- * Wakes the wallet server. It runs on the wallet's two host names, behind
- * Cloudflare Access: it passes every request through the tunnel and, when the
- * server is off, starts it and shows a page that reloads itself.
+ * The wallet's front door. It is the only way in: it answers on the wallet's
+ * two host names, behind Cloudflare Access, and passes each request to the
+ * server over private VPC services on the tunnel. When the server is off, it
+ * starts it and shows a page that reloads itself.
  *
- * Settings (wrangler.jsonc): GCP_INSTANCE, "projects/P/zones/Z/instances/I".
- * Secret: GCP_KEY, the JSON key of the oic-waker service account, which can
- * only see and start that server (deploy/gcp/main.tf).
+ * Settings (wrangler.jsonc): CONSOLE and APPROVER, the two VPC services;
+ * APPROVER_HOST; GCP_INSTANCE, "projects/P/zones/Z/instances/I"; GCP_PROVIDER,
+ * the provider that trusts this Access application (deploy/gcp/main.tf).
+ *
+ * It holds no key: the visitor's own Access sign-in is exchanged at Google for
+ * a short-lived token that can only see and start that server.
  *
  * Verify: node --test deploy/cloudflare/waker/waker.test.mjs
  */
 const RETRY_SECONDS = 10;
 /** The tunnel has no server behind it, or the wallet is still starting. */
-const ASLEEP = [502, 530];
+const ASLEEP = [502, 504, 530];
 
-const base64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-const encode = (value) => base64url(new TextEncoder().encode(JSON.stringify(value)));
+/** The wallet's own answer, or null while it is off or starting. */
+async function forward(request, env) {
+  const url = new URL(request.url);
+  const service = url.hostname === env.APPROVER_HOST ? env.APPROVER : env.CONSOLE;
+  url.protocol = "http:"; // inside the tunnel; the Host header stays the public name
+  const inner = new Request(url, request);
+  inner.headers.set("X-Forwarded-Proto", "https");
+  try {
+    const reply = await service.fetch(inner);
+    return ASLEEP.includes(reply.status) ? null : reply;
+  } catch (error) {
+    console.error(`waker: the wallet did not answer: ${error.message}`);
+    return null;
+  }
+}
 
-async function googleToken(key) {
-  const now = Math.floor(Date.now() / 1000);
-  const claims = { iss: key.client_email, scope: "https://www.googleapis.com/auth/compute", aud: key.token_uri, iat: now, exp: now + 600 };
-  const unsigned = `${encode({ alg: "RS256", typ: "JWT" })}.${encode(claims)}`;
-  const der = Uint8Array.from(atob(key.private_key.replace(/-----[^-]+-----|\s/g, "")), (c) => c.charCodeAt(0));
-  const rsa = await crypto.subtle.importKey("pkcs8", der, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["sign"]);
-  const signature = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsa, new TextEncoder().encode(unsigned));
-  const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion: `${unsigned}.${base64url(signature)}` });
-  const reply = await fetch(key.token_uri, { method: "POST", body });
-  if (!reply.ok) throw new Error(`Google sign-in answered ${reply.status}`);
-  return (await reply.json()).access_token;
+/** Google checks the sign-in's signature, application and email domain. */
+async function googleToken(env, signIn) {
+  const reply = await fetch("https://sts.googleapis.com/v1/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      grantType: "urn:ietf:params:oauth:grant-type:token-exchange",
+      audience: `//iam.googleapis.com/${env.GCP_PROVIDER}`,
+      scope: "https://www.googleapis.com/auth/cloud-platform",
+      requestedTokenType: "urn:ietf:params:oauth:token-type:access_token",
+      subjectTokenType: "urn:ietf:params:oauth:token-type:jwt",
+      subjectToken: signIn,
+    }),
+  });
+  const body = await reply.json().catch(() => ({}));
+  if (!reply.ok) throw new Error(`Google refused the sign-in: ${reply.status} ${body.error_description ?? ""}`);
+  return body.access_token;
 }
 
 /** Starts the server if it is off. Throws when Google refuses. */
-async function wake(env) {
+async function wake(env, signIn) {
   const url = `https://compute.googleapis.com/compute/v1/${env.GCP_INSTANCE}`;
-  const headers = { Authorization: `Bearer ${await googleToken(JSON.parse(env.GCP_KEY))}` };
+  const headers = { Authorization: `Bearer ${await googleToken(env, signIn)}` };
   const seen = await fetch(url, { headers });
   if (!seen.ok) throw new Error(`reading the server answered ${seen.status}`);
   // While it is still stopping, the page's next reload starts it.
@@ -49,13 +72,14 @@ const page = (title, text) => `<!doctype html><html lang="en"><meta charset="utf
 export default {
   async fetch(request, env) {
     // Access puts this on every request it lets in. Without Access, stay shut.
-    if (!request.headers.get("Cf-Access-Jwt-Assertion")) return new Response("Sign in first.", { status: 403 });
-    const reply = await fetch(request);
-    if (!ASLEEP.includes(reply.status)) return reply;
+    const signIn = request.headers.get("Cf-Access-Jwt-Assertion");
+    if (!signIn) return new Response("Sign in first.", { status: 403 });
+    const reply = await forward(request, env);
+    if (reply) return reply;
     let title = "Waking the wallet";
     let text = "It switches off when nobody uses it. This page opens it as soon as it is ready.";
     try {
-      await wake(env);
+      await wake(env, signIn);
     } catch (error) {
       console.error(`waker: ${error.message}`);
       title = "The wallet did not start";

@@ -6,10 +6,21 @@
   "workers_dev": false,
   "preview_urls": false,
   "observability": { "enabled": true },
-  // Set these to the wallet's own host names, zone and server.
+  // Set these to the wallet's own host names, tunnel services and server.
+  // Custom domains bring their own DNS records and certificates.
   "routes": [
-    { "pattern": "wallet.example.com/*", "zone_name": "example.com" },
-    { "pattern": "approve.wallet.example.com/*", "zone_name": "example.com" }
+    { "pattern": "wallet.example.com", "custom_domain": true },
+    { "pattern": "approve.wallet.example.com", "custom_domain": true }
   ],
-  "vars": { "GCP_INSTANCE": "projects/PROJECT/zones/ZONE/instances/oic-wallet" }
+  // Two HTTP services on the tunnel: 127.0.0.1:4174 and 127.0.0.1:8788.
+  "vpc_services": [
+    { "binding": "CONSOLE", "service_id": "SERVICE_ID" },
+    { "binding": "APPROVER", "service_id": "SERVICE_ID" }
+  ],
+  // The two GCP values are the outputs of deploy/gcp/main.tf.
+  "vars": {
+    "APPROVER_HOST": "approve.wallet.example.com",
+    "GCP_INSTANCE": "projects/PROJECT/zones/ZONE/instances/oic-wallet",
+    "GCP_PROVIDER": "projects/NUMBER/locations/global/workloadIdentityPools/oic-wallet/providers/cloudflare-access"
+  }
 }

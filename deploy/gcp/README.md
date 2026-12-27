@@ -17,7 +17,10 @@ on separate machines (`docs/production-deployment.md`).
 
 ## Set up
 
-1. `terraform init && terraform apply -var project=PROJECT` in this directory.
+1. In Cloudflare, make one Access application covering the wallet's host name
+   and its approver page's. Then `terraform init && terraform apply` in this
+   directory; it asks for the project, the Access issuer and AUD, and your email
+   domain.
 2. Copy the source and install it (the first build takes a while):
 
    ```bash
@@ -28,10 +31,9 @@ on separate machines (`docs/production-deployment.md`).
    sudo /opt/oic/deploy/gcp/install.sh
    ```
 
-3. In Cloudflare: a tunnel whose public host names are the wallet
-   (`http://127.0.0.1:4174`) and its approver page (`http://127.0.0.1:8788`),
-   and one Access application covering both. The approver page must be a
-   subdomain of the wallet's name, or approval keys do not work there.
+3. In Cloudflare: a tunnel without public host names, and two Workers VPC services on it, `127.0.0.1:4174` (console) and
+   `127.0.0.1:8788` (approver). The approver page must be a subdomain of the
+   wallet's name, or approval keys do not work there.
 4. On the server, fill in `/etc/oic/wallet.env` and put the tunnel's token in
    `/etc/oic/tunnel-token` (both root, mode 0600).
 5. Create the wallet. You choose the approver passphrase at a hidden prompt:
@@ -41,9 +43,9 @@ on separate machines (`docs/production-deployment.md`).
    sudo systemctl enable --now oic-stack oic-console oic-tunnel oic-sleep.timer
    ```
 
-6. Make a key for the `oic-waker` service account, set it as the waker's
-   `GCP_KEY` secret with `wrangler secret put GCP_KEY`, delete the file, set the
-   host names in `wrangler.jsonc`, and run `wrangler deploy`.
+6. Set the host names, service IDs and the two Terraform outputs in
+   `deploy/cloudflare/waker/wrangler.jsonc`, and run `wrangler deploy`. It needs
+   no key: Google accepts the visitor's own Access sign-in.
 
 Transfers need two approvals from people other than the proposer, so add two
 people's approval keys before sending.
