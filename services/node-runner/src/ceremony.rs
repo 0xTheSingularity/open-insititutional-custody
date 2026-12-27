@@ -3,7 +3,9 @@
 //!
 //! `provision` does not generate the chain key. Start the three signers
 //! (`oic-node run`), wait until they converge (`run --check` on the gateway),
-//! then run `oic-node ceremony --base <topology>`. It opens the ceremony on
+//! then run `oic-node ceremony --base <topology>`. It waits until every
+//! signer's transport also sees every other signer (`files::CONVERGED_PEERS`;
+//! the gateway check does not prove those links), then opens the ceremony on
 //! signer 0's core over its local socket; the cores run the FROST DKG among
 //! themselves on `mpc.ceremony` (channel 21), each storing its own sealed
 //! share under `<node dir>/keys/`. Once every core reports the same key, the
@@ -123,6 +125,8 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn 
     let CommitteeKind::Key { key_id, key_epoch, participants, .. } = &committee.kind else {
         return Err(OicError::internal("unreachable committee kind"));
     };
+    let waited = wait_for_signer_links(&signers, budget)?;
+    let now = UnixSeconds(now.0 + waited.as_secs());
     let open = CeremonyOpen {
         ceremony_id: SigningSessionId::unchecked(format!("dev-chain-key-{}-{}", key_epoch.0, now.0)),
         ceremony: KeygenCeremony {
@@ -138,7 +142,7 @@ pub fn generate(base: &Path, now: UnixSeconds, budget: Duration, verifier: &dyn 
         procedure: CeremonyProcedure::Dkg,
         deadline: UnixSeconds(now.0 + CEREMONY_SECONDS),
     };
-    let descriptor = run(base, &signers, 0, open, budget)?;
+    let descriptor = run(base, &signers, 0, open, budget.saturating_sub(waited))?;
     println!(
         "DEVELOPMENT ONLY: generated {} over the network; group key {}",
         descriptor.key_id,
@@ -207,6 +211,57 @@ fn report(signers: &[Progress]) -> String {
         format!("node-{index} {state}, {error}")
     };
     signers.iter().enumerate().map(one).collect::<Vec<_>>().join("; ")
+}
+
+/// Wait until every signer's transport sees every other signer, and return
+/// how long that took. Call it before fixing a ceremony's deadline.
+///
+/// Every round of a key ceremony crosses every pair of signers, but `run
+/// --check` proves only the gateway's links to them. Under the production
+/// transport profile (one handshake per IP every five seconds, all nodes on
+/// one address here) a link between two signers can come up minutes after
+/// the check passes. A ceremony opened before that spends the wait from its
+/// fixed deadline, and the cores drop it when the link takes long enough
+/// (issue #134). Each running
+/// signer publishes its view in `files::CONVERGED_PEERS`; a signer without
+/// one sees nobody. When `budget` passes first: `AuthorityUnavailable`
+/// naming each missing link, and no ceremony is opened.
+fn wait_for_signer_links(signers: &[std::path::PathBuf], budget: Duration) -> OicResult<Duration> {
+    let started = Instant::now();
+    let mut waiting = false;
+    loop {
+        let missing = missing_links(signers);
+        if missing.is_empty() {
+            if waiting {
+                eprintln!("oic-node: every signer sees every other signer after {}s; opening the key ceremony", started.elapsed().as_secs());
+            }
+            return Ok(started.elapsed());
+        }
+        if started.elapsed() >= budget {
+            return Err(OicError::new(
+                ErrorCode::AuthorityUnavailable,
+                format!("the signers did not all see each other within {}s, so no key ceremony was opened: {}", budget.as_secs(), missing.join("; ")),
+            ));
+        }
+        if !waiting {
+            eprintln!("oic-node: waiting until every signer sees every other signer before opening the key ceremony: {}", missing.join("; "));
+            waiting = true;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// "node-i does not see node-j" for every signer `i` whose published view
+/// lacks signer `j`.
+fn missing_links(signers: &[std::path::PathBuf]) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (index, dir) in signers.iter().enumerate() {
+        let seen: std::collections::BTreeSet<NodeId> = files::read_canonical(dir, files::CONVERGED_PEERS).unwrap_or_default();
+        for other in (0..signers.len()).filter(|other| *other != index && !seen.contains(&files::node_id(*other))) {
+            missing.push(format!("node-{index} does not see node-{other}"));
+        }
+    }
+    missing
 }
 
 /// Open `open` on signer `opener`'s core, wait until every signer's core
@@ -299,6 +354,8 @@ pub fn refresh_or_repair(base: &Path, target: Option<usize>, now: UnixSeconds, b
             (CeremonyProcedure::Repair { helpers: participants.iter().filter(|p| **p != target).cloned().collect(), target }, "repair")
         }
     };
+    let waited = wait_for_signer_links(&signers, budget)?;
+    let now = UnixSeconds(now.0 + waited.as_secs());
     let open = CeremonyOpen {
         ceremony_id: SigningSessionId::unchecked(format!("dev-chain-key-{verb}-{}-{}", next.0, now.0)),
         ceremony: KeygenCeremony {
@@ -314,7 +371,7 @@ pub fn refresh_or_repair(base: &Path, target: Option<usize>, now: UnixSeconds, b
         procedure,
         deadline: UnixSeconds(now.0 + CEREMONY_SECONDS),
     };
-    let descriptor = run(base, &signers, helper, open, budget)?;
+    let descriptor = run(base, &signers, helper, open, budget.saturating_sub(waited))?;
     if descriptor.public_key != current.public_key {
         return Err(OicError::internal("the ceremony changed the group key"));
     }
@@ -397,6 +454,36 @@ mod tests {
         ] {
             assert!(error.detail.contains(expected), "{expected:?} missing from {:?}", error.detail);
         }
+    }
+
+    /// Issue #134: the gateway check passed while two signers could not yet
+    /// reach each other. Each direction counts, and a signer that published
+    /// no view sees nobody.
+    #[test]
+    fn a_ceremony_waits_until_every_signer_sees_every_other_signer() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::tempdir().unwrap();
+        let signers: Vec<std::path::PathBuf> = (0..3).map(|i| base.path().join(format!("node-{i}"))).collect();
+        for dir in &signers {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let publish = |index: usize, sees: &[usize]| {
+            let peers: std::collections::BTreeSet<NodeId> = sees.iter().map(|i| files::node_id(*i)).collect();
+            files::replace_canonical(&signers[index].join(files::CONVERGED_PEERS), &peers).unwrap();
+        };
+        publish(0, &[1, 2]);
+        publish(1, &[0, 4]);
+        let error = wait_for_signer_links(&signers, Duration::ZERO).unwrap_err();
+        assert_eq!(error.code, ErrorCode::AuthorityUnavailable);
+        assert!(
+            error.detail.ends_with("node-1 does not see node-2; node-2 does not see node-0; node-2 does not see node-1"),
+            "{:?}",
+            error.detail
+        );
+        publish(1, &[0, 2]);
+        publish(2, &[0, 1, 3]);
+        assert!(wait_for_signer_links(&signers, Duration::ZERO).is_ok());
     }
 
     #[test]

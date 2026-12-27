@@ -400,6 +400,15 @@ topology converges, generates the key among the running signers and has the
 development admins enroll it at material-enrollment epoch 2. Cores load the
 key from their store at every later start.
 
+The gateway check (`run --check`) proves only the gateway's links to the
+signers, while every ceremony round crosses every pair of signers. Each
+running signer node therefore keeps the peers its transport sees in
+`<node>/converged-peers.bin`, and `oic-node ceremony`, `refresh` and
+`repair` wait, within their `--budget`, until every signer sees every other
+one before they open a ceremony and fix its 300-second deadline. With the
+production transport profile on one address, those links can come up
+minutes after the gateway check passes (issue #134).
+
 ## Share refresh and lost-share repair
 
 The same channel runs a share refresh (`CeremonyProcedure::Refresh`: new

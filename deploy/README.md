@@ -25,7 +25,8 @@ that node's secrets (0600, directory 0700). Move each directory to its
 host; nothing outside it is needed. `provision` generates no chain key and
 never holds a share. Once the topology converges, run
 `oic-node ceremony --base <topology>` (with access to each signer's
-`core.sock`): the running signer cores generate the key among themselves
+`core.sock` and `converged-peers.bin`; it waits until every signer sees
+every other signer): the running signer cores generate the key among themselves
 over `mpc.ceremony` (channel 21), each keeping only its own sealed share in
 `<node>/keys/`, and the development admins enroll it (material enrollment
 epoch 2, written to each signer's `roots.bin`). Signer cores load the key at

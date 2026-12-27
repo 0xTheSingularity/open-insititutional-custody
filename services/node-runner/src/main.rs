@@ -498,6 +498,7 @@ fn run(
             ));
             (stop, task)
         });
+        let peers = (role == Role::Signer && !check).then(|| tokio::spawn(publish_converged_peers(transport.stats_reader(), dir.join(files::CONVERGED_PEERS))));
         let (bridge, gateway) = Bridge::new(transport, 0, core_client, authority_handler);
         let bridge = match content {
             Some(store) => bridge.with_content(store)?,
@@ -550,6 +551,11 @@ fn run(
         if let Some(operator) = operator {
             operator.abort();
         }
+        if let Some(task) = peers {
+            task.abort();
+            let _ = task.await;
+            let _ = std::fs::remove_file(dir.join(files::CONVERGED_PEERS));
+        }
         if role == Role::Signer {
             let _ = std::fs::write(dir.join("stop"), []);
         }
@@ -559,6 +565,23 @@ fn run(
         core.finish()?;
     }
     Ok(())
+}
+
+/// Keep `path` (`files::CONVERGED_PEERS`) equal to the peers this signer's
+/// transport currently sees, checked every second and rewritten only when
+/// the set changes. A file left by an earlier run is removed first, so the
+/// key ceremony commands never read a view this run did not publish. A
+/// failed write is retried on the next check.
+async fn publish_converged_peers(stats: oic_node::StatsReader, path: PathBuf) {
+    let _ = std::fs::remove_file(&path);
+    let mut published = None;
+    loop {
+        let peers = stats.stats().converged_peers;
+        if published.as_ref() != Some(&peers) && files::replace_canonical(&path, &peers).is_ok() {
+            published = Some(peers);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Gateway-view convergence: every signer answers a read-only Status probe
