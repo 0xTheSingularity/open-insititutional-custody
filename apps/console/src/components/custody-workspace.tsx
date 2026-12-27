@@ -14,6 +14,7 @@ import {
   RotateCw,
   Search,
 } from "lucide-react";
+import { AddAddress } from "@/components/add-address";
 import { ApprovalKeys } from "@/components/approval-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -813,6 +814,7 @@ export function CustodyWorkspace({
           </Alert>
         ))}
 
+      {pathname === "/destinations" && can(principal, "config.request") && <AddAddress catalog={catalog} />}
       {pathname === "/destinations" && (
         <Card>
           <CardHeader>

@@ -29,6 +29,8 @@
  * Verify: `npm test -- --test-name-pattern "token"` in `apps/console`.
  */
 import type { DatabaseSync } from "node:sqlite";
+import { randomBytes } from "node:crypto";
+import { addressBytes } from "./addresses";
 import { AuthError, audit, authenticate, requireCapability, type Principal } from "./auth";
 import type { Capability } from "./roles";
 import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet, approvedApprovalKey, type ApproverEnrollment } from "./admin-changes";
@@ -63,7 +65,7 @@ type Route = {
   method: "GET" | "POST";
   capability: Capability;
   upstream: string;
-  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill" | "approval-key";
+  kind: "lookup" | "destination" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill" | "approval-key";
   id?: string;
   /** Freeze routes: `global` or the vault id. */
   scope?: string;
@@ -103,6 +105,7 @@ function route(path: string, method: string): Route | null {
   }
   if (method === "POST" && path === "assets/lookup") return { method, capability: "config.request", upstream: "/v1/assets/lookup", kind: "lookup" };
   if (method === "POST" && path === "assets/proposals") return { method, capability: "config.request", upstream: "/v1/assets/proposals", kind: "asset" };
+  if (method === "POST" && path === "destinations/proposals") return { method, capability: "config.request", upstream: "/v1/destinations/proposals", kind: "destination" };
   if (method === "POST" && path === "policies/proposals") return { method, capability: "config.request", upstream: "/v1/policies/proposals", kind: "policy" };
   const key = /^approval-keys\/(chg-[0-9a-f]{12})\/enroll$/.exec(path);
   if (key && method === "POST") return { method, capability: "people.manage", upstream: "/v1/approval-credentials/enrollments", kind: "approval-key", id: key[1] };
@@ -119,7 +122,7 @@ function route(path: string, method: string): Route | null {
 export function isCustodyAdminPath(path: string, method = "GET"): boolean {
   // Reading drills is a plain read through the read bearer (custody-server.ts).
   if (path === "recovery-drills") return method === "POST";
-  return /^(approval-keys\/[^/]+\/enroll|api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
+  return /^(approval-keys\/[^/]+\/enroll|api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|destinations\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
 }
 
 /** A freeze in force as `GET /v1/freezes` lists it; `scope` is `"global"` or `{ vault: { vault_id } }`. */
@@ -191,6 +194,8 @@ function upstreamBody(kind: Route["kind"], value: Record<string, unknown>): Reco
     if (!note) throw new AuthError(422, "Say what the drill tested.");
     return { failure_class: "one_permitted_signer_loss", intent_id, lost_participant: lost, note };
   }
+  if (kind === "destination")
+    return { network_id: text("network_id", 128), address: text("address", 128), display_name: text("display_name", 64), verification_evidence: text("verification_evidence", 300) };
   if (kind === "asset") {
     const asset_id = text("asset_id", 128)!;
     if (!/^[a-z0-9][a-z0-9._-]{0,63}$/.test(asset_id)) throw new AuthError(422, "Use lowercase letters, digits, dots, dashes or underscores for the token id.");
@@ -207,6 +212,10 @@ function upstreamBody(kind: Route["kind"], value: Record<string, unknown>): Reco
 }
 
 function summaryOf(kind: Route["kind"], body: Record<string, unknown>, proposal: Record<string, unknown>): string {
+  if (kind === "destination") {
+    const d = (proposal.change as { destination?: { destination?: Record<string, unknown> } } | undefined)?.destination?.destination ?? body;
+    return `Allow payments to ${d.display_name} at ${d.address_display} on ${d.network_id}`;
+  }
   if (kind === "asset") {
     const change = proposal.change as { asset?: { asset?: { symbol?: string; network_id?: string } } } | undefined;
     const a = change?.asset?.asset;
@@ -287,7 +296,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
       requireCapability(p, r.capability);
       // The credential inventory spans every vault, so it needs all-vault access too.
       if (r.kind !== "read" && r.kind !== "webhooks" && !p.vaults.includes("*")) throw new AuthError(403, "Custody configuration covers every vault; it needs an admin with access to all vaults.");
-      if ((r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request" || r.kind === "credential" || r.kind === "revoke") && custodyVoters(db) < ADMIN_QUORUM)
+      if ((r.kind === "destination" || r.kind === "asset" || r.kind === "policy" || r.kind === "reopen" || r.kind === "draft" || r.kind === "lift-request" || r.kind === "credential" || r.kind === "revoke") && custodyVoters(db) < ADMIN_QUORUM)
         throw new AuthError(409, `This change needs ${ADMIN_QUORUM} active admins to approve it. Invite a second admin first.`);
       if ((r.kind === "sign" || r.kind === "activate") && !custodyQuorumMet(db, r.id!))
         throw new AuthError(409, "The console admin quorum has not approved this proposal yet. Approve it at Team & access → Pending changes.");
@@ -340,13 +349,18 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
       return fail(e instanceof AuthError ? e.status : 400, e instanceof AuthError ? e.message : "The request body could not be read as JSON.");
     }
   }
+  if (r.kind === "destination") {
+    const built = await destinationRecord(body!, config.origin, admin);
+    if (built instanceof Response) return built;
+    body = built;
+  }
   try {
     withDb(env, (db) =>
       audit(
         db,
         principal.username,
         r.kind === "freeze" ? (r.scope === "global" ? "freeze.halt" : "freeze.vault") : `custody.${r.kind}`,
-        r.id ?? r.scope ?? String(body?.asset_id ?? body?.address ?? body?.policy_epoch ?? body?.subscription_id ?? body?.credential_id ?? body?.intent_id ?? ""),
+        r.id ?? r.scope ?? String(body?.destination_id ?? body?.asset_id ?? body?.address ?? body?.policy_epoch ?? body?.subscription_id ?? body?.credential_id ?? body?.intent_id ?? ""),
         r.kind === "freeze" ? `sent to the custody service: ${String(body?.reason)}` : "sent to the custody service",
       ),
     );
@@ -364,7 +378,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
       last = got.value;
     }
     withDb(env, (db) => audit(db, principal.username, "custody.signed", r.id!, `${signers.length} admin signatures`));
-    return Response.json(last, { headers });
+    return (await signersAccept(last, principal, config.origin, admin, env)) ?? Response.json(last, { headers });
   }
 
   if (r.kind === "reopen") {
@@ -377,16 +391,18 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const proposal = (got.value ?? {}) as Record<string, unknown>;
     if (proposal.state !== "pending_approvals")
       return fail(409, "Only a custody proposal still waiting for admin signatures can be opened for approval again.");
-    const change = proposal.change as { approval_credential?: { change: { credential_id: unknown; credential: unknown } }; asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> }; signer_trust?: { config?: { config_epoch?: unknown } } } | undefined;
+    const change = proposal.change as { approval_credential?: { change: { credential_id: unknown; credential: unknown } }; asset?: unknown; destination?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> }; signer_trust?: { config?: { config_epoch?: unknown } } } | undefined;
     // Enrolling an approval key has its own console change (approval-keys.ts);
     // only retiring one, for an offboarded person, is approved here.
     const retired = change?.approval_credential?.change;
-    if (!change?.asset && !change?.policy && !change?.api_credential && !change?.signer_trust && !(retired && !retired.credential))
-      return fail(409, "Only token, policy, API credential, signer trust and approval key retirement proposals are approved in the console.");
+    if (!change?.asset && !change?.destination && !change?.policy && !change?.api_credential && !change?.signer_trust && !(retired && !retired.credential))
+      return fail(409, "Only address, token, policy, API credential, signer trust and approval key retirement proposals are approved in the console.");
     const summary = retired
       ? `Retire approval key ${String(retired.credential_id)}`
       : change.signer_trust
       ? trustSummary(proposal)
+      : change.destination
+      ? summaryOf("destination", {}, proposal)
       : change.asset
       ? summaryOf("asset", {}, proposal)
       : change.api_credential
@@ -422,7 +438,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     if (!(state && typeof state === "object" && "active" in state))
       return fail(502, "The custody service did not report the change in force. Open it under Custody changes to finish and activate again.");
     withDb(env, (db) => audit(db, principal.username, "custody.activated", r.id!, "scheduled change in force"));
-    return Response.json(got.value, { headers });
+    return (await signersAccept(got.value, principal, config.origin, admin, env)) ?? Response.json(got.value, { headers });
   }
 
   if (r.kind === "freeze") {
@@ -456,6 +472,64 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
 
 const adminSigners = (env: Readonly<Record<string, string | undefined>>) =>
   (env.OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS ?? "local-admin-1,local-admin-2").split(",").map((s) => s.trim()).filter(Boolean);
+
+/** The full record for a new address, or the refusal to show. */
+async function destinationRecord(body: Record<string, unknown>, origin: string, admin: string): Promise<Record<string, unknown> | Response> {
+  const got = await upstream(origin, admin, "/local/v1/catalog", "GET").catch(() => null);
+  if (!got || got.status !== 200) return fail(502, "The custody service did not return its networks. Nothing was sent.");
+  const catalog = got.value as { profiles: { network_id: string; adapter_id: string }[]; destinations: { network_id: string; address_display: string; display_name: string }[] };
+  const family = catalog.profiles.find((p) => p.network_id === body.network_id)?.adapter_id;
+  if (family !== "solana" && family !== "evm") return fail(422, "Addresses on this network cannot be added here yet.");
+  const address = addressBytes(family, String(body.address));
+  if (!address) return fail(422, "That is not a valid address on this network. Copy it again from the recipient.");
+  const known = catalog.destinations.find((d) => d.network_id === body.network_id && addressBytes(family, d.address_display) === address);
+  if (known) return fail(409, `This address is already allowed as ${known.display_name}.`);
+  const name = String(body.display_name);
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
+  return {
+    destination_id: `${slug || "address"}-${randomBytes(3).toString("hex")}`,
+    version: 1,
+    network_id: body.network_id,
+    address,
+    address_display: body.address,
+    display_name: name,
+    allowed_assets: [],
+    verification_evidence: body.verification_evidence,
+    activation_epoch: 1,
+    administrative_signatures: [],
+  };
+}
+
+/**
+ * An approved address is payable only once the signers hold it too, which is
+ * a second signed record (`/v1/material-enrollment/proposals`). The console
+ * quorum already approved the address, so sign that record as well. Returns
+ * null for any other change; repeating it after a failure is harmless.
+ */
+async function signersAccept(value: unknown, principal: Principal, origin: string, admin: string, env: Readonly<Record<string, string | undefined>>): Promise<Response | null> {
+  const proposal = value as { state?: unknown; change?: { destination?: { destination?: { destination_id?: unknown } } } } | null;
+  const id = proposal?.change?.destination?.destination?.destination_id;
+  const active = proposal?.state && typeof proposal.state === "object" && "active" in proposal.state;
+  if (typeof id !== "string" || !active) return null;
+  const again = "The address is approved, but the signers have not accepted it yet. Finish it again: repeating this is harmless.";
+  const signers = adminSigners(env);
+  const asked = await upstream(origin, admin, "/v1/material-enrollment/proposals", "POST", { min_signatures: signers.length }).catch(() => null);
+  if (!asked) return fail(502, again);
+  if (asked.status !== 200) return refusal(asked.status, asked.value, again);
+  const path = String((asked.value as { proposal_id?: unknown } | null)?.proposal_id ?? "");
+  if (!PROPOSAL.test(path)) return fail(502, again);
+  let last = asked.value;
+  for (const credential_id of signers) {
+    const signed = await upstream(origin, admin, `/local/v1/configuration-proposals/${path}/approve`, "POST", { credential_id }).catch(() => null);
+    if (!signed) return fail(502, again);
+    if (signed.status !== 200) return refusal(signed.status, signed.value, again);
+    last = signed.value;
+  }
+  const state = (last as { state?: unknown } | null)?.state;
+  if (!(state && typeof state === "object" && "active" in state)) return fail(409, again);
+  withDb(env, (db) => audit(db, principal.username, "custody.destination_payable", id, "the signers accept this address"));
+  return Response.json(value, { headers });
+}
 
 /**
  * `approval-keys/{change_id}/enroll`: once the console quorum approved a

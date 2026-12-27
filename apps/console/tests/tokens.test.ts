@@ -22,7 +22,7 @@ type Seen = { method: string; url: string; auth: string; body: unknown };
 async function world(t: TestContext) {
   const seen: Seen[] = [];
   // What the fake answers to activate; tests swap it to walk the outcomes.
-  const fake = { proposalState: "pending_approvals" as unknown, activate: { status: 403, body: { code: "POLICY_DENIED", detail: "widening change activates at 1900000000" } as unknown } };
+  const fake = { destination: null as unknown, proposalState: "pending_approvals" as unknown, activate: { status: 403, body: { code: "POLICY_DENIED", detail: "widening change activates at 1900000000" } as unknown } };
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -35,6 +35,18 @@ async function world(t: TestContext) {
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", change: { asset: { asset: { symbol: "MEME", network_id: "solana-devnet" } } }, state: "pending_approvals", signatures: [] }));
     if (request.url === "/local/v1/configuration-proposals/cfg-ab12cd34ef56/approve")
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", state: { active: { at: 1, commit_sequence: null } }, signatures: [body] }));
+    if (request.url === "/local/v1/catalog")
+      return response.end(JSON.stringify({ profiles: [{ network_id: "singularity-testnet", adapter_id: "solana" }, { network_id: "bitcoin-signet", adapter_id: "bitcoin" }], destinations: [{ network_id: "singularity-testnet", address_display: "CLExNhNcTnbMnBqmrq7FmA8GStTr6hME2SV6CaxbyW4Y", display_name: "Old wallet" }] }));
+    if (request.url === "/v1/destinations/proposals") {
+      fake.destination = body;
+      return response.end(JSON.stringify({ proposal_id: "cfg-de57de57de57", change: { destination: { destination: body } }, state: "pending_approvals", signatures: [] }));
+    }
+    if (request.url === "/local/v1/configuration-proposals/cfg-de57de57de57/approve")
+      return response.end(JSON.stringify({ proposal_id: "cfg-de57de57de57", change: { destination: { destination: fake.destination } }, state: { active: { at: 1, commit_sequence: null } } }));
+    if (request.url === "/v1/material-enrollment/proposals")
+      return response.end(JSON.stringify({ proposal_id: "cfg-e27011e27011", change: { enrollment: {} }, state: "pending_approvals", signatures: [] }));
+    if (request.url === "/local/v1/configuration-proposals/cfg-e27011e27011/approve")
+      return response.end(JSON.stringify({ proposal_id: "cfg-e27011e27011", state: { active: { at: 1, commit_sequence: null } } }));
     if (request.url === "/v1/assets") return response.end("[]");
     if (request.url === "/v1/configuration-proposals/cfg-ab12cd34ef56" && request.method === "GET")
       return response.end(JSON.stringify({ proposal_id: "cfg-ab12cd34ef56", change: { asset: { asset: { symbol: "MEME", network_id: "solana-devnet" } } }, state: fake.proposalState, signatures: [] }));
@@ -148,6 +160,46 @@ test("adding a token needs an admin quorum: proposers and viewers cannot look on
   fake.activate = { status: 200, body: { ...proposal, state: { active: { at: 2, commit_sequence: 9 } } } };
   assert.equal((await custody("configuration-proposals/cfg-ab12cd34ef56/activate", priya, "POST")).status, 200);
   assert.ok((await logged()).includes("custody.activated"));
+});
+
+test("a new payment address is checked, needs a second admin, and is then accepted by the signers", async (t) => {
+  const { seen, directory, custody, consoleCall } = await world(t);
+  const naman = signIn(directory, ["security_admin"]);
+  const priya = signIn(directory, ["security_admin"]);
+  const lena = signIn(directory, ["treasury_operator"]);
+  const priyaKey = await passkey(consoleCall, priya);
+  const ledger = { network_id: "singularity-testnet", address: "DmSEctu1Q6ejkKrae6tH5rPbPFTwDf8wvuDLk4CJ9my1", display_name: "Treasury Ledger", verification_evidence: "Read on the device" };
+  const propose = (who: string, over = {}) => custody("destinations/proposals", who, "POST", { ...ledger, ...over });
+
+  assert.equal((await propose(lena)).status, 403, "a proposer cannot add an address");
+  assert.equal((await propose(naman, { address: ledger.address.slice(4) })).status, 422, "part of an address");
+  assert.equal((await propose(naman, { verification_evidence: "" })).status, 422);
+  assert.equal((await propose(naman, { network_id: "bitcoin-signet" })).status, 422);
+  assert.equal((await propose(naman, { address: "CLExNhNcTnbMnBqmrq7FmA8GStTr6hME2SV6CaxbyW4Y" })).status, 409, "already allowed");
+  assert.ok(!seen.some((s) => s.url === "/v1/destinations/proposals"), "no refused address reached custody");
+
+  // Whatever else is sent, the record's fields are built here.
+  const proposed = await propose(naman, { version: 9, administrative_signatures: ["x"], destination_id: "beneficiary-solana" });
+  assert.equal(proposed.status, 201, JSON.stringify(proposed.body));
+  const { destination_id, ...record } = seen.at(-1)!.body as Record<string, unknown>;
+  assert.match(String(destination_id), /^treasury-ledger-[0-9a-f]{6}$/);
+  assert.deepEqual(record, {
+    version: 1, network_id: ledger.network_id, address: record.address, address_display: ledger.address, display_name: ledger.display_name,
+    allowed_assets: [], verification_evidence: ledger.verification_evidence, activation_epoch: 1, administrative_signatures: [],
+  });
+  assert.match(String(record.address), /^0x[0-9a-f]{64}$/);
+  const change = proposed.body.change as { change_id: string; summary: string; required: number };
+  assert.deepEqual([change.required, change.summary], [2, `Allow payments to Treasury Ledger at ${ledger.address} on singularity-testnet`]);
+
+  const sign = () => custody("configuration-proposals/cfg-de57de57de57/sign", priya, "POST");
+  assert.equal((await sign()).status, 409, "not before the second admin approves");
+  assert.ok(!seen.some((s) => s.url.endsWith("/approve") || s.url.startsWith("/v1/material-enrollment")));
+  const challenge = await consoleCall(`admin-changes/${change.change_id}/challenge`, priya, "POST", {});
+  await consoleCall(`admin-changes/${change.change_id}/approve`, priya, "POST", { credential: priyaKey.get(challenge.body.challenge as string) });
+  assert.equal((await sign()).status, 200);
+  assert.deepEqual(seen.slice(-5).map((s) => s.url.split("/").slice(-2).join("/")), [
+    "cfg-de57de57de57/approve", "cfg-de57de57de57/approve", "material-enrollment/proposals", "cfg-e27011e27011/approve", "cfg-e27011e27011/approve",
+  ]);
 });
 
 test("adding a token needs two admins: a lone admin can neither propose nor sign a custody change", async (t) => {

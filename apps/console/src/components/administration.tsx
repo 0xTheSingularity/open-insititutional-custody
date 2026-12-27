@@ -551,7 +551,7 @@ function AdminChanges({
       <CardHeader>
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
-          Granting or removing Admin, turning mainnet on, adding a token,
+          Granting or removing Admin, turning mainnet on, allowing an address, adding a token,
           changing a policy, adding an approval key and lifting a freeze take effect only after 2 admins approve,
           each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed

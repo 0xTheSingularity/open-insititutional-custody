@@ -16,8 +16,7 @@ import { openStore } from "./store";
 import { handleConsoleRoute, isConsoleRoute } from "./console-routes";
 import { authenticate, requireCapability, AuthError, type Capability } from "./auth";
 import { parse } from "csv-parse/sync";
-import { keccak_256 } from "@noble/hashes/sha3.js";
-import bs58 from "bs58";
+import { addressBytes } from "./addresses";
 import { consoleRequestAllowed } from "./boundary";
 import { custodyBlockers, custodyEvidence, type Evidence } from "./custody-readiness";
 import type { Setup, Snapshot, Preview } from "./contracts";
@@ -113,26 +112,8 @@ function validLabel(value: string) {
 }
 
 function publicAddress(network: string, address: string): boolean {
-  if (network.startsWith("ethereum-")) {
-    if (!/^0x[0-9a-fA-F]{40}$/.test(address)) return false;
-    const hex = address.slice(2);
-    if (hex === hex.toLowerCase() || hex === hex.toUpperCase()) return true;
-    const hash = Buffer.from(
-      keccak_256(new TextEncoder().encode(hex.toLowerCase())),
-    ).toString("hex");
-    return [...hex].every(
-      (char, i) =>
-        !/[a-f]/i.test(char) ||
-        (char === char.toUpperCase()) === Number.parseInt(hash[i], 16) >= 8,
-    );
-  }
-  if (network.startsWith("solana-")) {
-    try {
-      return address.length <= 44 && bs58.decode(address).length === 32;
-    } catch {
-      return false;
-    }
-  }
+  if (network.startsWith("ethereum-")) return addressBytes("evm", address) !== null;
+  if (network.startsWith("solana-")) return addressBytes("solana", address) !== null;
   return false;
 }
 

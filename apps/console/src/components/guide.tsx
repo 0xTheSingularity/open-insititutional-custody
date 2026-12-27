@@ -67,9 +67,8 @@ const problems: [string, ReactNode][] = [
   [
     "The recipient is not in the list",
     <>
-      The wallet only sends to addresses in <To href="/destinations" />. Adding one is a separate
-      change that Admins must approve, and this console cannot start it yet. Ask whoever runs the
-      install.
+      The wallet only sends to addresses in <To href="/destinations" />. An Admin
+      adds it there, and a second Admin approves it under Pending changes.
     </>,
   ],
   [
