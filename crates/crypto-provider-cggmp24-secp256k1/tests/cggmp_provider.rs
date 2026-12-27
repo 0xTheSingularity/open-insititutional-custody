@@ -355,6 +355,71 @@ fn at_most_max_live_sessions_hold_a_protocol_thread() {
 }
 
 #[test]
+fn terminal_sessions_are_bounded() {
+    let ps = loaded();
+    let alice = &ps[0];
+    let pair = |session: &str| {
+        let ledgers = [InMemoryLedger::new(), InMemoryLedger::new()];
+        let d = digest(session);
+        let run = run_session(&[&ps[0], &ps[1]], &[&ledgers[0], &ledgers[1]], session, &[payload(d), payload(d)]);
+        assert_eq!(run.shares.len(), 2);
+        (ledgers, d, run.shares.into_iter().collect::<Vec<_>>())
+    };
+    // An aggregated session (no thread left) and a released one that can
+    // still aggregate, both older than the flood.
+    let (spent_ledgers, _, spent_shares) = pair("spent");
+    alice.aggregate(&sid("spent"), &spent_shares).unwrap();
+    let spent_record = alice.session_record_id(&sid("spent")).unwrap();
+    let replayed = alice.session_transcript(&sid("spent")).unwrap().into_iter().find(|m| m.from != *alice.participant()).expect("a peer round message");
+    let (_, released_digest, released_shares) = pair("released");
+
+    let ledger = InMemoryLedger::new();
+    let set = [pid("alice"), pid("bob")];
+    alice.start_signing_session(&sid("open"), &key(), &payload(digest("open")), &set, &ledger, Epoch(1)).unwrap();
+    let flood = |i: usize| {
+        let id = sid(&format!("failed-{i}"));
+        alice.start_signing_session(&id, &key(), &payload(digest("failed")), &set, &ledger, Epoch(1)).unwrap();
+        alice.abort_session(&id, "attempt failed").unwrap();
+    };
+    for i in 0..MAX_TERMINAL_SESSIONS {
+        flood(i);
+    }
+    // MAX_TERMINAL_SESSIONS + 1 sessions without a thread: nothing is dropped until the next start.
+    assert_eq!(alice.session_record_id(&sid("spent")).unwrap(), spent_record);
+    flood(MAX_TERMINAL_SESSIONS);
+    assert_eq!(alice.session_record_id(&sid("spent")).unwrap_err().code, ErrorCode::NotFound);
+    for i in MAX_TERMINAL_SESSIONS + 1..MAX_TERMINAL_SESSIONS + 10 {
+        flood(i);
+    }
+    for i in 0..MAX_TERMINAL_SESSIONS + 10 {
+        assert_eq!(alice.session_record_id(&sid(&format!("failed-{i}"))).is_ok(), i >= 9, "failed-{i}");
+    }
+
+    // The evicted session yields no share and its record stays consumed.
+    assert_eq!(alice.advance_protocol(&sid("spent"), &replayed, &spent_ledgers[0]).unwrap_err().code, ErrorCode::NotFound);
+    assert!(spent_ledgers[0].get(&spent_record).unwrap().unwrap().consumed);
+    assert_eq!(alice.aggregate(&sid("spent"), &spent_shares).unwrap_err().code, ErrorCode::NotFound);
+
+    // The released session kept its thread and still aggregates.
+    verify_k256(&fixture().descriptor.public_key, &released_digest, &alice.aggregate(&sid("released"), &released_shares).unwrap());
+
+    // The running session is never reclaimed: it still refuses only the undecodable payload.
+    let probe = PeerMessage {
+        session_id: sid("open"),
+        key_id: key(),
+        key_epoch: Epoch(1),
+        from: pid("bob"),
+        from_generation: Epoch(1),
+        to: None,
+        round: wire::ROUND_1A,
+        sequence: 1,
+        protocol_version: PROTOCOL_VERSION.into(),
+        payload: Bytes(b"{}".to_vec()),
+    };
+    assert_eq!(alice.advance_protocol(&sid("open"), &probe, &ledger).unwrap_err().code, ErrorCode::InvalidRequest);
+}
+
+#[test]
 fn bitcoin_sha256d_key_signs_and_stays_separate() {
     assert_eq!(
         Cggmp24Secp256k1Provider::for_scheme(SchemeId::Ed25519Pure, pid("alice"), [1; 32], Box::new(StdRng::seed_from_u64(1))).err().map(|e| e.code),

@@ -3609,6 +3609,7 @@ impl FrostProvider {
         let attestation = ed25519_dalek::Signer::sign(&identity, &statement).to_bytes().to_vec();
         let body = canonical_bytes(&UserRound1 { commitments: Bytes(c), attestation: Bytes(attestation) })?;
         let ids = adhoc.ids.clone();
+        crate::reclaim_terminal_sessions(&mut sessions);
         sessions.insert(
             session_id.clone(),
             crate::Session {
@@ -3625,6 +3626,7 @@ impl FrostProvider {
                 signing_package: None,
                 state: SessionState::AwaitingPackage,
                 user: Some(UserSessionCtx { adhoc, party: user.clone(), user_point: view.user_point.clone(), address_key: view.address_public_key(), identities }),
+                started: crate::next_session_start(),
             },
         );
         Ok(ProtocolStep::Send(vec![PeerMessage {

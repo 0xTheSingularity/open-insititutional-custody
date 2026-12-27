@@ -101,7 +101,9 @@
 //!   share is released so this instance can aggregate. At most
 //!   [`MAX_LIVE_SESSIONS`] sessions hold a thread: starting one more aborts
 //!   the oldest still running, or drops the oldest released session's
-//!   thread, after which that session can no longer aggregate here.
+//!   thread, after which that session can no longer aggregate here. Ended
+//!   sessions without a thread are kept up to [`MAX_TERMINAL_SESSIONS`],
+//!   oldest dropped first.
 //!
 //! ## Wire contract
 //!
@@ -192,6 +194,17 @@ pub fn signature_len(scheme: SchemeId) -> usize {
 
 /// Signing sessions that may hold a protocol thread at once (see the crate docs).
 pub const MAX_LIVE_SESSIONS: usize = 64;
+
+/// Ended signing sessions without a protocol thread (aborted, aggregated, or
+/// released and then evicted from its thread) an instance keeps; with the
+/// [`MAX_LIVE_SESSIONS`] that hold a thread, this bounds the session map.
+/// Starting a session past it drops the oldest of them (by start order):
+/// `session_transcript` and `session_record_id` then answer `NotFound`, and
+/// a replayed message for the session gets `NotFound` and no share. Its
+/// one-time record stays consumed in the ledger. A session that can still
+/// aggregate holds a thread and is never dropped. Test:
+/// `terminal_sessions_are_bounded`.
+pub const MAX_TERMINAL_SESSIONS: usize = 256;
 
 fn not_found(detail: impl Into<String>) -> OicError {
     OicError::new(ErrorCode::NotFound, detail)
@@ -305,6 +318,8 @@ struct Session {
     protocol_version: &'static str,
     /// Set in a validator's user-party session (see [`user_share`]).
     user: Option<user_share::UserSessionCtx>,
+    /// Start order, set by [`launch`]; orders eviction of terminal sessions.
+    started: u64,
 }
 
 impl Session {
@@ -341,6 +356,7 @@ impl Session {
             transcript: Vec::new(),
             protocol_version: PROTOCOL_VERSION,
             user: None,
+            started: 0,
         }
     }
 
@@ -609,6 +625,27 @@ fn admit_live(live: &Mutex<VecDeque<SigningSessionId>>, sessions: &mut BTreeMap<
     }
 }
 
+/// Start order of signing sessions, oldest first.
+static SESSION_STARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drop the oldest sessions without a protocol thread beyond
+/// [`MAX_TERMINAL_SESSIONS`]. A running session always holds its thread
+/// (losing it aborts the session), so only ended sessions are dropped.
+fn reclaim_terminal_sessions(sessions: &mut BTreeMap<SigningSessionId, Session>) {
+    if sessions.len() <= MAX_TERMINAL_SESSIONS {
+        return;
+    }
+    let mut terminal: Vec<(u64, &SigningSessionId)> = sessions.iter().filter(|(_, s)| s.worker.is_none()).map(|(id, s)| (s.started, id)).collect();
+    let Some(excess) = terminal.len().checked_sub(MAX_TERMINAL_SESSIONS).filter(|n| *n > 0) else {
+        return;
+    };
+    terminal.sort_unstable();
+    let evict: Vec<SigningSessionId> = terminal[..excess].iter().map(|(_, id)| (*id).clone()).collect();
+    for id in evict {
+        sessions.remove(&id);
+    }
+}
+
 /// Spawn `s`'s signing thread (party `i`, `indexes` into `share`), run it
 /// to its first messages, store the session and admit its thread.
 #[allow(clippy::too_many_arguments)]
@@ -629,6 +666,8 @@ fn launch(
     let first = worker.start();
     s.worker = Some(worker);
     let step = s.step(me, session_id, first);
+    s.started = SESSION_STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    reclaim_terminal_sessions(sessions);
     sessions.insert(session_id.clone(), s);
     admit_live(live, sessions, session_id);
     step
