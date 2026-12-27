@@ -5,12 +5,16 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
+  ArrowRight,
+  ArrowDown,
   ArrowUpRight,
+  ChevronDown,
   Download,
   LockKeyhole,
   RotateCw,
   Search,
 } from "lucide-react";
+import { ApprovalKeys } from "@/components/approval-keys";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
@@ -22,15 +26,6 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import {
-  Table,
-  TableBody,
-  TableCaption,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -44,12 +39,22 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Amount } from "@/components/amount";
 import { LocalTransferComposer } from "@/components/local-transfer-composer";
+import { TokenIcon } from "@/components/network-mark";
+import { Portfolio } from "@/components/portfolio";
+import { TransferSteps } from "@/components/transfer-steps";
+import {
+  ApprovalQueue,
+  approveHref,
+  TransferLedger,
+  isFinished,
+} from "@/components/transfer-ledger";
+import { transferProgress } from "@/lib/journey";
 import { ExternalLink, WalletHoldings } from "@/components/wallet-holdings";
 import { FundingView, NetworksView } from "@/components/funding-networks";
 import { TokensView } from "@/components/tokens";
 import { VaultPolicy } from "@/components/vault-policy";
 import { displayTxId, explorerTxUrl, publicNetworks } from "@/lib/networks";
-import { custodyRequest } from "@/lib/custody-client";
+import { custodyRequest, wasRefused } from "@/lib/custody-client";
 import {
   awaitingDispatch,
   cancelledUnsigned,
@@ -71,7 +76,9 @@ import {
   liveApprovals,
   matchesQuery,
   needsApproval,
+  payableUntil,
   requiredApprovals,
+  sendsItself,
 } from "@/lib/custody-model";
 import { can, consoleApi, type Principal } from "@/lib/console-client";
 import { readExport, type OperationsExport } from "@/lib/operations-model";
@@ -161,7 +168,7 @@ export function CustodyWorkspace({
   refreshKey,
   onConnection,
 }: {
-  /** Where "Open in approver client" points; see `approverOrigin` in lib/server.ts. */
+  /** Where "Approve" points; see `approverOrigin` in lib/server.ts. */
   approverOrigin: string;
   principal: Principal | null;
   pathname: string;
@@ -178,9 +185,9 @@ export function CustodyWorkspace({
   const [message, setMessage] = useState("");
   // The last action's failure. Unlike a load error it does not pause
   // actions: the state is re-read right away and the buttons follow it.
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<{ reason: string; refused: boolean } | null>(null);
   const [query, setQuery] = useState("");
-  useEffect(() => setFailure(""), [pathname]);
+  useEffect(() => setFailure(null), [pathname]);
   const flight = useRef(false);
   const reload = useCallback(async () => {
     if (flight.current) return;
@@ -300,6 +307,35 @@ export function CustodyWorkspace({
   useEffect(() => {
     void reload();
   }, [reload, refreshKey]);
+  // The open transfer follows its approvals and the network by itself. Only
+  // that record is read again; a failed read keeps what is shown.
+  const openId = pathname.startsWith("/transfers/") ? pathname.split("/")[2] : "";
+  const opened = data?.records.find((r) => r.intent.intent_id === openId);
+  const following = Boolean(data && opened && !blocked && !isFinished(opened, data.operations));
+  useEffect(() => {
+    if (!following) return;
+    const timer = setInterval(async () => {
+      if (flight.current || document.hidden) return;
+      try {
+        const record = readIntentRecord(await custodyRequest(`intents/${encodeURIComponent(openId)}`));
+        const operation = readOperation(
+          await custodyRequest(`operations/${encodeURIComponent(record.built.candidate.operation_family_id)}`),
+        );
+        if (record.intent.intent_id !== openId || flight.current) return;
+        setData((d) =>
+          d && {
+            ...d,
+            records: d.records.map((r) => (r.intent.intent_id === openId ? record : r)),
+            operations: { ...d.operations, [openId]: operation },
+            readAt: new Date().toISOString(),
+          },
+        );
+      } catch {
+        // The next pass tries again; Reload reports a lasting problem.
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [following, openId]);
 
   async function act(
     record: CustodyIntentRecord,
@@ -309,7 +345,7 @@ export function CustodyWorkspace({
     flight.current = true;
     setBusy(true);
     setError("");
-    setFailure("");
+    setFailure(null);
     setMessage("");
     try {
       const path =
@@ -335,7 +371,7 @@ export function CustodyWorkspace({
           : "Outcome unknown. Inspect existing records before acting.";
       flight.current = false;
       await reload();
-      setFailure(reason);
+      setFailure({ reason, refused: wasRefused(e) });
     } finally {
       flight.current = false;
       setBusy(false);
@@ -385,22 +421,19 @@ export function CustodyWorkspace({
   const id = pathname.split("/")[2];
   const record = records.find((item) => item.intent.intent_id === id);
   const detail = pathname.startsWith("/transfers/") && id !== "new";
-  const attention = records.filter(
-    (item) =>
-      !cancelledUnsigned(item) &&
-      ![
-        "FINALIZED_SUCCESS",
-        "FINALIZED_FAILURE",
-        "ABORTED_BEFORE_ISSUANCE",
-      ].includes(operations[item.intent.intent_id].lifecycle),
+  const attention = records.filter((item) => !isFinished(item, operations));
+  const queue = records.filter((item) =>
+    needsApproval(item, operations[item.intent.intent_id].lifecycle),
   );
+  const unapproved = queue.filter(
+    (item) => liveApprovals(item, nowSeconds) < (requiredApprovals(item) ?? 0),
+  ).length;
   const isOverview = pathname === "/overview";
   const policyVault = /^\/vaults\/[^/]+\/policy$/.test(pathname)
     ? id
     : undefined;
   const isVaults = pathname.startsWith("/vaults") && !policyVault;
   const knownVault = catalog.vaults.some((v) => v.vault_id === id);
-  const isTransfers = pathname === "/transfers" || pathname === "/approvals";
   const mayPropose = can(principal, "transfer.propose");
   const panel: PanelData = {
     catalog,
@@ -413,11 +446,67 @@ export function CustodyWorkspace({
     principal,
   };
 
+  const evidence = (
+    <div className="space-y-6">
+      <p className="text-sm text-muted-foreground">
+        Chain balance against journal balance, per network. Checkpoint
+        signatures are not verified in the browser.
+      </p>
+      <div className="grid gap-4 lg:grid-cols-2">
+        {status.checkpoints.map((checkpoint) => {
+          const body = checkpoint.body;
+          const view = checkpointView(body, nowSeconds, data.freshness);
+          return (
+            <div className="min-w-0 space-y-1.5" key={body.checkpoint_id}>
+              <p className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
+                <span className="font-medium">
+                  {publicNetworks[body.network_id ?? ""]?.name ??
+                    body.chain_profile_id}
+                </span>
+                <span className={toneText[view.tone]}>{view.label}</span>
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Taken {view.ageSeconds}s before this read · checkpoint{" "}
+                {body.checkpoint_id} · journal sequence{" "}
+                {body.journal_sequence} · {body.state.commitment} height{" "}
+                {body.state.height}
+              </p>
+              <code className="block text-xs break-all">
+                {body.state.hash}
+              </code>
+            </div>
+          );
+        })}
+      </div>
+      <div className="flex flex-wrap gap-3">
+        <DownloadLink
+          path="export"
+          filename="oic-local-custody-export.json"
+        >
+          Download custody export
+        </DownloadLink>
+        <DownloadLink
+          path="events?after=0&limit=1000"
+          filename="oic-local-first-1000-events.json"
+        >
+          Download first 1,000 events
+        </DownloadLink>
+      </div>
+      <p className="text-xs leading-relaxed text-muted-foreground">
+        The export is the operational journal and authority checkpoint,
+        not a full backup. Verify event signatures with pinned keys
+        outside the browser.
+      </p>
+    </div>
+  );
+  const settledViews = status.checkpoints.map((c) => checkpointView(c.body, nowSeconds, data.freshness));
+  const matching = settledViews.filter((v) => v.tone === "success").length;
+
   return (
-    <div className="space-y-6" aria-busy={busy}>
-      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
+    <div className="flex flex-col gap-10" aria-busy={busy}>
+      <p className="order-last flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <span className="flex items-center gap-2 text-foreground">
-          <span className="size-2 rounded-full bg-success" aria-hidden="true" />
+          <span className="size-2 bg-success" aria-hidden="true" />
           Connected
         </span>
         <span>
@@ -438,8 +527,12 @@ export function CustodyWorkspace({
       )}
       {failure && (
         <Alert variant="destructive">
-          <AlertTitle>That request failed. Records were read again.</AlertTitle>
-          <AlertDescription>{failure}</AlertDescription>
+          <AlertTitle>
+            {failure.refused
+              ? "The wallet refused that request"
+              : "Outcome unknown. Check this transfer's record before you act again."}
+          </AlertTitle>
+          <AlertDescription>{failure.reason}</AlertDescription>
         </Alert>
       )}
       {message && (
@@ -458,11 +551,21 @@ export function CustodyWorkspace({
       {pathname === "/transfers/new" && !mayPropose && (
         <Alert>
           <LockKeyhole aria-hidden="true" />
-          <AlertTitle>
-            Proposing transfers needs the treasury operator role
-          </AlertTitle>
-          <AlertDescription>
-            Ask a security administrator to add the role to your account.
+          <AlertTitle>Only a Proposer can start a transfer</AlertTitle>
+          <AlertDescription className="space-y-4">
+            <p>
+              {can(principal, "people.manage")
+                ? "Your account is an Admin. Admins run the wallet but cannot send from it, and cannot change their own roles. Invite someone as a Proposer, or use a separate Proposer login."
+                : "Your account cannot propose. Ask an Admin to give you the Proposer role."}
+            </p>
+            <div className="flex flex-wrap gap-3">
+              <Button asChild className="no-underline!">
+                <Link href="/team">Open Team &amp; access</Link>
+              </Button>
+              <Button asChild variant="outline" className="no-underline!">
+                <Link href="/guide#roles">See what each role does</Link>
+              </Button>
+            </div>
           </AlertDescription>
         </Alert>
       )}
@@ -532,227 +635,164 @@ export function CustodyWorkspace({
           </CardContent>
         </Card>
       )}
-      {(isOverview || (isVaults && (!id || knownVault))) && (
+      {isOverview && (
+        <Portfolio
+          panel={panel}
+          status={status}
+          open={attention}
+          waiting={unapproved}
+          evidence={
+            <details className="group mt-10 border">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-5 [&::-webkit-details-marker]:hidden">
+                <span>
+                  <span className="block font-medium">Reconciliation and audit evidence</span>
+                  <span
+                    className={
+                      matching === settledViews.length && matching > 0
+                        ? "text-sm text-success"
+                        : "text-sm text-warning"
+                    }
+                  >
+                    {settledViews.length
+                      ? `Balances match the chain on ${matching} of ${settledViews.length} networks`
+                      : "No checkpoint yet"}
+                  </span>
+                </span>
+                <ChevronDown
+                  aria-hidden="true"
+                  className="size-5 text-muted-foreground transition-transform group-open:rotate-180"
+                />
+              </summary>
+              <div className="p-5 pt-0">{evidence}</div>
+            </details>
+          }
+        />
+      )}
+      {isVaults && (!id || knownVault) && (
         <>
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="font-heading text-2xl">
-                {isVaults ? "Enrolled vault wallets" : "Reconciled holdings"}
-              </h2>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              {isVaults && id && (
-                <Button asChild variant="outline">
-                  <Link href={`/vaults/${encodeURIComponent(id)}/policy`}>
-                    Vault policy
-                  </Link>
-                </Button>
-              )}
-              {mayPropose && (
-                <Button asChild>
-                  <Link href="/transfers/new">
-                    New local transfer
-                    <ArrowUpRight aria-hidden="true" />
-                  </Link>
-                </Button>
-              )}
-            </div>
+          <div className="flex flex-wrap gap-3">
+            {mayPropose && (
+              <Button asChild>
+                <Link href="/transfers/new">
+                  New transfer
+                  <ArrowRight aria-hidden="true" />
+                </Link>
+              </Button>
+            )}
+            {id && (
+              <Button asChild variant="outline">
+                <Link href={`/vaults/${encodeURIComponent(id)}/policy`}>
+                  Vault policy
+                </Link>
+              </Button>
+            )}
           </div>
           <WalletHoldings
             panel={panel}
             status={status}
-            wallets={catalog.wallets.filter(
-              (w) => !isVaults || !id || w.vault_id === id,
-            )}
+            wallets={catalog.wallets.filter((w) => !id || w.vault_id === id)}
           />
-          {isVaults && <ReceivePanel data={panel} vault={id} />}
-          {isOverview && (
-            <Card>
-              <CardHeader>
-                <CardTitle>
-                  <h2>Needs attention</h2>
-                </CardTitle>
-                <CardDescription>
-                  {attention.length === 1
-                    ? "1 transfer is not finished."
-                    : `${attention.length} transfers are not finished.`}{" "}
-                  Never replace a payment whose outcome is uncertain.
-                </CardDescription>
-              </CardHeader>
-              <CardContent>
-                <div className="divide-y">
-                  {attention.length ? (
-                    attention.map((item) => (
-                      <Link
-                        key={item.intent.intent_id}
-                        href={`/transfers/${encodeURIComponent(item.intent.intent_id)}`}
-                        className="flex flex-wrap items-center justify-between gap-3 py-4"
-                      >
-                        <span className="min-w-0 break-all">
-                          {item.intent.external_reference}
-                        </span>
-                        <StateBadge
-                          state={operations[item.intent.intent_id].lifecycle}
-                        />
-                      </Link>
-                    ))
-                  ) : (
-                    <p className="text-sm text-muted-foreground">
-                      No pending operations in the current records.
-                    </p>
-                  )}
-                </div>
-              </CardContent>
-            </Card>
-          )}
-          <Card>
-            <CardHeader>
-              <CardTitle>
-                <h2>Development boundaries</h2>
-              </CardTitle>
-            </CardHeader>
-            <CardContent>
-              <dl className="space-y-3 text-sm">
-                {Object.entries(catalog.backend_limits).map(([key, value]) => (
-                  <div key={key}>
-                    <dt className="font-medium capitalize">{key}</dt>
-                    <dd className="mt-1 text-muted-foreground">{value}</dd>
-                  </div>
-                ))}
-              </dl>
-            </CardContent>
-          </Card>
+          <ReceivePanel data={panel} vault={id} />
         </>
       )}
 
-      {isTransfers && (
-        <>
-          {pathname === "/approvals" && (
-            <Alert>
-              <LockKeyhole aria-hidden="true" />
-              <AlertTitle>
-                Approval happens in the independent verifier
-              </AlertTitle>
-              <AlertDescription>
-                Open a transfer and download its approval package. Review with
-                your separately trusted oic-approve client and submit its signed
-                grant using the separate approval capability. No approval key,
-                grant upload or approval vote is accepted here.
-              </AlertDescription>
-            </Alert>
+      {pathname === "/transfers" && (
+        <div>
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="relative w-full max-w-md">
+              <Search
+                aria-hidden="true"
+                className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                aria-label="Search transfers by reference, intent, vault, destination, asset, or transaction"
+                placeholder="Search reference, intent, vault, destination, tx"
+                className="pl-10"
+                value={query}
+                maxLength={160}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </div>
+            {mayPropose && (
+              <Button asChild>
+                <Link href="/transfers/new">
+                  New transfer
+                  <ArrowRight aria-hidden="true" />
+                </Link>
+              </Button>
+            )}
+          </div>
+          <div className="mt-6">
+            <TransferLedger
+              records={records.filter((item) => matchesQuery(item, query))}
+              operations={operations}
+              now={nowSeconds}
+            />
+          </div>
+          {!records.length && (
+            <p className="py-6 text-base">
+              No transfers yet.{" "}
+              {mayPropose
+                ? "Choose New transfer to start one."
+                : "A Proposer starts one, and it appears here."}
+            </p>
           )}
-          <Card>
-            <CardHeader className="flex flex-wrap items-start justify-between gap-4">
-              <div>
-                <CardTitle>
-                  <h2>
-                    {pathname === "/approvals"
-                      ? "Independent approval queue"
-                      : "Persisted local transfers"}
-                  </h2>
-                </CardTitle>
-                <CardDescription className="mt-2">
-                  One immutable intent per request. Submission, finality and
-                  reconciliation remain separate.
-                </CardDescription>
-              </div>
-              {mayPropose && (
-                <Button asChild variant="outline">
-                  <Link href="/transfers/new">New local transfer</Link>
-                </Button>
-              )}
-            </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="flex max-w-md items-center gap-2">
-                <Search
-                  aria-hidden="true"
-                  className="size-4 text-muted-foreground"
-                />
-                <Input
-                  aria-label="Search transfers by reference, intent, vault, destination, asset, or transaction"
-                  placeholder="Search reference, intent, vault, destination, tx"
-                  value={query}
-                  maxLength={160}
-                  onChange={(event) => setQuery(event.target.value)}
-                />
-              </div>
-              <Table aria-label="Persisted local transfers">
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Reference / intent</TableHead>
-                    <TableHead>Amount</TableHead>
-                    <TableHead>Recorded grants</TableHead>
-                    <TableHead>Chain lifecycle</TableHead>
-                    <TableHead>Dispatch</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {records
-                    .filter((item) => matchesQuery(item, query))
-                    .filter(
-                      (item) =>
-                        pathname !== "/approvals" ||
-                        needsApproval(
-                          item,
-                          operations[item.intent.intent_id].lifecycle,
-                        ),
-                    )
-                    .map((item) => (
-                      <TableRow key={item.intent.intent_id}>
-                        <TableCell className="min-w-52">
-                          <Link
-                            className="font-medium underline underline-offset-4"
-                            href={`/transfers/${encodeURIComponent(item.intent.intent_id)}`}
-                          >
-                            {item.intent.external_reference}
-                          </Link>
-                          <p className="mt-1 max-w-72 font-mono text-xs break-all text-muted-foreground">
-                            {item.intent.intent_id}
-                          </p>
-                        </TableCell>
-                        <TableCell className="min-w-40">
-                          <Amount
-                            units={
-                              item.intent.operation.asset_transfer
-                                .amount_base_units
-                            }
-                            asset={item.built.package.asset}
-                          />
-                        </TableCell>
-                        <TableCell>
-                          {liveApprovals(item, nowSeconds)} unexpired of{" "}
-                          {requiredApprovals(item) ?? "no matching rule"} · not
-                          a quorum assertion
-                        </TableCell>
-                        <TableCell>
-                          <StateBadge
-                            state={operations[item.intent.intent_id].lifecycle}
-                          />
-                        </TableCell>
-                        <TableCell>{item.dispatch}</TableCell>
-                      </TableRow>
-                    ))}
-                </TableBody>
-                <TableCaption>
-                  Records are backend observations. Recorded grants can be
-                  expired or inapplicable; the backend re-evaluates
-                  authorization on submit.
-                </TableCaption>
-              </Table>
-              {!records.length && (
-                <p className="py-4 text-sm text-muted-foreground">
-                  No transfers have been created in this installation.
-                </p>
-              )}
-            </CardContent>
-          </Card>
-        </>
+        </div>
+      )}
+
+      {pathname === "/approvals" && (
+        <div className="grid gap-10 lg:grid-cols-[minmax(0,1fr)_20rem] lg:gap-16">
+          <div className="min-w-0 space-y-6">
+            {principal && <ApprovalKeys principal={principal} prompt />}
+            <div className="relative">
+              <Search
+                aria-hidden="true"
+                className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                aria-label="Search transfers by reference, intent, vault, destination, asset, or transaction"
+                placeholder="Search reference, intent, vault, destination, tx"
+                className="pl-10"
+                value={query}
+                maxLength={160}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </div>
+            {queue.length ? (
+              <ApprovalQueue
+                records={queue.filter((item) => matchesQuery(item, query))}
+                operations={operations}
+                now={nowSeconds}
+                approverOrigin={approverOrigin}
+                person={principal?.user_id ?? ""}
+              />
+            ) : (
+              <p className="bg-muted px-5 py-12 text-center text-lg">Nothing is waiting for approval.</p>
+            )}
+          </div>
+          <aside className="h-fit space-y-4 bg-deep p-6 text-sm leading-relaxed lg:sticky lg:top-24">
+            <h2 className="text-xl font-medium tracking-tight">Approving happens on a separate page</h2>
+            <p>
+              Approve takes you there. Check the amount and
+              recipient, then confirm with your approval key.
+            </p>
+            <p>
+              This console cannot approve anything itself: a stolen session
+              here moves no money. You can also download the approval package
+              and use oic-approve.
+            </p>
+            <Link className="inline-block underline underline-offset-4" href="/guide#approve">
+              How to approve a transfer
+            </Link>
+          </aside>
+        </div>
       )}
 
       {detail &&
         (record ? (
           <TransferDetail
             approverOrigin={approverOrigin}
+            person={principal?.user_id ?? ""}
             panel={panel}
             mayPropose={mayPropose}
             mayRefresh={can(principal, "operation.refresh")}
@@ -777,11 +817,11 @@ export function CustodyWorkspace({
         <Card>
           <CardHeader>
             <CardTitle>
-              <h2>Enrolled local destinations</h2>
+              <h2>Allowed destinations</h2>
             </CardTitle>
             <CardDescription>
-              Backend registry data. Approval independently verifies the
-              version, address and administrative signatures.
+              Transfers can only go to these addresses. The approver page checks
+              the version, address and Admin signatures again.
             </CardDescription>
           </CardHeader>
           <CardContent className="divide-y">
@@ -831,95 +871,41 @@ export function CustodyWorkspace({
         <SearchResults data={panel} query={searchParams.get("q") ?? ""} />
       )}
       {pathname === "/activity" && <ActivityPanel data={panel} />}
-      {(pathname === "/activity" || isOverview) && (
+      {pathname === "/activity" && (
         <Card>
           <CardHeader>
             <CardTitle>
               <h2>Reconciliation and audit evidence</h2>
             </CardTitle>
-            <CardDescription>
-              Chain balance against journal balance, per network. Checkpoint
-              signatures are not verified in the browser.
-            </CardDescription>
           </CardHeader>
-          <CardContent className="space-y-6">
-            <div className="grid gap-4 lg:grid-cols-2">
-              {status.checkpoints.map((checkpoint) => {
-                const body = checkpoint.body;
-                const view = checkpointView(body, nowSeconds, data.freshness);
-                return (
-                  <div className="min-w-0 space-y-1.5" key={body.checkpoint_id}>
-                    <p className="flex flex-wrap items-baseline justify-between gap-x-3 text-sm">
-                      <span className="font-medium">
-                        {publicNetworks[body.network_id ?? ""]?.name ??
-                          body.chain_profile_id}
-                      </span>
-                      <span className={toneText[view.tone]}>{view.label}</span>
-                    </p>
-                    <p className="text-xs text-muted-foreground">
-                      Taken {view.ageSeconds}s before this read · checkpoint{" "}
-                      {body.checkpoint_id} · journal sequence{" "}
-                      {body.journal_sequence} · {body.state.commitment} height{" "}
-                      {body.state.height}
-                    </p>
-                    <code className="block text-xs break-all">
-                      {body.state.hash}
-                    </code>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="flex flex-wrap gap-3">
-              <DownloadLink
-                path="export"
-                filename="oic-local-custody-export.json"
-              >
-                Download custody export
-              </DownloadLink>
-              <DownloadLink
-                path="events?after=0&limit=1000"
-                filename="oic-local-first-1000-events.json"
-              >
-                Download first 1,000 events
-              </DownloadLink>
-            </div>
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              The export is the operational journal and authority checkpoint,
-              not a full backup. Verify event signatures with pinned keys
-              outside the browser.
-            </p>
-          </CardContent>
+          <CardContent>{evidence}</CardContent>
         </Card>
       )}
     </div>
   );
 }
 
-/**
- * Time left to approve and submit before the candidate's chain evidence is
- * older than the policy allows. After that the signers refuse it and a new
- * candidate is needed.
- */
-function EvidenceWindow({ deadline, seconds }: { deadline: number; seconds: number }) {
+/** Time left to approve an unsent transfer before the wallet refuses it. */
+function PayableWindow({ until }: { until: number }) {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   useEffect(() => {
     const timer = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(timer);
   }, []);
-  const left = deadline - now;
+  const left = until - now;
+  const pad = (n: number) => String(n).padStart(2, "0");
   return (
     <p className={left > 0 ? "text-sm" : "text-sm text-warning"} role="timer" aria-live="off">
       {left > 0 ? (
         <>
           <span className="font-mono tabular-nums">
-            {Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+            {left >= 3600 && `${Math.floor(left / 3600)}:`}
+            {pad(Math.floor((left % 3600) / 60))}:{pad(left % 60)}
           </span>{" "}
-          <span className="text-muted-foreground">
-            left to approve and submit, counted from when this transfer was proposed. Policy accepts chain evidence up to {seconds}s old.
-          </span>
+          <span className="text-muted-foreground">left to approve this transfer.</span>
         </>
       ) : (
-        "The evidence window has passed. The signers may refuse this candidate; if submitting fails, propose the transfer again."
+        "This transfer ran out of time. Propose it again if you still need it."
       )}
     </p>
   );
@@ -941,6 +927,7 @@ function TransactionLink({ networkId, txId }: { networkId: string; txId: string 
 
 function TransferDetail({
   approverOrigin,
+  person,
   panel,
   mayPropose,
   mayRefresh,
@@ -951,6 +938,7 @@ function TransferDetail({
   onAction,
 }: {
   approverOrigin: string;
+  person: string;
   panel: PanelData;
   mayPropose: boolean;
   mayRefresh: boolean;
@@ -976,6 +964,15 @@ function TransferDetail({
       "SIGNING",
       "SIGNATURE_OBSERVED",
     ].includes(operation.lifecycle) || record.dispatch === "dispatching";
+  const progress = transferProgress({
+    lifecycle: operation.lifecycle,
+    cancelled: cancelledUnsigned(record),
+    canDispatch,
+    approvals: liveApprovals(record, panel.now),
+    required,
+    sendsItself: sendsItself(record),
+  });
+  const until = payableUntil(record);
   const family = built.candidate.operation_family_id;
   // Why each action is unavailable. Hiding a control is never enforcement;
   // the API checks all of this again.
@@ -989,77 +986,196 @@ function TransferDetail({
   const submitReason = paused
     ? pausedReason
     : !mayPropose
-      ? "Submitting needs the treasury operator role."
+      ? "Submitting needs the Proposer role."
       : !canDispatch
         ? notDispatchable
         : record.approvals.length === 0
-          ? "Waiting for an approval from the approver client."
+          ? "Waiting for an approval from the approver page."
           : null;
   const refreshReason = paused
     ? pausedReason
     : !mayRefresh
-      ? "Refreshing needs the treasury operator or security administrator role."
+      ? "Refreshing needs the Proposer or Admin role."
       : !record.issuance && !uncertain
         ? "Nothing is on chain to observe until the transfer is submitted."
         : null;
   const cancelReason = paused
     ? pausedReason
     : !mayPropose
-      ? "Cancelling needs the treasury operator role."
+      ? "Cancelling needs the Proposer role."
       : !canDispatch
         ? notDispatchable
         : null;
+  const needsVote = required !== null && record.approvals.length < required && canDispatch;
   const reasons: [string, string][] = [];
   if (submitReason) reasons.push(["Submit", submitReason]);
-  if (refreshReason) reasons.push(["Refresh", refreshReason]);
+  if (refreshReason) reasons.push(["Check", refreshReason]);
   if (cancelReason) reasons.push(["Cancel", cancelReason]);
   return (
     <div className="space-y-6">
-      <Button asChild variant="outline">
-        <Link href="/transfers">
-          <ArrowLeft aria-hidden="true" />
-          Back to transfers
-        </Link>
-      </Button>
-      <Card>
-        <CardHeader>
-          <CardTitle>
-            <h2 className="break-words">{intent.external_reference}</h2>
-          </CardTitle>
-          <CardDescription className="break-all">
-            {intent.intent_id}
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-6">
-          <div className="flex flex-wrap items-center gap-3">
-            <StateBadge state={operation.lifecycle} />
-            <p className="mt-1 text-xs text-muted-foreground">
-              <span className="font-mono">{operation.lifecycle}</span>
-              {" · "}
-              {lifecycleDisplay[operation.lifecycle].action}
+      <Link
+        href="/transfers"
+        className="inline-flex items-center gap-2 text-muted-foreground hover:text-foreground"
+      >
+        <ArrowLeft className="size-4" aria-hidden="true" />
+        Back to transfers
+      </Link>
+      <div className="grid gap-x-16 gap-y-12 lg:grid-cols-[minmax(0,30rem)_minmax(0,1fr)]">
+        <div className="h-fit min-w-0 space-y-1 lg:sticky lg:top-24">
+          <div className="border p-5">
+            <p className="text-muted-foreground">Sending</p>
+            <div className="mt-2 flex items-center justify-between gap-4">
+              <Amount
+                units={intent.operation.asset_transfer.amount_base_units}
+                asset={built.package.asset}
+                className="min-w-0 text-4xl [&>span]:hidden"
+              />
+              <span className="flex shrink-0 items-center gap-2 border py-1 pr-3 pl-1 font-medium shadow-xs">
+                <TokenIcon asset={built.package.asset} className="size-7" />
+                {built.package.asset.symbol}
+              </span>
+            </div>
+            <p className="mt-3 text-sm text-muted-foreground">
+              from {intent.chain_wallet_id} on{" "}
+              {publicNetworks[built.package.wallet.network_id]?.name ?? built.package.wallet.network_id}
             </p>
+          </div>
+          <span className="relative z-10 mx-auto -my-5 grid size-12 place-items-center rounded-2xl border-4 border-background bg-muted">
+            <ArrowDown className="size-5" aria-hidden="true" />
+          </span>
+          <div className="bg-muted p-5">
+            <p className="text-muted-foreground">To</p>
+            <p className="mt-2 text-xl font-medium">{built.package.destination.display_name}</p>
+            <p className="mt-1 font-mono text-sm break-all text-muted-foreground">
+              {built.package.destination.address_display}
+            </p>
+          </div>
+          <div className="space-y-2 pt-2">
+            {needsVote && (
+              <Button asChild size="lg" className="w-full">
+                <a
+                  href={approveHref(approverOrigin, person, intent.intent_id)}
+                  target="_blank"
+                  rel="noopener"
+                >
+                  Approve
+                  <ArrowUpRight aria-hidden="true" />
+                </a>
+              </Button>
+            )}
+            <Button
+              size={needsVote ? "default" : "lg"}
+              variant={needsVote ? "outline" : "default"}
+              className={needsVote ? "h-12 w-full" : "w-full"}
+              disabled={disabled || submitReason !== null}
+              aria-describedby={submitReason ? "transfer-action-reasons" : undefined}
+              onClick={() => onAction("submit")}
+            >
+              Submit transfer
+            </Button>
+            <div className="grid grid-cols-2 gap-2">
+              <Button
+                variant="outline"
+                className="h-12"
+                disabled={disabled || refreshReason !== null}
+                aria-describedby={refreshReason ? "transfer-action-reasons" : undefined}
+                onClick={() => onAction("refresh")}
+              >
+                Check the network
+              </Button>
+            <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="outline"
+                className="h-12"
+                disabled={disabled || cancelReason !== null}
+                aria-describedby={cancelReason ? "transfer-action-reasons" : undefined}
+              >
+                Cancel transfer
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>
+                  Cancel this transfer?
+                </AlertDialogTitle>
+                <AlertDialogDescription>
+                  You can cancel only before it is submitted. Cancelling cannot
+                  revoke a signature or stop a payment already sent, and the
+                  wallet refuses it once dispatch has started.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep transfer</AlertDialogCancel>
+                <AlertDialogAction onClick={() => onAction("cancel")}>
+                  Cancel transfer
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+            </div>
+            {reasons.length > 0 && (
+              <ul id="transfer-action-reasons" className="space-y-1 px-2 pt-3 text-sm text-muted-foreground">
+                {reasons.map(([action, reason]) => (
+                  <li key={action} className="flex gap-3">
+                    <span className="w-14 shrink-0 text-foreground">{action}</span>
+                    {reason}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+        <div className="min-w-0 space-y-12">
+          <section className="space-y-6">
+            <h2 className="text-lg text-muted-foreground break-words">{intent.external_reference}</h2>
+            <p className="max-w-[26ch] text-3xl leading-tight font-medium text-balance">{progress.next}</p>
+            <TransferSteps at={progress.at} stopped={progress.stopped} />
+            {uncertain && (
+              <Alert className="border border-warning-border bg-warning-surface">
+                <AlertTitle>A signature or chain effect may exist</AlertTitle>
+                <AlertDescription>
+                  Keep principal and maximum fee exposure reserved. Do not
+                  cancel, issue again, or create a replacement payment. Inspect
+                  this operation's evidence and chain observations.
+                </AlertDescription>
+              </Alert>
+            )}
+            {canDispatch && until !== null && <PayableWindow until={until} />}
+            <p className="flex max-w-prose gap-3 text-sm text-muted-foreground">
+              <LockKeyhole className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+              Approval happens on the separate approver page, or with
+              oic-approve. This page follows along.
+            </p>
+            {record.issuance && (
+              <TransactionLink
+                networkId={built.package.wallet.network_id}
+                txId={record.issuance.signed.signed.chain_tx_id}
+              />
+            )}
+          </section>
+        <section>
+          <h3 className="text-2xl font-medium">Details</h3>
+          <div className="mt-4 flex flex-wrap items-center gap-3">
+            <StateBadge state={operation.lifecycle} />
             <Badge variant="outline">Dispatch: {record.dispatch}</Badge>
             {operation.issuance && (
               <Badge variant="outline">
-                Coordinator:{" "}
-                {lifecycleDisplay[operation.issuance.lifecycle].label}
+                Coordinator: {lifecycleDisplay[operation.issuance.lifecycle].label}
               </Badge>
             )}
-            {record.last_error && (
-              <Badge variant="outline">{record.last_error.code}</Badge>
-            )}
+            {record.last_error && <Badge variant="outline">{record.last_error.code}</Badge>}
           </div>
-          {uncertain && (
-            <Alert className="border-warning-border bg-warning-surface">
-              <AlertTitle>A signature or chain effect may exist</AlertTitle>
-              <AlertDescription>
-                Keep principal and maximum fee exposure reserved. Do not cancel,
-                issue again, or create a replacement payment. Inspect this
-                operation's evidence and chain observations.
-              </AlertDescription>
-            </Alert>
-          )}
-          <dl className="grid gap-6 text-sm sm:grid-cols-2">
+          <p className="mt-3 text-xs text-muted-foreground">
+            <span className="font-mono">{operation.lifecycle}</span>
+            {" · "}
+            {lifecycleDisplay[operation.lifecycle].action}
+          </p>
+          <dl className="mt-4 text-sm [&>div]:grid [&>div]:gap-x-6 [&>div]:gap-y-1 [&>div]:py-2 sm:[&>div]:grid-cols-[13rem_1fr]">
+            <div>
+              <dt className="text-muted-foreground">Transfer ID</dt>
+              <dd className="font-mono text-xs break-all">{intent.intent_id}</dd>
+            </div>
             {[
               [
                 "Institution / environment",
@@ -1088,26 +1204,26 @@ function TransferDetail({
               ],
               ["Operation family", family],
             ].map(([label, value]) => (
-              <div className="min-w-0" key={label}>
+              <div key={label}>
                 <dt className="text-muted-foreground">{label}</dt>
-                <dd className="mt-2 break-all">{value}</dd>
+                <dd className="break-all">{value}</dd>
               </div>
             ))}
             <div>
               <dt className="text-muted-foreground">Exact native amount</dt>
-              <dd className="mt-2">
+              <dd>
                 <Amount
                   units={intent.operation.asset_transfer.amount_base_units}
                   asset={built.package.asset}
                 />
+                <span className="block font-mono text-xs break-all text-muted-foreground">
+                  {intent.operation.asset_transfer.amount_base_units} base units
+                </span>
               </dd>
-              <p className="mt-1 font-mono text-xs break-all">
-                {intent.operation.asset_transfer.amount_base_units} base units
-              </p>
             </div>
             <div>
               <dt className="text-muted-foreground">Maximum network fee</dt>
-              <dd className="mt-2">
+              <dd>
                 {native ? (
                   <Amount
                     units={intent.constraints.max_network_fee_base_units}
@@ -1119,14 +1235,30 @@ function TransferDetail({
                     units
                   </span>
                 )}
+                <span className="block text-xs text-muted-foreground">
+                  Ceiling, not actual fee or a guarantee of feasibility.
+                </span>
               </dd>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Ceiling, not actual fee or a guarantee of feasibility.
-              </p>
             </div>
           </dl>
-          <div className="space-y-3 border-t pt-5">
-            <h3 className="font-medium">Independent approval records</h3>
+          <div className="mt-6 flex flex-wrap gap-3">
+            <DownloadLink
+              path={`intents/${encodeURIComponent(intent.intent_id)}/preview`}
+              filename={`${intent.intent_id}.package.json`}
+            >
+              Download approval package
+            </DownloadLink>
+            <DownloadLink
+              path={`operations/${encodeURIComponent(family)}/evidence`}
+              filename={`${intent.intent_id}.evidence.json`}
+            >
+              Download operation evidence
+            </DownloadLink>
+          </div>
+        </section>
+        <div className="grid gap-10 sm:grid-cols-2">
+          <section className="space-y-3">
+            <h3 className="text-lg font-medium">Approvals</h3>
             <p className="text-sm">
               {required === null
                 ? "No policy rule matches this transfer; the custody service will deny it."
@@ -1147,115 +1279,11 @@ function TransferDetail({
                 None recorded yet.
               </p>
             )}
-          </div>
+          </section>
           <OperationTimeline data={panel} record={record} />
-          <div className="flex flex-wrap gap-3">
-            <DownloadLink
-              path={`intents/${encodeURIComponent(intent.intent_id)}/preview`}
-              filename={`${intent.intent_id}.package.json`}
-            >
-              Download approval package
-            </DownloadLink>
-            <DownloadLink
-              path={`operations/${encodeURIComponent(family)}/evidence`}
-              filename={`${intent.intent_id}.evidence.json`}
-            >
-              Download operation evidence
-            </DownloadLink>
-          </div>
-          <Alert>
-            <LockKeyhole aria-hidden="true" />
-            <AlertTitle>Approval happens outside the console</AlertTitle>
-            <AlertDescription>
-              Approve in the approver client or with oic-approve, then reload.
-              Never enter an approval passphrase or key here.
-            </AlertDescription>
-          </Alert>
-          {canDispatch && built.package.policy.max_evidence_age_seconds && (
-            <EvidenceWindow
-              deadline={intent.created_at + built.package.policy.max_evidence_age_seconds}
-              seconds={built.package.policy.max_evidence_age_seconds}
-            />
-          )}
-          {required !== null && record.approvals.length < required && canDispatch && (
-            <Button asChild>
-              <a
-                href={`${approverOrigin}/#intent=${encodeURIComponent(intent.intent_id)}`}
-                target="_blank"
-                rel="noopener"
-              >
-                Open in approver client
-                <ArrowUpRight aria-hidden="true" />
-              </a>
-            </Button>
-          )}
-          <div className="flex flex-wrap gap-3">
-            <Button
-              disabled={disabled || submitReason !== null}
-              aria-describedby={submitReason ? "transfer-action-reasons" : undefined}
-              onClick={() => onAction("submit")}
-            >
-              Request local submission
-            </Button>
-            <Button
-              variant="outline"
-              disabled={disabled || refreshReason !== null}
-              aria-describedby={refreshReason ? "transfer-action-reasons" : undefined}
-              onClick={() => onAction("refresh")}
-            >
-              Refresh chain observation
-            </Button>
-            <AlertDialog>
-              <AlertDialogTrigger asChild>
-                <Button
-                  variant="outline"
-                  disabled={disabled || cancelReason !== null}
-                  aria-describedby={cancelReason ? "transfer-action-reasons" : undefined}
-                >
-                  Cancel before dispatch
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>
-                    Cancel this unsubmitted intent?
-                  </AlertDialogTitle>
-                  <AlertDialogDescription>
-                    This requests pre-dispatch cancellation only. It cannot
-                    revoke a signature or stop a payment already released. The
-                    backend rejects cancellation if dispatch has started.
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>Keep intent</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => onAction("cancel")}>
-                    Confirm cancellation
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          </div>
-          {reasons.length > 0 && (
-            <ul
-              id="transfer-action-reasons"
-              className="space-y-1 text-sm text-muted-foreground"
-            >
-              {reasons.map(([action, reason]) => (
-                <li key={action} className="flex gap-3">
-                  <span className="w-14 shrink-0 text-foreground">{action}</span>
-                  {reason}
-                </li>
-              ))}
-            </ul>
-          )}
-          {record.issuance && (
-            <TransactionLink
-              networkId={built.package.wallet.network_id}
-              txId={record.issuance.signed.signed.chain_tx_id}
-            />
-          )}
-        </CardContent>
-      </Card>
+        </div>
+        </div>
+      </div>
     </div>
   );
 }

@@ -411,6 +411,43 @@ impl Reconciler {
         })
     }
 
+    /// Move a profile's scan start forward to `to`, a finalized block the
+    /// caller has verified, when the history between is gone. Only an
+    /// administrator-signed action may call this (the API's re-anchor).
+    ///
+    /// `from` is the last block scanned when the move was approved; the move
+    /// is `StaleEvidence` once the index has advanced past it. The journal,
+    /// movements and cases are untouched: whatever happened at or below `to`
+    /// and was not scanned is never discovered, and shows as a difference at
+    /// the next [`Reconciler::reconcile`].
+    pub fn reanchor(&self, chain_profile_id: &ChainProfileId, from: (u64, Bytes), to: (u64, Bytes), now: UnixSeconds) -> OicResult<()> {
+        self.store.transact(|s| {
+            let recorded = s.scanned_blocks.get(chain_profile_id).and_then(|b| b.last_key_value());
+            if recorded.map(|(h, hash)| (*h, hash)) != Some((from.0, &from.1)) {
+                return Err(OicError::stale_evidence("the index moved since this re-anchor was proposed"));
+            }
+            if to.0 <= from.0 {
+                return Err(OicError::invalid_request("a re-anchor moves the scan forward"));
+            }
+            let pending = s.movements.values().any(|r| {
+                &r.movement.chain_profile_id == chain_profile_id
+                    && r.movement.acceptance == MovementAcceptance::Observed
+                    && r.movement.canonicality == Canonicality::Canonical
+            });
+            if pending {
+                return Err(OicError::resource_conflict("a movement is observed but not final; let it settle first"));
+            }
+            s.anchors.insert(chain_profile_id.clone(), to.clone());
+            s.scanned_blocks.insert(chain_profile_id.clone(), BTreeMap::from([to.clone()]));
+            let cursor = s.cursors.get_mut(chain_profile_id).ok_or_else(|| OicError::internal("scanned profile without a cursor"))?;
+            cursor.last_scanned_height = Some(to.0);
+            cursor.last_scanned_hash = Some(to.1.clone());
+            cursor.finalized_height = to.0;
+            cursor.updated_at = now;
+            Ok(())
+        })
+    }
+
     /// Scan all missed heights in one atomic commit. Re-check the source's
     /// head before commit, so a moving fork cannot splice two histories.
     ///

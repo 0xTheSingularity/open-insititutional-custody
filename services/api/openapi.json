@@ -106,8 +106,135 @@
     "/v1/material-enrollment/proposals": {"post": {"operationId": "proposeEnrollmentResign", "summary": "Propose signing the material enrollment in force again to collect more administrator signatures (administer capability on every vault)", "description": "Body { min_signatures }. The proposal's enrollment is the one in force one enrollment_epoch up with no other change; signed_hash is its material_enrollment_hash. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals. It stays pending_approvals until at least min_signatures valid administrator signatures are collected and every quorum an asset enrollment needs is met, then goes in force at once (diff.direction narrowing; nothing widens). Use it before raising an administrator quorum: the higher quorum requires an enrollment that already carries that many signatures. 400 for min_signatures 0 or above the number of administrators who can sign; rejected at activation when the enrollment moved meanwhile.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["min_signatures"], "additionalProperties": false, "properties": {"min_signatures": {"type": "integer", "minimum": 1, "maximum": 255}}}}}}, "responses": {"200": {"description": "Configuration proposal", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConfigurationProposal"}}}}, "default": {"$ref": "#/components/responses/Error"}}}},
     "/v1/destinations/resign": {"post": {"operationId": "proposeDestinationResign", "summary": "Propose signing an enrolled destination version again to collect more administrator signatures (administer capability on every vault)", "description": "Body { destination_id, version?, min_signatures }. The proposal's change is { destination: { destination, min_signatures } }: the given version of destination_id, else its newest version, that the material enrollment in force lists, unchanged, so signed_hash is the destination_hash the enrollment already lists. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals. It stays pending_approvals until at least min_signatures signatures of the admin roster in force are collected, then replaces that version's signatures at once (diff.direction narrowing; nothing widens). Use it before raising the admin roster's quorum or removing an administrator who signed the destination: signers verify each destination against the roster they hold, so /v1/admin-roster/proposals refuses (403 INVALID_SIGNATURE) a roster under which any enrolled destination version lacks a quorum: re-sign each enrolled version, older ones by version. 404 when that version of destination_id is not enrolled; 400 for min_signatures 0 or above the number of administrators in force.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["destination_id", "min_signatures"], "additionalProperties": false, "properties": {"destination_id": {"type": "string"}, "version": {"type": "integer", "minimum": 0, "description": "The enrolled version to re-sign; the newest enrolled version when absent"}, "min_signatures": {"type": "integer", "minimum": 1, "maximum": 255}}}}}}, "responses": {"200": {"description": "Configuration proposal", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConfigurationProposal"}}}}, "default": {"$ref": "#/components/responses/Error"}}}},
     "/v1/policies/resign": {"post": {"operationId": "proposePolicyResign", "summary": "Propose signing the active policy again to collect more administrator signatures (administer capability on every vault)", "description": "Body { min_signatures }. The proposal's change is { policy: { bundle, min_signatures } }: the active policy one policy_epoch up with no other change; signed_hash is its policy_hash. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals. It stays pending_approvals until at least min_signatures signatures of the admin roster in force are collected, then goes in force at once (diff.direction narrowing; nothing widens). Use it before raising the admin roster's quorum or removing an administrator who signed the active policy: signers verify the policy against the roster they hold, so /v1/admin-roster/proposals refuses (403 INVALID_SIGNATURE) a roster under which it lacks a quorum. 400 for min_signatures 0 or above the number of administrators in force; 409 STALE_POLICY when no policy is active.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["min_signatures"], "additionalProperties": false, "properties": {"min_signatures": {"type": "integer", "minimum": 1, "maximum": 255}}}}}}, "responses": {"200": {"description": "Configuration proposal", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConfigurationProposal"}}}}, "default": {"$ref": "#/components/responses/Error"}}}},
+    "/v1/reconciliation/reanchor": { "post": { "operationId": "proposeReanchor", "summary": "Propose restarting a stuck chain scan at a recent finalized block (administer capability on every vault)", "description": "Body { chain_profile_id, reason }. The proposal's change is { reanchor: { reanchor } }: the genesis hash, old anchor, last scanned block, new anchor, chain and journal balances and reason, all covered by signed_hash. It moves nothing until the administrator quorum approves; the journal is never rewritten. Refused while any operation is signing or awaiting finality.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["chain_profile_id", "reason"], "additionalProperties": false, "properties": { "chain_profile_id": { "type": "string" }, "reason": { "type": "string" } } } } } }, "responses": { "200": { "description": "The stored configuration proposal", "content": { "application/json": { "schema": { "type": "object" } } } }, "default": { "$ref": "#/components/responses/Error" } } } },
     "/v1/signer-trust/resign": {"post": {"operationId": "proposeSignerTrustResign", "summary": "Propose signing the signer trust configuration in force again to collect more administrator signatures (administer capability on every vault)", "description": "Body { min_signatures }. The proposal's change is { signer_trust: { config, min_signatures } }: the configuration in force one config_epoch up, naming its signer_trust_hash, with no other change; signed_hash is its signer_trust_hash. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals. It stays pending_approvals until at least min_signatures signatures of the admin roster in force are collected, then goes in force at once (diff.direction narrowing; nothing widens). Use it, with /v1/material-enrollment/proposals, before raising the admin roster's quorum: signers check the configuration they hold against the roster, so /v1/admin-roster/proposals refuses (403 INVALID_SIGNATURE) a roster under which it lacks a quorum. 400 for min_signatures 0 or above the number of administrators in force.", "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["min_signatures"], "additionalProperties": false, "properties": {"min_signatures": {"type": "integer", "minimum": 1, "maximum": 255}}}}}}, "responses": {"200": {"description": "Configuration proposal", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ConfigurationProposal"}}}}, "default": {"$ref": "#/components/responses/Error"}}}},
     "/v1/wallets/{id}/chain-balances": {"parameters": [{"$ref": "#/components/parameters/Id"}], "get": {"operationId": "getChainBalances", "summary": "Read every active asset's balance on the wallet's network from chain now (read capability on the wallet's vault)", "description": "Live node balances, not journal holdings; use /v1/wallets/{id}/balances for holdings, reservations and availability. UNSUPPORTED_CAPABILITY when no token directory serves the network.", "responses": {"200": {"description": "OK", "content": {"application/json": {"schema": {"type": "object"}}}}}}},
+    "/v1/approval-credentials": {
+      "get": {
+        "operationId": "listApproverPasskeys",
+        "summary": "List the passkeys that can approve now (read capability)",
+        "description": "Passkeys enrolled in the authority and listed in the signer trust configuration in force. raw_credential_id is what a browser needs in allowCredentials.",
+        "responses": {
+          "200": {
+            "description": "Approval passkeys",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "credential_id",
+                      "person_id",
+                      "label",
+                      "raw_credential_id",
+                      "rp_id",
+                      "role"
+                    ],
+                    "properties": {
+                      "credential_id": {
+                        "type": "string"
+                      },
+                      "person_id": {
+                        "type": "string"
+                      },
+                      "label": {
+                        "type": "string"
+                      },
+                      "raw_credential_id": {
+                        "type": "string"
+                      },
+                      "rp_id": {
+                        "type": "string"
+                      },
+                      "role": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/v1/approval-credentials/enrollments": {
+      "post": {
+        "operationId": "proposeApproverEnrollment",
+        "summary": "Propose letting one more passkey approve transfers (administer capability on every vault)",
+        "description": "Returns the widening configuration proposals still to be signed, in order: the signer trust configuration that lists the key, then the authority's CredentialChange. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals; the second is refused (409) until the first is in force. Posting the same body again returns what is left; 409 when the credential is already enrolled, was retired, or was requested with other content.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "credential",
+                  "raw_credential_id",
+                  "label"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "credential": {
+                    "type": "object",
+                    "required": [
+                      "credential_id",
+                      "person_id",
+                      "verifying_key",
+                      "role"
+                    ],
+                    "properties": {
+                      "credential_id": {
+                        "type": "string"
+                      },
+                      "person_id": {
+                        "type": "string"
+                      },
+                      "verifying_key": {
+                        "type": "object",
+                        "description": "{ web_authn: { public_key_sec1, rp_id, allowed_origins, backup_eligible, aaguid } }"
+                      },
+                      "role": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "raw_credential_id": {
+                    "type": "string"
+                  },
+                  "label": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration proposals",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ConfigurationProposal"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/v1/approval-credentials/retirements": { "post": { "operationId": "proposeApproverRetirement", "summary": "Propose retiring every active approval credential of one person, for offboarding (administer capability on every vault)", "description": "Body { person_id, reason }. Returns one narrowing configuration proposal per active credential; signed_hash is the CredentialChange hash. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals; at quorum the authority retires the credential and refuses its later grants. 404 when the person has no active credential.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["person_id", "reason"], "additionalProperties": false, "properties": { "person_id": { "type": "string" }, "reason": { "type": "string" } } } } } }, "responses": { "200": { "description": "Configuration proposals", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ConfigurationProposal" } } } } }, "default": { "$ref": "#/components/responses/Error" } } } },
     "/v1/signer-trust": { "get": { "operationId": "getSignerTrust", "summary": "Read the signer trust configuration in force and its pending proposals (read capability on every vault)", "description": "current is the quorum-signed SignerTrustConfig the deployment's signers hold: signer governance (D1 authority key, approvers), accepted verifier builds, chain profiles and privilege_expansion_delay_seconds. pending lists signer trust proposals in state pending_approvals or scheduled, oldest first. UNSUPPORTED_CAPABILITY before the deployment installs a configuration.", "responses": { "200": { "description": "Signer trust status", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SignerTrustStatus" } } } }, "default": { "$ref": "#/components/responses/Error" } } } },
     "/v1/signer-trust/proposals": { "get": { "operationId": "listSignerTrustProposals", "summary": "List every signer trust proposal in any state, oldest first (read capability on every vault)", "responses": { "200": { "description": "Configuration proposals whose change is signer_trust", "content": { "application/json": { "schema": { "type": "array", "items": { "$ref": "#/components/schemas/ConfigurationProposal" } } } } }, "default": { "$ref": "#/components/responses/Error" } } }, "post": { "operationId": "proposeSignerTrust", "summary": "Propose the next signer trust configuration, signer governance included (administer capability on every vault)", "description": "Body is an unsigned SignerTrustConfig exactly one config_epoch above the configuration in force whose previous_config_hash is that configuration's signer_trust_hash (409 CONFLICT otherwise); 400 when it carries signatures, fails the signers' content checks, or keeps an administrator's credential_id with a new key (add the new key under a new credential_id, then remove the old one), signed_hash is signer_trust_hash (SHA256('OIC/SIGNER_TRUST/v3' || canonical CBOR of every field but administrative_signatures)). diff compares it with the configuration in force: governance.approvers[..] and governance.authority_* entries widen when added or changed; removals narrow; Each entry's before and after are display strings, never internal dumps: ids and numbers as written, keys and byte strings as lowercase hex, roles and trust levels by their snake_case names; an approver reads 'credential <id> role=<role> person=<id> key=ed25519 <hex>' (or 'key=webauthn es256 <sec1 hex> rp_id=.. origins=[..] backup_eligible=.. aaguid=..'), a chain profile 'profile <id> \\\"<name>\\\" adapter=.. network=.. binding=<hex> versions=[..] finality=.. depth=.. max_evidence_age_seconds=.. trust_levels=[..] evidence_sources=[..]', an evidence source 'source <id> kind=validating_node|provider failure_domain=<domain> key=<scheme> <hex>', an accepted build 'accepted'. chain_profiles[<id>].evidence_sources[<source_id>] widens when a source is added or its key, failure domain or kind changes, and narrows when one is removed. new builds or chain profiles, looser profiles and a shorter delay widen. Administrators post signatures to /v1/configuration-proposals/{ id }/approvals; a signature counts when it verifies under an administrator of the admin roster in force (/v1/admin-roster). The quorum is the roster's admin_quorum. A narrowing change then goes in force at once; a widening one is scheduled for the configuration in force's privilege_expansion_delay_seconds (not the policy's) and applied by /activate when due. Scheduling one rejects every other scheduled signer trust proposal, because each signer keeps only the newest scheduled change. Hand the quorum-signed configuration (change.signer_trust.config with administrative_signatures set to the proposal's signatures) to every signer at quorum: each signer checks it again and enforces the delay on its own clock.", "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SignerTrustConfig" } } } }, "responses": { "200": { "description": "Configuration proposal", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConfigurationProposal" } } } }, "default": { "$ref": "#/components/responses/Error" } } } },

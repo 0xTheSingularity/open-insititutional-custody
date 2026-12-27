@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { handle } from "../src/lib/server";
+import { custodyBlockers, type Evidence } from "../src/lib/custody-readiness";
 import { consoleRequestAllowed } from "../src/lib/boundary";
 import type { Snapshot, Preview } from "../src/lib/contracts";
 import { signIn } from "./session";
@@ -159,14 +160,47 @@ test("stale, malformed, and authority-expanding commands leave saved state uncha
   assert.equal(state.blockers.length, 5);
   assert.equal(state.preflight.custody_bridge, "not_configured");
   assert.ok(state.blockers.some((b: { title: string }) => b.title === "Local money loop"));
-  // With the custody bridge configured (the bearer alone; the origin
-  // defaults to the local stack), the console no longer claims the money
-  // loop is disconnected.
+  // With the custody bridge configured, the console no longer claims the
+  // money loop is disconnected. The origin is a closed port, never the
+  // default: that is a running stack on a developer's machine.
+  process.env.OIC_CONSOLE_CUSTODY_ORIGIN = "http://127.0.0.1:1";
   process.env.OIC_CONSOLE_CUSTODY_TOKEN = "test-bearer";
   const bridged = (await call("setup")).body;
   assert.equal(bridged.preflight.custody_bridge, "configured");
   assert.equal(bridged.blockers.length, 4);
   assert.ok(!bridged.blockers.some((b: { title: string }) => b.title === "Local money loop"));
+});
+
+test("readiness blockers clear only on evidence from the custody service", () => {
+  const titles = (e: Evidence) => custodyBlockers(e).map((b) => b.title);
+  const signer = (i: number, domain_id: string | null) => ({ participant_id: `p${i}`, key_id: "k", key_epoch: 1, key_threshold: 2, key_participants: 3, domain_id });
+  const good: Evidence = {
+    signers: { signers: [signer(1, "a"), signer(2, "b"), signer(3, "c")] },
+    drills: [{ failure_class: "one_permitted_signer_loss", key_id: "k", key_epoch: 1, stale_reason: null }],
+    adminRoster: { current: { admin_quorum: 2, admin_keys: [["x", [1]], ["y", [2]], ["z", [3]]] } },
+    signerTrust: { current: { governance: { approvers: [{ person_id: "ann", verifying_key: [4] }, { person_id: "bo", verifying_key: [5] }] } } },
+  };
+  const all = ["Independent signer domains", "Separate approval authority", "Supported recovery", "Production controls"];
+  // Production controls have no evidence source, so nothing clears them.
+  assert.deepEqual(titles(good), ["Production controls"]);
+  assert.deepEqual(titles({ signers: null, drills: null, adminRoster: null, signerTrust: null }), all);
+  for (const signers of [
+    { signers: [signer(1, "a"), signer(2, "a"), signer(3, "c")] },
+    { signers: [signer(1, null), signer(2, null), signer(3, null)] },
+    { signers: [signer(1, "a"), signer(2, "b")] },
+    { signers: [] },
+    "nonsense",
+  ])
+    assert.deepEqual(titles({ ...good, signers }), all, JSON.stringify(signers));
+  for (const change of [{ stale_reason: "restarted" }, { key_epoch: 0 }, { key_id: "other" }])
+    assert.ok(titles({ ...good, drills: [{ ...(good.drills as object[])[0], ...change }] }).includes("Supported recovery"));
+  const approvers = (list: unknown[]) => ({ current: { governance: { approvers: list } } });
+  for (const signerTrust of [
+    approvers([{ person_id: "ann", verifying_key: [4] }]),
+    approvers([{ person_id: "ann", verifying_key: [1] }, { person_id: "bo", verifying_key: [5] }]),
+  ])
+    assert.ok(titles({ ...good, signerTrust }).includes("Separate approval authority"));
+  assert.ok(titles({ ...good, adminRoster: { current: { admin_quorum: 1, admin_keys: [["x", [1]]] } } }).includes("Separate approval authority"));
 });
 
 test("the approver link follows OIC_CONSOLE_APPROVER_ORIGIN", async (t) => {
@@ -179,12 +213,12 @@ test("the approver link follows OIC_CONSOLE_APPROVER_ORIGIN", async (t) => {
   });
   const origin = async () => (await call("setup")).body.preflight.approver_origin;
   delete process.env.OIC_CONSOLE_APPROVER_ORIGIN;
-  assert.equal(await origin(), "http://127.0.0.1:8788");
+  assert.equal(await origin(), "http://localhost:8788");
   // An Amp portal URL, as .amp/services.yaml passes it, keeps only its origin.
   process.env.OIC_CONSOLE_APPROVER_ORIGIN = "https://t-abc-p29059.onamp.dev/";
   assert.equal(await origin(), "https://t-abc-p29059.onamp.dev");
   process.env.OIC_CONSOLE_APPROVER_ORIGIN = "javascript:alert(1)";
-  assert.equal(await origin(), "http://127.0.0.1:8788");
+  assert.equal(await origin(), "http://localhost:8788");
 });
 
 test("EIP-55 checksum, Solana byte length, and both sides of the CSV limits are enforced", async (t) => {

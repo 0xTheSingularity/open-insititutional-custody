@@ -22,7 +22,7 @@
  *
  * Verify: `npm test -- --test-name-pattern passkey` in `apps/console`.
  */
-import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 /** Raised for every refused passkey operation; `status` is the HTTP code. */
@@ -147,18 +147,16 @@ function checkAuthenticatorData(auth: Buffer, env: Readonly<Record<string, strin
 }
 
 /**
- * Store a new passkey for `userId` from a `navigator.credentials.create`
- * response: `{ id, client_data_json, authenticator_data, public_key_spki,
- * public_key_algorithm }`, all base64url except the algorithm. Only ES256
- * (algorithm -7, P-256) is accepted. The credential ID in the attested
- * credential data must equal `id`.
+ * Check a `navigator.credentials.create` response: `{ id, client_data_json,
+ * authenticator_data, public_key_spki, public_key_algorithm }`, all base64url
+ * except the algorithm. Only ES256 (algorithm -7, P-256) is accepted. The
+ * credential ID in the attested credential data must equal `id`. Uses up the
+ * challenge and stores nothing.
  */
-export function registerPasskey(
+export function checkRegistration(
   db: DatabaseSync,
-  userId: string,
   purpose: string,
   response: Record<string, unknown>,
-  label: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ) {
   const id = unb64(response.id, "id", 1366);
@@ -171,19 +169,32 @@ export function registerPasskey(
     throw new PasskeyError(422, "The attested credential ID differs from the response ID.");
   if (response.public_key_algorithm !== -7) throw new PasskeyError(422, "Use an ES256 (P-256) passkey.");
   const spki = unb64(response.public_key_spki, "public_key_spki");
-  let curve: string | undefined;
+  let key: KeyObject;
   try {
-    curve = createPublicKey({ key: spki, format: "der", type: "spki" }).asymmetricKeyDetails?.namedCurve;
+    key = createPublicKey({ key: spki, format: "der", type: "spki" });
   } catch {
     throw new PasskeyError(422, "public_key_spki is not a public key.");
   }
-  if (curve !== "prime256v1") throw new PasskeyError(422, "Use an ES256 (P-256) passkey.");
+  if (key.asymmetricKeyDetails?.namedCurve !== "prime256v1") throw new PasskeyError(422, "Use an ES256 (P-256) passkey.");
+  return { id, spki, key, count, backupEligible: Boolean(flags & FLAG_BE), aaguid: auth.subarray(37, 53) };
+}
+
+/** Store a new sign-in passkey for `userId` from a response {@link checkRegistration} accepts. */
+export function registerPasskey(
+  db: DatabaseSync,
+  userId: string,
+  purpose: string,
+  response: Record<string, unknown>,
+  label: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+) {
+  const { id, spki, count, backupEligible } = checkRegistration(db, purpose, response, env);
   if (db.prepare("SELECT 1 FROM passkeys WHERE credential_id = ?").get(b64(id)))
     throw new PasskeyError(422, "This passkey is already registered.");
   db.prepare(
     `INSERT INTO passkeys (credential_id, user_id, public_key_spki, sign_count, backup_eligible, label, created_at, last_used_at, revoked_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)`,
-  ).run(b64(id), userId, b64(spki), count, flags & FLAG_BE ? 1 : 0, label, now());
+  ).run(b64(id), userId, b64(spki), count, backupEligible ? 1 : 0, label, now());
   return { credential_id: b64(id) };
 }
 

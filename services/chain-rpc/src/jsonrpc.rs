@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+/// JSON-RPC 2.0 error code of a method the node does not have.
+const METHOD_NOT_FOUND: i64 = -32601;
+
 /// One HTTP JSON-RPC endpoint.
 pub struct Endpoint {
     url: String,
@@ -56,6 +59,24 @@ impl Endpoint {
 
     /// Like [`Endpoint::call`], returning the raw JSON result (may be `null`).
     pub fn call_value(&self, method: &str, params: Value) -> OicResult<Value> {
+        let (status, body) = self.post(method, params)?;
+        self.result(method, status, body)
+    }
+
+    /// Like [`Endpoint::call_value`], but `None` when the node answers that
+    /// it has no such method (JSON-RPC -32601, which some gateways send with
+    /// HTTP 400). Every other failure is still an error.
+    pub fn call_if_served(&self, method: &str, params: Value) -> OicResult<Option<Value>> {
+        let (status, body) = self.post(method, params)?;
+        if let Ok(envelope) = &body {
+            if envelope["error"]["code"] == json!(METHOD_NOT_FOUND) {
+                return Ok(None);
+            }
+        }
+        self.result(method, status, body).map(Some)
+    }
+
+    fn post(&self, method: &str, params: Value) -> OicResult<(reqwest::StatusCode, reqwest::Result<Value>)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let response = self
@@ -64,12 +85,14 @@ impl Endpoint {
             .json(&body)
             .send()
             .map_err(|e| rpc_error(&self.redacted, method, format!("transport failure: {}", e.without_url())))?;
-        let status = response.status();
+        Ok((response.status(), response.json()))
+    }
+
+    fn result(&self, method: &str, status: reqwest::StatusCode, body: reqwest::Result<Value>) -> OicResult<Value> {
         if !status.is_success() {
             return Err(rpc_error(&self.redacted, method, format!("HTTP {status}")));
         }
-        let envelope: Value = response
-            .json()
+        let envelope = body
             .map_err(|e| rpc_error(&self.redacted, method, format!("response is not JSON: {}", e.without_url())))?;
         if let Some(error) = envelope.get("error").filter(|e| !e.is_null()) {
             return Err(rpc_error(&self.redacted, method, format!("node error: {error}")));

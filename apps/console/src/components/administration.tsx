@@ -98,6 +98,7 @@ import {
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
 import type { AdminChange } from "@/lib/admin-changes";
+import { ApprovalKeys } from "@/components/approval-keys";
 import { CustodyProposalDetails, activeReceipt, rejectedReason, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 import type { PolicyDraft } from "@/lib/console-routes";
@@ -130,7 +131,7 @@ const message = (e: unknown) =>
   e instanceof Error ? e.message : "The request was not completed.";
 
 /** GET a console route; `reload()` refetches. `data` stays null while loading or on error. */
-function useConsole<T>(path: string, enabled = true) {
+export function useConsole<T>(path: string, enabled = true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -231,7 +232,7 @@ function Notice({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** Run one write: clears and sets the result text, and reports the server's refusal. */
-function useAction() {
+export function useAction() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [done, setDone] = useState("");
@@ -306,7 +307,7 @@ export function AdministrationView({
       {!current && (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {allowed.map((item) => (
-            <Link key={item.id} href={`/administration/${item.id}`} className="rounded-lg focus-visible:outline-2">
+            <Link key={item.id} href={`/administration/${item.id}`} className="focus-visible:outline-2">
               <Card className="h-full transition-colors hover:bg-muted/50">
                 <CardHeader>
                   <CardDescription>{item.screen}</CardDescription>
@@ -427,11 +428,13 @@ function AdminChanges({
   principal,
   changes,
   names,
+  offboarded,
   onApplied,
 }: {
   principal: Principal;
   changes: ReturnType<typeof useConsole<AdminChange[]>>;
   names: Map<string, string>;
+  offboarded: Set<string>;
   onApplied: () => void;
 }) {
   const settings = useConsole<{ mainnet_enabled: boolean }>("settings");
@@ -452,6 +455,24 @@ function AdminChanges({
         c.action.kind === "unfreeze" &&
         (freezes.data ?? []).some((f) => c.action.kind === "unfreeze" && freezeKey(f) === c.action.scope && f.at_commit_sequence === c.action.at_commit_sequence),
     ) ?? [];
+  // Approved approval keys the custody service does not list yet.
+  const activeKeys = useCustodyGet<{ credential_id: string }[]>("approval-credentials");
+  const keysDue =
+    changes.data?.filter(
+      (c) =>
+        c.status === "applied" &&
+        c.action.kind === "approval_key" &&
+        !offboarded.has(c.action.enrollment.credential.person_id) &&
+        activeKeys.data?.every((k) => c.action.kind === "approval_key" && k.credential_id !== c.action.enrollment.credential.credential_id),
+    ) ?? [];
+  const enrollKey = async (change: AdminChange) => {
+    try {
+      const r = (await custodyRequest(`approval-keys/${change.change_id}/enroll`, { method: "POST" })) as { state: string; activates_at?: number };
+      return r.state === "active" ? " The key can approve transfers now." : ` Finish it here after ${time(r.activates_at ?? 0)}, when its waiting time has passed.`;
+    } finally {
+      activeKeys.reload();
+    }
+  };
   const lift = async (change: AdminChange) => {
     if (change.action.kind !== "unfreeze") return "";
     try {
@@ -511,6 +532,7 @@ function AdminChanges({
       onApplied();
       if (result.status !== "applied") return `Approved (${result.approvals.length} of ${result.required}).`;
       if (result.action.kind === "unfreeze") return `${result.summary}: approved.${await lift(result)}`;
+      if (result.action.kind === "approval_key") return `${result.summary}: approved.${await enrollKey(result)}`;
       const signed = await signCustody(result);
       setProposalRefresh((n) => n + 1);
       return `${result.summary}: approved and recorded in the audit log.${signed}`;
@@ -530,7 +552,7 @@ function AdminChanges({
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
           Granting or removing Admin, turning mainnet on, adding a token,
-          changing a policy and lifting a freeze take effect only after 2 admins approve,
+          changing a policy, adding an approval key and lifting a freeze take effect only after 2 admins approve,
           each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed
           cannot approve. Unapproved changes expire after 48 hours.
@@ -543,7 +565,7 @@ function AdminChanges({
           const voted = change.approvals.some((a) => a.user_id === principal.user_id);
           const subject = change.action.kind === "role" && change.action.user_id === principal.user_id;
           return (
-            <div key={change.change_id} className="space-y-3 rounded-lg border p-4">
+            <div key={change.change_id} className="space-y-3 border p-4">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div>
                   <p className="font-medium">{change.summary}</p>
@@ -555,6 +577,15 @@ function AdminChanges({
                   {change.approvals.length} of {change.required}
                 </Badge>
               </div>
+              {change.action.kind === "approval_key" && (
+                <p className="text-sm text-muted-foreground">
+                  Check with {name(change.action.enrollment.credential.person_id)} that they added this key.{" "}
+                  {change.action.enrollment.credential.verifying_key.web_authn.backup_eligible
+                    ? "It is a synced passkey: anyone in control of their Apple, Google or password manager account could use it."
+                    : "It stays on one device and cannot be copied."}{" "}
+                  Key ID <span className="font-mono text-xs break-all">{change.action.enrollment.credential.credential_id}</span>
+                </p>
+              )}
               {change.action.kind === "custody" && (
                 <CustodyProposalDetails
                   proposalId={change.action.proposal_id}
@@ -606,7 +637,7 @@ function AdminChanges({
               // Mounted until read, so the state is known; hidden once done.
               const done = finished(proposals[id]?.state);
               return (
-                <div key={c.change_id} hidden={done} className="space-y-3 rounded-lg border p-4">
+                <div key={c.change_id} hidden={done} className="space-y-3 border p-4">
                   <p className="text-sm">
                     {c.summary}: approved by the console quorum {c.decided_at ? time(c.decided_at) : ""}
                   </p>
@@ -639,11 +670,26 @@ function AdminChanges({
             })}
           </div>
         )}
+        {keysDue.length > 0 && (
+          <div className="space-y-3">
+            <p className="text-sm font-medium">Approval keys to finish</p>
+            {keysDue.map((c) => (
+              <div key={c.change_id} className="flex flex-wrap items-center justify-between gap-3 border p-4">
+                <p className="text-sm">{c.summary}</p>
+                {manage && (
+                  <Button size="sm" disabled={action.busy} onClick={() => void action.run(async () => `${c.summary}:${await enrollKey(c)}`)}>
+                    Finish adding key
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
         {liftsDue.length > 0 && (
           <div className="space-y-3">
             <p className="text-sm font-medium">Approved lifts still to apply</p>
             {liftsDue.map((c) => (
-              <div key={c.change_id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+              <div key={c.change_id} className="flex flex-wrap items-center justify-between gap-3 border p-4">
                 <p className="text-sm">{c.summary}: approved by the console quorum {c.decided_at ? time(c.decided_at) : ""}</p>
                 {manage && (
                   <Button size="sm" disabled={action.busy} onClick={() => void action.run(async () => `${c.summary}:${await lift(c)}`)}>
@@ -654,9 +700,9 @@ function AdminChanges({
             ))}
           </div>
         )}
-        {recent.some((c) => !liftsDue.includes(c)) && (
+        {recent.some((c) => !liftsDue.includes(c) && !keysDue.includes(c)) && (
           <ul className="space-y-1 text-sm text-muted-foreground">
-            {recent.filter((c) => !liftsDue.includes(c)).map((c) => (
+            {recent.filter((c) => !liftsDue.includes(c) && !keysDue.includes(c)).map((c) => (
               <li key={c.change_id} className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>
                   {c.summary}: {c.status === "applied" ? "approved by the console admins" : c.status}
@@ -667,7 +713,7 @@ function AdminChanges({
             ))}
           </ul>
         )}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border p-4">
           <div>
             <p className="font-medium">Mainnet: {settings.data ? (settings.data.mainnet_enabled ? "on" : "off") : "…"}</p>
             <p className="text-xs text-muted-foreground">
@@ -705,6 +751,7 @@ function AdminChanges({
 /** The signed-in person's sign-in passkeys, with Add a passkey. */
 function YourPasskeys() {
   const mine = useConsole<{ count: number }>("passkeys");
+  const sso = useConsole<{ sso: { domain: string } | null }>("session").data?.sso;
   const count = mine.data?.count ?? 0;
   const onAdded = mine.reload;
   const action = useAction();
@@ -714,19 +761,19 @@ function YourPasskeys() {
       <CardHeader>
         <CardTitle className="text-base">Your passkeys: {count}</CardTitle>
         <CardDescription>
-          Sign in and approve admin changes with a passkey. Add one on each device you use.
+          {sso ? "Confirm admin changes with a passkey, YubiKey or Ledger." : "Sign in and approve admin changes with a passkey."} Add one on each device you use.
           {count > 0
             ? " Adding another asks for one you already have."
-            : " Your first passkey needs your password."}
+            : sso ? "" : " Your first passkey needs your password."}
         </CardDescription>
         <CardAction>
           <Button
             size="sm"
             variant="outline"
-            disabled={action.busy || (count === 0 && !password)}
+            disabled={action.busy || (count === 0 && !password && !sso)}
             onClick={() =>
               void action.run(async () => {
-                const options = await consoleApi<CreateOptions & { proof: { kind: "passkey"; options: GetOptions } | { kind: "password" } }>(
+                const options = await consoleApi<CreateOptions & { proof: { kind: "passkey"; options: GetOptions } | { kind: "password" | "sso" } }>(
                   "passkeys/options",
                   "POST",
                 );
@@ -735,12 +782,12 @@ function YourPasskeys() {
                 const proof =
                   options.proof.kind === "passkey"
                     ? { assertion: await getPasskey(options.proof.options) }
-                    : { password };
+                    : options.proof.kind === "sso" ? {} : { password };
                 const credential = await createPasskey(options);
                 await consoleApi("passkeys", "POST", { credential, label: "Passkey", ...proof });
                 setPassword("");
                 onAdded();
-                return "Passkey added. Use it next time you sign in.";
+                return sso ? "Passkey added." : "Passkey added. Use it next time you sign in.";
               })
             }
           >
@@ -749,7 +796,7 @@ function YourPasskeys() {
         </CardAction>
       </CardHeader>
       <CardContent className="empty:hidden space-y-3">
-        {count === 0 && (
+        {count === 0 && !sso && (
           <div className="grid max-w-sm gap-2">
             <Label htmlFor="passkey-password">Your password</Label>
             <Input
@@ -864,7 +911,8 @@ function OffboardDialog({ person, open, onOpenChange, onDone }: { person: Person
                     method: "POST",
                     body: { person_id: person.user_id, reason: `offboarded ${person.username}` },
                   })) as { proposal_id: string }[];
-                  return `${done} Approval key retirement proposed (${proposals.map((p) => p.proposal_id).join(", ")}); it applies when 2 admins sign.`;
+                  for (const p of proposals) await custodyRequest(`configuration-proposals/${encodeURIComponent(p.proposal_id)}/reopen`, { method: "POST" });
+                  return `${done} Their approval keys stop working once another admin approves it under Pending changes.`;
                 } catch (e) {
                   // A custody service older than POST /v1/approval-credentials/retirements answers 404.
                   if (e instanceof CustodyRequestError && e.status === 404)
@@ -885,6 +933,7 @@ function OffboardDialog({ person, open, onOpenChange, onDone }: { person: Person
 /** Invite one person with roles and a per-vault access picker. */
 function InviteSheet({ open, onOpenChange, onInvited }: { open: boolean; onOpenChange: (open: boolean) => void; onInvited: () => void }) {
   const action = useAction();
+  const sso = useConsole<{ sso: { domain: string } | null }>("session").data?.sso;
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [inviteRoles, setInviteRoles] = useState<Role[]>(["viewer"]);
@@ -896,8 +945,10 @@ function InviteSheet({ open, onOpenChange, onInvited }: { open: boolean; onOpenC
         <SheetHeader>
           <SheetTitle>Invite a person</SheetTitle>
           <SheetDescription>
-            They create their own passkey when they accept. The code is shown once and expires in 24 hours. Admin is never
-            granted by invitation: invite them, then propose Admin for the quorum.
+            {sso
+              ? `They sign in with their @${sso.domain} account. There is no code to send.`
+              : "They create their own passkey when they accept. The code is shown once and expires in 24 hours."}{" "}
+            Admin is never granted by invitation: invite them, then propose Admin for the quorum.
           </SheetDescription>
         </SheetHeader>
         <form
@@ -905,23 +956,26 @@ function InviteSheet({ open, onOpenChange, onInvited }: { open: boolean; onOpenC
           onSubmit={(e) => {
             e.preventDefault();
             void action.run(async () => {
-              const r = await consoleApi<{ invite_code: string; expires_at: number }>("people", "POST", {
+              const r = await consoleApi<{ invite_code?: string; expires_at?: number }>("people", "POST", {
                 username,
                 display_name: displayName,
                 roles: inviteRoles,
                 vaults,
               });
-              setCode({ username, code: r.invite_code, expires: r.expires_at });
+              if (r.invite_code && r.expires_at) setCode({ username, code: r.invite_code, expires: r.expires_at });
               setUsername("");
               setDisplayName("");
               onInvited();
-              return `Invited ${username}.`;
+              return sso ? `Added ${username}. They can sign in now as ${username}@${sso.domain}.` : `Invited ${username}.`;
             });
           }}
         >
           <div className="grid gap-2">
-            <Label htmlFor="invite-username">Username</Label>
-            <Input id="invite-username" required value={username} onChange={(e) => setUsername(e.target.value)} />
+            <Label htmlFor="invite-username">{sso ? "Company email" : "Username"}</Label>
+            <div className="flex items-center gap-2">
+              <Input id="invite-username" required value={username} onChange={(e) => setUsername(e.target.value)} />
+              {sso && <span className="text-sm text-muted-foreground">@{sso.domain}</span>}
+            </div>
           </div>
           <div className="grid gap-2">
             <Label htmlFor="invite-name">Display name</Label>
@@ -937,7 +991,7 @@ function InviteSheet({ open, onOpenChange, onInvited }: { open: boolean; onOpenC
             <Alert>
               <AlertTitle>One-time invitation code for {code.username}</AlertTitle>
               <AlertDescription className="space-y-2">
-                <code className="block break-all rounded bg-muted p-2 font-mono text-sm">{code.code}</code>
+                <code className="block break-all bg-muted p-2 font-mono text-sm">{code.code}</code>
                 <span>Expires {time(code.expires)}. It will not be shown again.</span>
                 <Button type="button" size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(code.code)}>
                   <Copy aria-hidden="true" /> Copy code
@@ -1066,6 +1120,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
   const [offboarding, setOffboarding] = useState("");
   const waiting = changes.data?.filter((c) => c.status === "pending") ?? [];
   const names = new Map((people.data ?? []).map((p) => [p.user_id, p.display_name]));
+  const offboarded = new Set((people.data ?? []).filter((p) => p.status === "disabled").map((p) => p.user_id));
   const reload = () => (people.reload(), changes.reload());
   const header = (
     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1074,7 +1129,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
         <p className="max-w-2xl text-muted-foreground">
           {pending
             ? "Changes take effect after 2 admins approve, each with a passkey. The person being changed cannot approve."
-            : `${people.data ? `${people.data.length} people. ` : ""}Console roles decide what each person can do here; approving on chain still needs the approver's own key.`}
+            : `${people.data ? `${people.data.length} ${people.data.length === 1 ? "person" : "people"}. ` : ""}Console roles decide what each person can do here; approving on chain still needs the approver's own key.`}
         </p>
       </div>
       {readTeam && (
@@ -1093,7 +1148,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
     return (
       <div className="space-y-6">
         {header}
-        {readTeam ? <AdminChanges principal={principal} changes={changes} names={names} onApplied={people.reload} /> : <Notice title="Read-only">Pending admin changes are visible to admins and auditors.</Notice>}
+        {readTeam ? <AdminChanges principal={principal} changes={changes} names={names} offboarded={offboarded} onApplied={people.reload} /> : <Notice title="Read-only">Pending admin changes are visible to admins and auditors.</Notice>}
       </div>
     );
   const editPerson = people.data?.find((p) => p.user_id === editing) ?? null;
@@ -1115,7 +1170,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
         <Card>
           <CardContent>
             <Table>
-              <TableCaption>{people.data.length} console accounts</TableCaption>
+              <TableCaption>{people.data.length} console {people.data.length === 1 ? "account" : "accounts"}</TableCaption>
               <TableHeader>
                 <TableRow>
                   <TableHead>Person</TableHead>
@@ -1164,6 +1219,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
       )}
       {readTeam && !people.data && !people.error && <p className="text-sm text-muted-foreground">Loading people…</p>}
       <YourPasskeys />
+      <ApprovalKeys principal={principal} />
       {!readTeam && (
         <Notice title="Your access">
           You are {principal.roles.map((r) => roleLabels[r]).join(" + ")} on{" "}
@@ -1690,7 +1746,7 @@ function SignersSection({ principal }: { principal: Principal }) {
               <h3 className="mb-2 text-sm font-medium">Backend limits</h3>
               <dl className="grid gap-2 text-sm md:grid-cols-2">
                 {Object.entries(catalog.backend_limits).map(([k, v]) => (
-                  <div key={k} className="flex justify-between gap-4 rounded border px-3 py-2">
+                  <div key={k} className="flex justify-between gap-4 border px-3 py-2">
                     <dt className="text-muted-foreground">{k}</dt>
                     <dd className="font-mono">{v}</dd>
                   </div>
@@ -1805,7 +1861,7 @@ function FreezeSection({ principal }: { principal: Principal }) {
           <p className="text-sm text-muted-foreground">Nothing is frozen. New issuance runs under the active policy.</p>
         )}
         {freezes.data?.map((f) => (
-          <div key={freezeKey(f)} className="space-y-2 rounded-lg border border-destructive/40 p-4">
+          <div key={freezeKey(f)} className="space-y-2 border border-destructive/40 p-4">
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline" className={tone.danger}>Frozen</Badge>
               <span className="font-medium">{scopeLabel(freezeKey(f))}</span>
@@ -1872,7 +1928,7 @@ function FreezeSection({ principal }: { principal: Principal }) {
         ))}
         {responder ? (
           <form
-            className="space-y-3 rounded-lg border p-4"
+            className="space-y-3 border p-4"
             onSubmit={(e) => {
               e.preventDefault();
               void action.run(async () => {
@@ -1890,7 +1946,7 @@ function FreezeSection({ principal }: { principal: Principal }) {
                 <Label htmlFor="freeze-scope">Scope</Label>
                 <select
                   id="freeze-scope"
-                  className="h-11 w-full rounded-md border bg-background px-3 text-sm"
+                  className="h-11 w-full border border-input bg-background px-3 text-sm"
                   value={target}
                   onChange={(e) => setTarget(e.target.value)}
                 >
@@ -1947,7 +2003,7 @@ function FreezeSection({ principal }: { principal: Principal }) {
           </form>
         ) : (
           <p className="text-xs text-muted-foreground">
-            Freezing needs the security administrator role with access to every vault; the custody service also requires its designated freeze responder's signature.
+            Freezing needs the Admin role with access to every vault; the custody service also requires its designated freeze responder's signature.
           </p>
         )}
         {action.status}
@@ -2186,7 +2242,7 @@ function WebhooksCard({ principal, latest, signingKey }: { principal: Principal;
         )}
         {author && (
           <form
-            className="space-y-3 rounded-lg border p-4"
+            className="space-y-3 border p-4"
             onSubmit={(e) => {
               e.preventDefault();
               void action.run(async () => {
@@ -2227,7 +2283,7 @@ function WebhooksCard({ principal, latest, signingKey }: { principal: Principal;
             </fieldset>
             <div className="space-y-2">
               <Label htmlFor="hook-from">Start</Label>
-              <select id="hook-from" className="h-11 rounded-md border bg-background px-3 text-sm" value={from} onChange={(e) => setFrom(e.target.value)}>
+              <select id="hook-from" className="h-11 border border-input bg-background px-3 text-sm" value={from} onChange={(e) => setFrom(e.target.value)}>
                 <option value="latest">After the latest event{latest !== null ? ` (sequence ${latest})` : ""}</option>
                 <option value="start">From the first event (replay history)</option>
               </select>
@@ -2282,7 +2338,7 @@ function MigrationSection({ principal, snapshot }: { principal: Principal; snaps
           <CardDescription>
             Watch-only inventory ({inventory.length} saved addresses) →
             manifest → canary instructed in the source system → chain receipt
-            linked → a different security administrator approves the rest.
+            linked → a different Admin approves the rest.
             The source custodian signs every outbound transfer; this console
             cannot.
           </CardDescription>
@@ -2399,7 +2455,7 @@ function MigrationSection({ principal, snapshot }: { principal: Principal; snaps
                               <div className="space-y-1">
                                 <select
                                   aria-label={`Observed inbound movement for row ${r.row_id}`}
-                                  className="h-8 w-56 rounded-md border bg-background px-2 text-xs"
+                                  className="h-8 w-56 border border-input bg-background px-2 text-xs"
                                   value={receipt[key] ?? ""}
                                   onChange={(e) => setReceipt({ ...receipt, [key]: e.target.value })}
                                 >
@@ -2436,9 +2492,9 @@ function MigrationSection({ principal, snapshot }: { principal: Principal; snaps
                       {canaryRow.status !== "received"
                         ? "Needs the canary's chain receipt first."
                         : m.owner_user_id === principal.user_id
-                          ? "The manifest owner cannot approve; another security administrator must."
+                          ? "The manifest owner cannot approve; another Admin must."
                           : !approver
-                            ? "Needs the security administrator role."
+                            ? "Needs the Admin role."
                             : "Canary received; review the rows, then approve."}
                     </span>
                   </div>
@@ -2500,7 +2556,7 @@ function MigrationSection({ principal, snapshot }: { principal: Principal; snaps
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="mig-target">Target receiving address</Label>
-                  <select id="mig-target" required className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={targetId} onChange={(e) => { setTargetId(e.target.value); setAsset(""); }}>
+                  <select id="mig-target" required className="h-9 w-full border border-input bg-background px-2 text-sm" value={targetId} onChange={(e) => { setTargetId(e.target.value); setAsset(""); }}>
                     <option value="">Choose a target</option>
                     {targets.map((t) => (
                       <option key={t.deposit.deposit_address_id} value={t.deposit.deposit_address_id}>
@@ -2514,7 +2570,7 @@ function MigrationSection({ principal, snapshot }: { principal: Principal; snaps
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="mig-asset">Asset</Label>
-                  <select id="mig-asset" required className="h-9 w-full rounded-md border bg-background px-2 text-sm" value={asset} onChange={(e) => setAsset(e.target.value)}>
+                  <select id="mig-asset" required className="h-9 w-full border border-input bg-background px-2 text-sm" value={asset} onChange={(e) => setAsset(e.target.value)}>
                     <option value="">Choose an asset</option>
                     {target?.assets.map((a) => (
                       <option key={a.asset_id} value={a.asset_id}>{a.symbol} ({a.asset_id})</option>
@@ -2667,7 +2723,7 @@ function FreshnessSection({ principal }: { principal: Principal }) {
             Save thresholds
           </Button>
         ) : (
-          <p className="text-sm text-muted-foreground">Changing thresholds needs the security administrator role.</p>
+          <p className="text-sm text-muted-foreground">Changing thresholds needs the Admin role.</p>
         )}
       </CardContent>
     </Card>
@@ -2728,7 +2784,7 @@ export function AuditSection() {
       <CardContent className="space-y-4">
         <p
           role="status"
-          className={`rounded-lg border px-3 py-2 text-sm ${chain.ok ? tone.success : tone.danger}`}
+          className={`border px-3 py-2 text-sm ${chain.ok ? tone.success : tone.danger}`}
         >
           {chain.ok
             ? `Hash chain checked: ${chain.records} records link to head ${chain.head.slice(0, 16)}…`
@@ -2788,7 +2844,7 @@ export function AuditSection() {
 }
 
 /** GET a custody bridge resource; `reload()` refetches. */
-function useCustodyGet<T>(path: string, enabled = true) {
+export function useCustodyGet<T>(path: string, enabled = true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
@@ -2843,8 +2899,6 @@ type SignerTrustConfig = {
   config_epoch: number;
   previous_config_hash: string | null;
   governance: {
-    admin_keys: [string, number[]][];
-    admin_quorum: number;
     authority_key_id: string;
     approvers: { credential_id: string; person_id: string; role: string }[];
   };
@@ -2852,6 +2906,8 @@ type SignerTrustConfig = {
   chain_profiles: { chain_profile_id?: string }[];
   privilege_expansion_delay_seconds: number;
 };
+/** The admin roster in force (`catalog.admin_roster`), whose quorum signs trust changes. */
+type AdminRoster = { admin_keys: [string, number[]][]; admin_quorum: number };
 type SignerTrustStatus = { current: SignerTrustConfig; pending: (CustodyProposal & { diff: { direction?: string } })[] };
 
 /** A whole-second span as "2 d 3 h", "1 h 59 min 30 s" or "45 s". */
@@ -2891,6 +2947,8 @@ function useNow() {
  */
 function SignerTrustCard({ principal }: { principal: Principal }) {
   const trust = useCustodyGet<SignerTrustStatus>("signer-trust");
+  const catalog = useCustodyGet<{ admin_roster: AdminRoster }>("catalog");
+  const roster = catalog.data?.admin_roster;
   const action = useAction();
   const now = useNow();
   const [refresh, setRefresh] = useState(0);
@@ -2903,6 +2961,7 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
     !!changes.data?.some((c) => c.action.kind === "custody" && c.action.proposal_id === id && c.status === "applied");
   const reload = () => {
     trust.reload();
+    catalog.reload();
     changes.reload();
     setRefresh((n) => n + 1);
   };
@@ -2920,6 +2979,7 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
       </CardHeader>
       <CardContent className="space-y-4">
         {trust.error && <Problem title="Signer trust unavailable">{trust.error}</Problem>}
+        {catalog.error && <Problem title="Admin roster unavailable">{catalog.error}</Problem>}
         {current && (
           <dl className="grid gap-x-6 gap-y-2 text-sm md:grid-cols-[max-content_minmax(0,1fr)]">
             <dt className="text-muted-foreground">In force</dt>
@@ -2931,8 +2991,14 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
             </dd>
             <dt className="text-muted-foreground">Admin quorum</dt>
             <dd>
-              {current.governance.admin_quorum} of {current.governance.admin_keys.length}:{" "}
-              <span className="font-mono text-xs">{current.governance.admin_keys.map(([id]) => id).join(", ")}</span>
+              {roster ? (
+                <>
+                  {roster.admin_quorum} of {roster.admin_keys.length}:{" "}
+                  <span className="font-mono text-xs">{roster.admin_keys.map(([id]) => id).join(", ")}</span>
+                </>
+              ) : (
+                "Not loaded"
+              )}
             </dd>
             <dt className="text-muted-foreground">Authority key</dt>
             <dd className="font-mono text-xs">{current.governance.authority_key_id}</dd>
@@ -2968,32 +3034,22 @@ function SignerTrustCard({ principal }: { principal: Principal }) {
               const proposed = (p.change as { signer_trust?: { config?: Partial<SignerTrustConfig> } }).signer_trust?.config;
               const epoch = proposed?.config_epoch;
               const due = scheduledAt(p.state);
-              // A change needs a quorum of the administrators in force and a
-              // quorum of the governance it proposes; signatures count toward
-              // each set their administrator belongs to.
-              const quorums = [
-                { label: "in force", governance: current?.governance },
-                { label: "proposed", governance: proposed?.governance },
-              ].flatMap(({ label, governance }) => {
-                if (!governance) return [];
-                const ids = new Set(governance.admin_keys.map(([id]) => id));
-                const signed = (p.signatures ?? []).filter((s) => ids.has(s.credential_id)).length;
-                return [{ label, signed, quorum: governance.admin_quorum }];
-              });
+              // Signatures count when they verify under the roster in force.
+              const admins = new Set(roster?.admin_keys.map(([id]) => id));
+              const signed = (p.signatures ?? []).filter((sig) => admins.has(sig.credential_id)).length;
               return (
-                <div key={p.proposal_id} className="space-y-2 rounded-lg border p-4">
+                <div key={p.proposal_id} className="space-y-2 border p-4">
                   <div className="flex flex-wrap items-center gap-2 text-sm">
                     <span className="font-medium">Epoch {epoch ?? "?"}</span>
                     <span className="font-mono text-xs text-muted-foreground">{p.proposal_id}</span>
                     <Badge variant="outline" className={p.diff.direction === "widening" ? tone.attention : tone.success}>
                       {p.diff.direction === "widening" ? "Widens" : "Narrows"}
                     </Badge>
-                    {p.state === "pending_approvals" &&
-                      quorums.map((q) => (
-                        <Badge key={q.label} variant="outline" className={q.signed >= q.quorum ? tone.success : tone.attention}>
-                          {q.signed} of {q.quorum} {q.label} admin signatures
-                        </Badge>
-                      ))}
+                    {p.state === "pending_approvals" && roster && (
+                      <Badge variant="outline" className={signed >= roster.admin_quorum ? tone.success : tone.attention}>
+                        {signed} of {roster.admin_quorum} admin signatures
+                      </Badge>
+                    )}
                     {due !== null && (
                       <Badge variant="outline" className={due > now ? tone.attention : tone.success}>
                         {due > now ? `Activates in ${span(due - now)}` : "Due: ready to activate"}
@@ -3264,7 +3320,7 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
           <div className="space-y-2">
             <h3 className="text-sm font-medium">Recorded drills</h3>
             {drills.data.map((d) => (
-              <div key={d.drill_id} className="space-y-1 rounded-lg border p-3 text-sm">
+              <div key={d.drill_id} className="space-y-1 border p-3 text-sm">
                 <div className="flex flex-wrap items-center gap-2">
                   <Badge variant="outline" className={d.stale_reason ? tone.attention : tone.success}>{d.stale_reason ? "Stale" : "Current"}</Badge>
                   <span className="font-mono text-xs">{d.drill_id}</span>
@@ -3285,7 +3341,7 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
         )}
         {recorder && roster.data && (
           <form
-            className="space-y-3 rounded-lg border p-4"
+            className="space-y-3 border p-4"
             onSubmit={(e) => {
               e.preventDefault();
               void action.run(async () => {
@@ -3324,7 +3380,7 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
                 <div className="grid gap-3 md:grid-cols-2">
                   <div className="space-y-2">
                     <Label htmlFor="drill-lost">Halted signer</Label>
-                    <select id="drill-lost" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={lost} onChange={(e) => (setLost(e.target.value), setIntent(""))}>
+                    <select id="drill-lost" className="h-11 w-full border border-input bg-background px-3 text-sm" value={lost} onChange={(e) => (setLost(e.target.value), setIntent(""))}>
                       <option value="">Choose a signer</option>
                       {halted.map((s) => (
                         <option key={s.participant_id} value={s.participant_id}>{s.participant_id} (key {s.key_id})</option>
@@ -3333,7 +3389,7 @@ function RecoveryDrillsCard({ principal }: { principal: Principal }) {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="drill-intent">Signed test transfer</Label>
-                    <select id="drill-intent" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={intent} onChange={(e) => setIntent(e.target.value)} disabled={!lost}>
+                    <select id="drill-intent" className="h-11 w-full border border-input bg-background px-3 text-sm" value={intent} onChange={(e) => setIntent(e.target.value)} disabled={!lost}>
                       <option value="">{lost && candidates.length === 0 ? "No signed transfer on this key" : "Choose a transfer"}</option>
                       {candidates.map((r) => (
                         <option key={r.intent.intent_id} value={r.intent.intent_id}>{r.intent.intent_id}</option>
@@ -3549,7 +3605,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
                 </p>
               )}
               <div className="flex flex-wrap items-center gap-2">
-                <code className="break-all rounded border px-2 py-1 font-mono text-xs">{issued.token}</code>
+                <code className="break-all border px-2 py-1 font-mono text-xs">{issued.token}</code>
                 <Button size="sm" variant="outline" onClick={() => void navigator.clipboard.writeText(issued.token)}>
                   <Copy aria-hidden="true" /> Copy
                 </Button>
@@ -3565,7 +3621,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
         )}
         {author && (
           <form
-            className="space-y-3 rounded-lg border p-4"
+            className="space-y-3 border p-4"
             onSubmit={(e) => {
               e.preventDefault();
               void (async () => {
@@ -3588,7 +3644,7 @@ function ApiCredentialsCard({ principal }: { principal: Principal }) {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="cred-expiry">Expires after</Label>
-                <select id="cred-expiry" className="h-11 w-full rounded-md border bg-background px-3 text-sm" value={days} onChange={(e) => setDays(e.target.value)}>
+                <select id="cred-expiry" className="h-11 w-full border border-input bg-background px-3 text-sm" value={days} onChange={(e) => setDays(e.target.value)}>
                   {["1", "7", "30", "90", "365"].map((d) => (
                     <option key={d} value={d}>{d === "1" ? "1 day" : `${d} days`}</option>
                   ))}

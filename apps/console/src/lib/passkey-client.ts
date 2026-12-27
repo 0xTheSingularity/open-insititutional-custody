@@ -36,7 +36,7 @@ function explain(error: unknown): Error {
   if (name === "NotAllowedError") return new Error("The passkey prompt was cancelled or timed out. Try again.");
   if (name === "SecurityError")
     return new Error("This browser refused passkeys for this address. Open the console at http://localhost:4174.");
-  if (name === "InvalidStateError") return new Error("This authenticator already holds a passkey for this account.");
+  if (name === "InvalidStateError") return new Error("This device already holds one of your keys. Use a different device.");
   return new Error("The browser could not use a passkey here. Use a browser and device with passkey support.");
 }
 
@@ -66,8 +66,12 @@ export async function getPasskey(options: GetOptions) {
   };
 }
 
-/** Create a new ES256 passkey for the server's challenge (enrollment or adding one). */
-export async function createPasskey(options: CreateOptions) {
+/**
+ * Create a new ES256 passkey for the server's challenge (enrollment or
+ * adding one). `residentKey` "discouraged" fits keys that are always asked
+ * for by id, and keys that store none, such as Ledger's.
+ */
+export async function createPasskey(options: CreateOptions, residentKey: ResidentKeyRequirement = "preferred") {
   if (!window.PublicKeyCredential) throw new Error("This browser has no passkey support.");
   let credential: PublicKeyCredential;
   try {
@@ -79,7 +83,7 @@ export async function createPasskey(options: CreateOptions) {
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
         timeout: options.timeout,
         attestation: "none",
-        authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
+        authenticatorSelection: { residentKey, userVerification: "required" },
         excludeCredentials: options.allow_credentials.map((id) => ({ type: "public-key", id: unb64(id) })),
       },
     })) as PublicKeyCredential;

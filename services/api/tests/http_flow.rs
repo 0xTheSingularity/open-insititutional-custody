@@ -120,6 +120,7 @@ fn api(
         checks: PreSignChecks::default(),
         ceremonies: None,
         signer_domains: None,
+        scan_movers: Default::default(),
         wallet_locks: Default::default(),
     })
 }
@@ -2190,6 +2191,74 @@ async fn evm_http_bounded_replacement_reuses_the_template_grant() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let bumped: IntentRecord = serde_json::from_value(body).unwrap();
     assert_eq!(bumped.issuance.unwrap().signed.signed.candidate_revision, 2);
+}
+
+/// A bounded transfer is approved once and stays payable for a day: when its
+/// transaction ages, preview and submit rebuild it from fresh evidence and
+/// the approval still counts. After 24 hours it can be neither approved nor
+/// submitted, and an exact-candidate intent is never rebuilt.
+#[tokio::test]
+async fn bounded_transfer_stays_payable_for_a_day_and_then_expires() {
+    let world = World::new();
+    let sol = sol_chain(&world, true);
+    let c = &sol.chain;
+    let mut day = policy(1, vec![rule(&c.asset.asset_id, 1, 10_000_000)]);
+    day.max_evidence_age_seconds = 60;
+    world.authority.set_policy(&world.sign_policy(day)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let api = api(&world, c, Arc::new(SolanaSimulatorClient::new(sol.sim.clone())), &dir.path().join("api.sqlite"));
+    let app = router(api.clone());
+    let pass = |seconds: u64| {
+        world.clock.advance(seconds);
+        sol.sim.clock().advance(seconds).unwrap();
+    };
+    let mut ids = vec![];
+    for (id, mode) in [
+        ("day-paid", ApprovalMode::BoundedDirectTransfer),
+        ("day-late", ApprovalMode::BoundedDirectTransfer),
+        ("day-exact", ApprovalMode::ExactCandidate),
+    ] {
+        let intent = c.intent(id, 1_000, 10_000_000, mode);
+        // `call` sends one fixed idempotency key, so create these directly.
+        ids.push(api.create(&api.authenticate("proposer").unwrap(), intent, id).unwrap());
+    }
+    let (paid, late, exact) = (&ids[0], &ids[1], &ids[2]);
+    let grant = |r: &IntentRecord, scope: GrantScope, expires: u64| serde_json::to_value(world.grant(&r.built, 0, scope, expires)).unwrap();
+    let bounded = |r: &IntentRecord| GrantScope::BoundedDirectTransfer { template: r.built.template.clone().unwrap() };
+    let approve = grant(paid, bounded(paid), NOW + 2 * BOUNDED_INTENT_SECONDS);
+    assert_eq!(call(&app, "POST", "/v1/intents/day-paid/approvals", "approver", Some(approve)).await.0, StatusCode::OK);
+
+    pass(23 * 60 * 60);
+    let (status, package) = call(&app, "GET", "/v1/intents/day-paid/preview", "approver", None).await;
+    assert_eq!(status, StatusCode::OK, "{package}");
+    let package: ApprovalPackage = serde_json::from_value(package).unwrap();
+    assert_eq!(package.candidate.candidate_revision, 2, "an old transaction is rebuilt for review");
+    assert_eq!(package.intent, paid.intent, "the payment itself never changes");
+    let again = call(&app, "GET", "/v1/intents/day-paid/preview", "approver", None).await.1;
+    assert_eq!(serde_json::from_value::<ApprovalPackage>(again).unwrap(), package, "a fresh one is returned as is");
+    let (_, package) = call(&app, "GET", "/v1/intents/day-exact/preview", "approver", None).await;
+    assert_eq!(serde_json::from_value::<ApprovalPackage>(package).unwrap(), exact.built.package, "exact mode is never rebuilt");
+    pass(61);
+    let (status, body) = call(&app, "POST", "/v1/intents/day-paid/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sent: IntentRecord = serde_json::from_value(body).unwrap();
+    assert_eq!(sent.issuance.unwrap().signed.signed.candidate_revision, 3);
+    let (status, body) = call(&app, "POST", "/v1/intents/day-paid/submit", "proposer", None).await;
+    assert_eq!(status, StatusCode::OK, "resubmitting sends the same signed bytes: {body}");
+    assert_eq!(serde_json::from_value::<IntentRecord>(body).unwrap().issuance.unwrap().signed.signed.candidate_revision, 3);
+
+    pass(60 * 60);
+    let approve = grant(late, bounded(late), NOW + 2 * BOUNDED_INTENT_SECONDS);
+    for (path, who, body) in [("approvals", "approver", Some(approve)), ("submit", "proposer", None)] {
+        let (_, error) = call(&app, "POST", &format!("/v1/intents/day-late/{path}"), who, body).await;
+        assert_eq!(error["code"].as_str(), Some("POLICY_DENIED"), "{path}: {error}");
+        assert!(error.to_string().contains("24 hours"), "{path}: {error}");
+    }
+
+    let mut postdated = c.intent("day-postdated", 1_000, 10_000_000, ApprovalMode::BoundedDirectTransfer);
+    postdated.created_at = UnixSeconds(oic_authorization_state::Clock::now(world.clock.as_ref()).0 + 3_600);
+    let error = api.create(&api.authenticate("proposer").unwrap(), postdated, "day-postdated").unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest, "{error}");
 }
 
 /// CodeRabbit finding on PR #101: an approver that replays its unexpired

@@ -1,0 +1,21 @@
+[Unit]
+Description=Wallet: custody service, signers and approver page
+After=network-online.target
+Wants=network-online.target
+OnFailure=oic-alert@%n.service
+
+[Service]
+ExecStart=/opt/oic/scripts/oic-up.sh stack
+User=oic
+Group=oic
+EnvironmentFile=/etc/oic/wallet.env
+Restart=on-failure
+RestartSec=5s
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/oic
+
+[Install]
+WantedBy=multi-user.target

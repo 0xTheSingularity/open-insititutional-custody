@@ -1,0 +1,7 @@
+[Unit]
+Description=Wallet: tell Slack that %i failed
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/oic/wallet.env
+ExecStart=/bin/sh -c '[ -z "$OIC_NOTIFY_SLACK_WEBHOOK" ] || curl -sf --max-time 20 -H "Content-Type: application/json" -d "{\\"text\\":\\"Wallet server problem: %i stopped working.\\"}" "$OIC_NOTIFY_SLACK_WEBHOOK"'

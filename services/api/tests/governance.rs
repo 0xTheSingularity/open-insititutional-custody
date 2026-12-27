@@ -138,6 +138,7 @@ fn api_with(world: &World, c: &Chain, path: &std::path::Path, mainnet: bool, cer
         checks: PreSignChecks::default(),
         ceremonies,
         signer_domains: None,
+        scan_movers: Default::default(),
         wallet_locks: Default::default(),
     })
 }
@@ -224,6 +225,7 @@ async fn every_scope_reaches_only_its_routes() {
         ("/v1/recovery-drills", Scope::Recover),
         ("/v1/api-credentials/proposals", Scope::Administer),
         ("/v1/api-credentials/x/revocations", Scope::Administer),
+        ("/v1/approval-credentials/enrollments", Scope::Administer),
         ("/v1/approval-credentials/retirements", Scope::Administer),
         ("/v1/signer-trust/proposals", Scope::Administer),
         ("/v1/admin-roster/proposals", Scope::Administer),
@@ -899,6 +901,69 @@ async fn offboarded_members_approval_key_retires_at_admin_quorum() {
     assert_eq!(state(&done), "active", "{done}");
     assert_eq!(done["state"]["active"]["commit_sequence"], committed, "{done}");
     assert!(!api.coordinator.authority().approval_credentials().unwrap().unwrap().iter().any(|c| c.credential_id == credential.credential_id));
+}
+
+/// A new approval passkey needs two admin-quorum changes in order: the
+/// signers' trust configuration, then the authority's enrollment. Until both
+/// are in force the key is not offered to approvers.
+/// Verify: `cargo test -p oic-service-api --test governance approval_passkey`.
+#[tokio::test]
+async fn approval_passkey_enrolls_at_admin_quorum_after_the_signers_learn_it() {
+    let (world, evm, _dir, api, app) = setup(0);
+    let genesis = world.trust_roots(vec![evm.chain.profile.clone()]).trust_config;
+    api.install_signer_trust(&oic_signer::sign_signer_trust_config(genesis, &world.admins[..2]).unwrap()).unwrap();
+    let path = "/v1/approval-credentials/enrollments";
+    // The P-256 generator, a valid public key nobody holds.
+    let sec1 = "036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296";
+    let credential = oic_approval_verifier::ApproverCredential {
+        credential_id: CredentialId::unchecked("passkey-1"),
+        person_id: CredentialId::unchecked("naman"),
+        verifying_key: oic_policy_kernel::ApproverKey::WebAuthn {
+            public_key_sec1: Bytes((0..33).map(|i| u8::from_str_radix(&sec1[2 * i..2 * i + 2], 16).unwrap()).collect()),
+            rp_id: "wallet.example".into(),
+            allowed_origins: vec!["https://wallet.example".into()],
+            backup_eligible: false,
+            aaguid: None,
+        },
+        role: ApprovalRole::TreasuryApprover,
+    };
+    let request = |label: &str| {
+        Some(serde_json::to_value(oic_service_api::ApproverEnrollment { credential: credential.clone(), raw_credential_id: Bytes(vec![7; 16]), label: label.into() }).unwrap())
+    };
+
+    assert_eq!(call(&app, "POST", path, "only-read", request("Ledger")).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", path, "admin", request(" ")).await.0, StatusCode::BAD_REQUEST);
+    let mut software = request("Ledger").unwrap();
+    software["credential"] = serde_json::to_value(&world.approver_credentials()[0]).unwrap();
+    assert_eq!(call(&app, "POST", path, "admin", Some(software)).await.0, StatusCode::BAD_REQUEST, "only passkeys");
+
+    let (status, proposals) = call(&app, "POST", path, "admin", request("Ledger")).await;
+    assert_eq!(status, StatusCode::OK, "{proposals}");
+    let (trust, enroll) = (&proposals[0], &proposals[1]);
+    assert!(trust["change"]["signer_trust"].is_object() && enroll["change"]["approval_credential"].is_object(), "{proposals}");
+    assert_eq!((&trust["diff"]["direction"], &enroll["diff"]["direction"]), (&json!("widening"), &json!("widening")));
+    assert_eq!(call(&app, "POST", path, "admin", request("Ledger")).await.1, proposals, "asking again returns the same proposals");
+    assert_eq!(call(&app, "POST", path, "admin", request("Other")).await.0, StatusCode::CONFLICT);
+
+    // Out of order: the quorum is met, but the key waits for the signers.
+    admin_approves(&app, &world, enroll, 0).await;
+    assert_eq!(admin_approves(&app, &world, enroll, 1).await.0, StatusCode::CONFLICT);
+    let enrolled = || api.coordinator.authority().approval_enrollments().unwrap().contains_key(&credential.credential_id);
+    assert!(!enrolled());
+    admin_approves(&app, &world, trust, 0).await;
+    let (_, done) = admin_approves(&app, &world, trust, 1).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert_eq!(call(&app, "GET", "/v1/approval-credentials", "only-read", None).await, (StatusCode::OK, json!([])));
+    let left = call(&app, "POST", path, "admin", request("Ledger")).await.1;
+    assert_eq!(left.as_array().unwrap().len(), 1, "only the enrollment is left: {left}");
+
+    let activate = format!("/v1/configuration-proposals/{}/activate", enroll["proposal_id"].as_str().unwrap());
+    let (_, done) = call(&app, "POST", &activate, "admin", None).await;
+    assert_eq!(state(&done), "active", "{done}");
+    assert!(enrolled());
+    let (status, listed) = call(&app, "GET", "/v1/approval-credentials", "only-read", None).await;
+    assert_eq!((status, &listed[0]["label"], &listed[0]["person_id"]), (StatusCode::OK, &json!("Ledger"), &json!("naman")), "{listed}");
+    assert_eq!(call(&app, "POST", path, "admin", request("Ledger")).await.0, StatusCode::CONFLICT, "ids are never reused");
 }
 
 /// Adding a token is an admin-quorum change: lookups and proposals need

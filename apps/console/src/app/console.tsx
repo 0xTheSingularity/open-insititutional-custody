@@ -4,35 +4,29 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  ShieldCheck,
+  ChevronDown,
   LockKeyhole,
-  LayoutGrid,
-  List,
   RotateCw,
   CircleAlert,
-  ArrowLeftRight,
-  PanelsTopLeft,
   Info,
-  Wallet,
-  ClipboardCheck,
-  ContactRound,
-  Workflow,
-  Globe,
-  HandCoins,
-  History,
-  Settings2,
   Menu,
-  Users,
-  ScrollText,
-  Coins,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
 import { Card, CardContent } from "@/components/ui/card";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Separator } from "@/components/ui/separator";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { SetupView } from "@/components/setup";
+import { GuideView } from "@/components/guide";
+import { screenFor, screens } from "@/lib/navigation";
 import { InventoryView } from "@/components/inventory";
 import { ReadinessView } from "@/components/readiness";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -107,46 +101,6 @@ async function api<T>(
   return response.json() as Promise<T>;
 }
 
-const navigation = [
-  {
-    href: "/overview",
-    label: "Overview",
-    icon: PanelsTopLeft,
-  },
-  { href: "/vaults", label: "Vaults", icon: Wallet },
-  { href: "/tokens", label: "Tokens", icon: Coins },
-  {
-    href: "/transfers",
-    label: "Transfers",
-    icon: ArrowLeftRight,
-  },
-  { href: "/approvals", label: "Approvals", icon: ClipboardCheck },
-  { href: "/destinations", label: "Destinations", icon: ContactRound },
-  { href: "/operations", label: "Operations", icon: Workflow },
-  { href: "/wallet", label: "Super wallet", icon: LockKeyhole },
-  { href: "/activity", label: "Activity", icon: History },
-  { href: "/team", label: "Team & access", icon: Users },
-  { href: "/audit", label: "Audit log", icon: ScrollText },
-  { href: "/funding", label: "Funding", icon: HandCoins },
-  { href: "/setup/networks", label: "Networks", icon: Globe },
-  { href: "/administration", label: "Administration", icon: Settings2 },
-  {
-    href: "/setup",
-    label: "Getting started",
-    icon: LayoutGrid,
-  },
-  {
-    href: "/inventory",
-    label: "Address inventory",
-    icon: List,
-  },
-  {
-    href: "/readiness",
-    label: "Readiness",
-    icon: ShieldCheck,
-  },
-];
-
 /**
  * The console shell every page renders. It loads the session
  * (`GET /console-api/v1/session`) and shows {@link SignIn} until someone is
@@ -160,20 +114,15 @@ export default function Console() {
   const pathname = usePathname();
   // Search has no navigation entry, so no nav link is marked current there.
   const current =
-    (pathname === "/search"
-      ? { href: "/search", label: "Search", icon: Search }
-      : undefined) ??
-    navigation.find(
-      (item) =>
-        item.href === pathname ||
-        pathname.startsWith(`${item.href}/`) ||
-        (item.href === "/operations" && pathname.startsWith("/cases/")),
-    ) ?? navigation[0];
+    pathname === "/search"
+      ? { href: "/search", label: "Search", about: "References, addresses, transactions and cases you can see." }
+      : screenFor(pathname);
   const router = useRouter();
   const [menuOpen, setMenuOpen] = useState(false);
   const [data, setData] = useState<Snapshot | null>(null);
   const [session, setSession] = useState<{
     bootstrap_required: boolean;
+    sso: { domain: string } | null;
     principal: Principal | null;
   } | null>(null);
   const [demoMode, setDemoMode] = useState(false);
@@ -255,10 +204,12 @@ export default function Console() {
   const signOut = useCallback(async () => {
     await perform(async () => {
       await api("session/logout", "POST", {});
-      setSession({ bootstrap_required: false, principal: null });
+      setSession((s) => ({ bootstrap_required: false, sso: s?.sso ?? null, principal: null }));
       setData(null);
+      // Without this, one click on ETO SSO signs the last person back in.
+      if (session?.sso) window.location.assign("/cdn-cgi/access/logout");
     });
-  }, [perform]);
+  }, [perform, session?.sso]);
   const principal = session?.principal ?? null;
   const canAdmin = sectionsFor(principal).length > 0;
   const canImport =
@@ -279,7 +230,7 @@ export default function Console() {
       : pathname === "/transfers/new"
         ? demo
           ? "Explore transfer review"
-          : "New local transfer"
+          : "New transfer"
         : pathname.startsWith("/transfers/")
           ? "Transfer details"
           : pathname.startsWith("/cases/")
@@ -295,50 +246,75 @@ export default function Console() {
               : pathname === "/readiness"
                 ? "Production readiness"
                 : pathname === "/funding"
-                  ? "Fund test wallets"
+                  ? "Add funds"
                 : pathname === "/setup"
-                  ? "Workspace setup"
+                  ? "Getting started"
                   : current.label;
 
-  const links = navigation
+  // These open with their own headline, so the shared one is read only
+  // by screen readers.
+  const ownHeader =
+    !demo &&
+    (["/overview", "/funding"].includes(pathname) || pathname.startsWith("/transfers/"));
+
+  const shownScreens = screens
     .filter((item) => item.href !== "/administration" || demo || canAdmin)
     // Every member manages their own passkeys on /team; the audit log needs admin.read.
     .filter((item) => item.href !== "/audit" || principal?.capabilities.includes("admin.read"))
-    .filter((item) => !["/team", "/audit", "/tokens"].includes(item.href) || !demo)
-    .map((item, index, shown) => (
-    <Fragment key={item.href}>
-      {(index === 0 || shown[index - 1]?.href === "/activity") && (
-        <p className="console-nav-heading">
-          {index === 0 ? "Operations" : "Workspace"}
-        </p>
-      )}
-      <Button asChild variant="ghost" className="console-nav-link">
-        {/* Only /wallet's CSP allows compiling the WASM device, and a client
-            navigation keeps the current document's CSP: cross that boundary
-            with a full page load. */}
-        {(item.href === "/wallet") !== (current.href === "/wallet") ? (
-          <a href={item.href} aria-current={current.href === item.href ? "page" : undefined}>
-            <item.icon className="size-4" aria-hidden="true" />
-            {item.label}
-          </a>
-        ) : (
-          <Link
-            href={item.href}
-            onClick={() => setMenuOpen(false)}
-            aria-current={current.href === item.href ? "page" : undefined}
-          >
-            <item.icon className="size-4" aria-hidden="true" />
-            {item.label}
-          </Link>
-        )}
-      </Button>
-    </Fragment>
-  ));
+    .filter((item) => !["/team", "/audit", "/tokens"].includes(item.href) || !demo);
+  const groups = [...new Set(shownScreens.map((item) => item.group))].map((group) => ({
+    group,
+    items: shownScreens.filter((item) => item.group === group),
+  }));
+  // Only /wallet's CSP allows compiling the WASM device, and a client
+  // navigation keeps the current document's CSP: cross that boundary with a
+  // full page load.
+  const screenLink = (item: (typeof screens)[number]) => {
+    const page = current.href === item.href ? "page" : undefined;
+    return (item.href === "/wallet") !== (current.href === "/wallet") ? (
+      <a href={item.href} aria-current={page}>
+        {item.label}
+      </a>
+    ) : (
+      <Link href={item.href} aria-current={page} onClick={() => setMenuOpen(false)}>
+        {item.label}
+      </Link>
+    );
+  };
+  const sending = pathname === "/transfers/new";
+  const primary = [
+    ["/overview", "Portfolio", current.href === "/overview"],
+    ["/transfers/new", "Send", sending],
+    ["/funding", "Receive", current.href === "/funding"],
+    ["/transfers", "Transfers", current.href === "/transfers" && !sending],
+    ["/approvals", "Approvals", current.href === "/approvals"],
+  ] as const;
+
+  // People need the guide before their first sign-in; it holds no wallet data.
+  if (pathname === "/guide" && !demoMode && session && !session.principal)
+    return (
+      <main id="main" className="mx-auto max-w-6xl space-y-8 p-6 sm:p-12">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="flex items-center gap-2 text-sm font-medium">
+            <span className="console-mark" aria-hidden="true" />
+            The Singularity
+          </p>
+          <Button asChild variant="outline">
+            <Link href="/setup">Sign in</Link>
+          </Button>
+        </div>
+        <h1 className="text-[28px] leading-tight font-medium tracking-[-0.03em] sm:text-[32px]">
+          How-to guide
+        </h1>
+        <GuideView />
+      </main>
+    );
 
   if (!demoMode && session && !session.principal)
     return (
       <SignIn
         bootstrapRequired={session.bootstrap_required}
+        sso={session.sso}
         onSignedIn={() => void reload()}
       />
     );
@@ -351,68 +327,50 @@ export default function Console() {
       >
         Skip to content
       </a>
-      <aside className="console-rail">
-        <Link
-          href="/setup"
-          className="console-brand"
-          aria-label="The Singularity custody console"
-        >
-          <span className="console-mark" aria-hidden="true" />
-          The Singularity
-        </Link>
-        <nav aria-label="Main navigation" className="space-y-1">
-          {links}
-        </nav>
-        <div className="mt-auto hidden pt-16 lg:block">
-          <Separator />
-          <div className="space-y-4 px-3 py-5 text-xs text-muted-foreground">
-            <div>
-              <span>Test workspace</span>
-              <p className="mt-1 break-words text-sm font-medium text-foreground">
-                {data?.setup.workspace_name ?? "Local workspace"}
-              </p>
-            </div>
-            <p className="flex items-center gap-2 text-foreground">
-              <LockKeyhole className="size-3.5" aria-hidden="true" />
-              No signing authority
-            </p>
-          </div>
-        </div>
-      </aside>
       <div className="console-workspace">
-        <header className="console-topbar text-xs">
-          <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
-            <SheetTrigger asChild>
-              <Button
-                variant="outline"
-                size="icon"
-                className="size-11 lg:hidden"
-                aria-label="Open navigation"
-              >
-                <Menu aria-hidden="true" />
-              </Button>
-            </SheetTrigger>
-            <SheetContent
-              side="left"
-              className="overflow-y-auto bg-card px-3 pb-6"
-            >
-              <SheetHeader>
-                <SheetTitle>The Singularity</SheetTitle>
-                <SheetDescription>
-                  Test workspace · no signing authority
-                </SheetDescription>
-              </SheetHeader>
-              <nav aria-label="Mobile navigation" className="space-y-1">
-                {links}
-              </nav>
-            </SheetContent>
-          </Sheet>
-          <span className="mr-auto min-w-0 truncate text-muted-foreground">
-            <span className="hidden sm:inline">
-              Custody <span className="px-2">/</span>
-            </span>
-            <span className="text-foreground">{current.label}</span>
-          </span>
+        <header className="console-topbar">
+          <Link href="/overview" className="console-brand" aria-label="The Singularity, portfolio">
+            <span className="console-mark" aria-hidden="true" />
+          </Link>
+          <nav aria-label="Main navigation" className="mr-auto hidden items-center gap-1 lg:flex">
+            {primary.map(([href, label, active]) =>
+              current.href === "/wallet" ? (
+                <a key={href} href={href} className="console-nav-link">
+                  {label}
+                </a>
+              ) : (
+                <Link key={href} href={href} className="console-nav-link" aria-current={active ? "page" : undefined}>
+                  {label}
+                </Link>
+              ),
+            )}
+            <DropdownMenu>
+              <DropdownMenuTrigger className="console-nav-link group flex cursor-pointer items-center gap-1">
+                More
+                <ChevronDown
+                  aria-hidden="true"
+                  className="size-4 transition-transform group-data-[state=open]:rotate-180"
+                />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent sideOffset={12} className="grid w-[44rem] grid-cols-4 gap-x-4 p-6">
+                {groups.map(({ group, items }) => (
+                  <DropdownMenuGroup key={group} aria-label={group}>
+                    <DropdownMenuLabel className="text-sm">{group}</DropdownMenuLabel>
+                    {items.map((item) => (
+                      <DropdownMenuItem
+                        key={item.href}
+                        asChild
+                        className="cursor-pointer py-2 text-base font-medium aria-[current=page]:text-brand"
+                      >
+                        {screenLink(item)}
+                      </DropdownMenuItem>
+                    ))}
+                  </DropdownMenuGroup>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </nav>
+          <span className="mr-auto font-medium lg:hidden">{sending ? "Send" : current.label}</span>
           {(demo || connection) && (
             <NetworkBadge
               className="hidden sm:inline-flex"
@@ -423,46 +381,99 @@ export default function Console() {
           {!demo && principal && (
             <form
               role="search"
-              className="hidden items-center gap-2 md:flex"
+              className="relative hidden md:block"
               onSubmit={(event) => {
                 event.preventDefault();
                 if (search.trim())
                   router.push(`/search?q=${encodeURIComponent(search.trim())}`);
               }}
             >
-              <Search className="size-4 text-muted-foreground" aria-hidden="true" />
+              <Search
+                className="absolute top-1/2 left-3.5 size-5 -translate-y-1/2 text-muted-foreground"
+                aria-hidden="true"
+              />
               <Input
                 aria-label="Search references, intents, transactions, vaults, destinations, cases and events"
-                placeholder="Search everything you can see"
-                className="h-9 w-64"
+                placeholder="Search"
+                className="h-10 w-60 bg-muted pl-11"
                 maxLength={160}
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
             </form>
           )}
-          {principal && (
-            <span className="hidden max-w-72 flex-col text-right leading-tight lg:flex">
-              <span className="truncate text-foreground">{principal.display_name}</span>
-              <span className="truncate text-muted-foreground">
-                {principal.roles.map((r) => roleLabels[r]).join(" + ")}
-                {principal.vaults.includes("*") ? " · all vaults" : ` · ${principal.vaults.join(", ")}`}
-              </span>
-            </span>
-          )}
+          <Button
+            variant="ghost"
+            size="icon"
+            className="size-10"
+            aria-label="Reload"
+            title="Reload"
+            onClick={() => void reload()}
+            disabled={busy}
+          >
+            <RotateCw aria-hidden="true" />
+          </Button>
           <ThemeToggle />
           {principal && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-9 gap-2"
-              onClick={() => void signOut()}
-              disabled={busy}
-            >
-              <LogOut aria-hidden="true" />
-              Sign out
-            </Button>
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button className="hidden max-w-48 sm:inline-flex" aria-label={`Account: ${principal.display_name}`}>
+                  <span className="truncate">{principal.display_name}</span>
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" sideOffset={12} className="w-72 p-3">
+                <DropdownMenuLabel className="px-3 py-2 text-sm">
+                  <span className="block text-base font-medium text-foreground">{principal.display_name}</span>
+                  {principal.roles.map((r) => roleLabels[r]).join(" + ")}
+                  {principal.vaults.includes("*") ? " · all vaults" : ` · ${principal.vaults.join(", ")}`}
+                </DropdownMenuLabel>
+                <DropdownMenuItem
+                  className="cursor-pointer px-3 py-2.5 text-base"
+                  onSelect={() => void signOut()}
+                  disabled={busy}
+                >
+                  <LogOut aria-hidden="true" />
+                  Sign out
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
           )}
+          <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
+            <SheetTrigger asChild>
+              <Button variant="outline" size="icon" className="size-11 lg:hidden" aria-label="Open navigation">
+                <Menu aria-hidden="true" />
+              </Button>
+            </SheetTrigger>
+            <SheetContent side="right" className="overflow-y-auto bg-background px-4 pb-6">
+              <SheetHeader>
+                <SheetTitle>The Singularity</SheetTitle>
+                <SheetDescription>
+                  {principal
+                    ? `${principal.display_name} · ${principal.roles.map((r) => roleLabels[r]).join(" + ")}`
+                    : "Console navigation"}
+                </SheetDescription>
+              </SheetHeader>
+              <nav aria-label="Mobile navigation" className="space-y-6 px-4">
+                <Link href="/transfers/new" className="block py-1 text-2xl font-medium" onClick={() => setMenuOpen(false)}>
+                  Send
+                </Link>
+                {groups.map(({ group, items }) => (
+                  <div key={group} className="flex flex-col [&>a]:py-2.5 [&>a]:text-xl [&>a]:font-medium [&>a[aria-current]]:text-brand">
+                    <p className="text-sm text-muted-foreground">{group}</p>
+                    {items.map((item) => (
+                      <Fragment key={item.href}>{screenLink(item)}</Fragment>
+                    ))}
+                  </div>
+                ))}
+                {principal && (
+                  <Button variant="outline" className="h-12 w-full" onClick={() => void signOut()} disabled={busy}>
+                    <LogOut aria-hidden="true" />
+                    Sign out
+                  </Button>
+                )}
+              </nav>
+            </SheetContent>
+          </Sheet>
         </header>
         <main
           id="main"
@@ -470,70 +481,36 @@ export default function Console() {
           aria-busy={busy}
           className="console-main space-y-8 outline-none"
         >
-          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-            <AuditNotice />
-            <span className="text-muted-foreground">
-              {demo
-                ? "Sample data only."
-                : connection?.network === "mainnet"
-                  ? "Mainnet: real funds are at risk."
-                  : "Test networks and simulators only."}
-            </span>
-          </p>
-          <div className="flex flex-wrap items-start justify-between gap-5">
-            <div className="max-w-2xl">
-              <h1 className="font-heading text-[32px] leading-tight font-normal tracking-[-0.02em] sm:text-4xl">
+          {(demo || connection?.network === "mainnet") && (
+            <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+              <AuditNotice />
+              <span className="text-muted-foreground">
+                {demo ? "Sample data only." : "Mainnet: real funds are at risk."}
+              </span>
+            </p>
+          )}
+          {ownHeader ? (
+            <h1 className="sr-only">{title}</h1>
+          ) : (
+            <div className="space-y-2">
+              <h1 className="text-3xl font-medium sm:text-4xl">
                 {title}
               </h1>
-              <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+              <p className="max-w-prose text-muted-foreground">
                 {/^\/vaults\/[^/]+\/policy$/.test(pathname)
                   ? "Who must approve at each amount, how much each token may move, and where it may go."
                   : pathname === "/tokens/add"
-                    ? "Two admins approve each new token, each with a passkey, before anyone can send it."
-                  : [
-                  "/overview",
-                  "/vaults",
-                  "/transfers",
-                  "/approvals",
-                  "/destinations",
-                  "/operations",
-                  "/activity",
-                  "/search",
-                ].includes(current.href)
-                  ? demo
-                    ? "Fixed sample records. Nothing here is live."
-                    : "Vaults, transfers and evidence from your local custody stack."
-                  : pathname === "/funding"
-                    ? "Send test funds to your vault. Balances update on their own."
-                    : pathname === "/setup/networks"
-                      ? "The networks this install reads, and the mainnet lock."
-                  : pathname === "/inventory"
-                    ? demo
-                      ? "Sample public addresses."
-                      : "Public addresses you watch. Your current custodian keeps control."
-                    : pathname === "/readiness"
-                      ? "What must be verified before real funds."
-                      : current.href === "/tokens"
-                        ? "Balances are read from chain when this page opens. A new token needs two admins before anyone can send it."
-                      : current.href === "/team"
-                        ? "Who can sign in, what each role may do, and which vaults each person reaches."
-                        : current.href === "/audit"
-                          ? "Append-only record of every member, role, policy, proposal, approval and signing request in this console."
-                      : demo
-                        ? "Sample setup and administration."
-                        : "Name the workspace, import addresses, send a test transfer."}
+                    ? "Two Admins approve each new token, each with a passkey, before anyone can send it."
+                    : pathname === "/transfers/new"
+                      ? "Fill it in, check it, then create it. Nothing is signed or sent yet."
+                      : pathname.startsWith("/transfers/")
+                        ? "Where this transfer is, and who acts next."
+                        : demo && operator
+                          ? "Fixed sample records. Nothing here is live."
+                          : current.about}
               </p>
             </div>
-            <Button
-              variant="outline"
-              className="h-11 gap-2 sm:mt-1 sm:h-9"
-              onClick={() => void reload()}
-              disabled={busy}
-            >
-              <RotateCw aria-hidden="true" />
-              Reload
-            </Button>
-          </div>
+          )}
           {demo && (
             <Alert className="sample-notice">
               <Info aria-hidden="true" />
@@ -575,7 +552,10 @@ export default function Console() {
               </AlertDescription>
             </Alert>
           )}
-          {!data && !error && (
+          {pathname === "/guide" && (
+            <GuideView approverOrigin={demo ? undefined : data?.preflight.approver_origin} />
+          )}
+          {!data && !error && pathname !== "/guide" && (
             <Card role="status">
               <CardContent className="space-y-4">
                 <span className="text-sm text-muted-foreground">
@@ -687,6 +667,7 @@ export default function Console() {
               {pathname === "/setup" && (
                 <SetupView
                   snapshot={data}
+                  principal={principal}
                   disabled={
                     busy ||
                     stale ||
@@ -700,7 +681,7 @@ export default function Console() {
                         base_revision: data.setup.revision,
                       });
                       setData(saved);
-                      setMessage("Test workspace saved on this machine.");
+                      setMessage("Workspace name saved on this machine.");
                       return saved;
                     })
                   }
@@ -713,7 +694,7 @@ export default function Console() {
                   readOnlyReason={
                     canImport
                       ? undefined
-                      : "Your role can view this inventory. Importing addresses needs a treasury operator or security administrator."
+                      : "Your role can view this inventory. Importing addresses needs a Proposer or an Admin."
                   }
                   onPreview={(csv) =>
                     perform(() =>
@@ -737,11 +718,7 @@ export default function Console() {
               )}
               {pathname === "/readiness" && <ReadinessView snapshot={data} />}
               {current.href === "/wallet" && <SuperWalletView principal={principal} pathname={pathname} demo={demo} />}
-              <Separator />
               <footer className="flex flex-wrap justify-between gap-3 text-xs text-muted-foreground">
-                <span className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                  <span>No private keys or approval authority in this console.</span>
-                </span>
                 <span>
                   {demo
                     ? "Read-only sample · no user data is saved"

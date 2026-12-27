@@ -6,14 +6,16 @@
  * Shows the first-administrator form while no account exists
  * (`bootstrap_required`), otherwise passkey sign-in, with links to accept an
  * invitation by registering a passkey and to sign in with a password
- * instead. Calls `onSignedIn` after the server sets the session cookie.
+ * instead. With company sign-in (`sso`) it shows one ETO SSO button and
+ * nothing else. Calls `onSignedIn` after the server sets the session cookie.
  * Console login grants no approval, administrative or signing authority.
  *
  * Verify: `npm test -- --test-name-pattern "passkey sign-in"` for the routes;
  * open `http://localhost:4174` signed out to inspect the screen.
  */
 import { useState } from "react";
-import { KeyRound, LockKeyhole } from "lucide-react";
+import Link from "next/link";
+import { ArrowRight, LockKeyhole } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -28,18 +30,20 @@ import {
 import { consoleApi } from "@/lib/console-client";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
 
-type Mode = "bootstrap" | "passkey" | "login" | "enroll";
+type Mode = "bootstrap" | "passkey" | "login" | "enroll" | "sso";
 
 /** Sign-in card. Shows bootstrap when `bootstrapRequired`, otherwise login
  * and invitation enrollment; calls `onSignedIn` once a session exists. */
 export function SignIn({
   bootstrapRequired,
+  sso,
   onSignedIn,
 }: {
   bootstrapRequired: boolean;
+  sso: { domain: string } | null;
   onSignedIn: () => void;
 }) {
-  const [mode, setMode] = useState<Mode>(bootstrapRequired ? "bootstrap" : "passkey");
+  const [mode, setMode] = useState<Mode>(sso ? "sso" : bootstrapRequired ? "bootstrap" : "passkey");
   const [fields, setFields] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -51,7 +55,9 @@ export function SignIn({
     setBusy(true);
     setError("");
     try {
-      if (mode === "passkey") {
+      if (mode === "sso") {
+        await consoleApi("session/sso", "POST", {});
+      } else if (mode === "passkey") {
         const options = await consoleApi<GetOptions>("session/passkey/options", "POST", { username: fields.username ?? "" });
         const credential = await getPasskey(options);
         await consoleApi("session/passkey/login", "POST", { username: fields.username, credential });
@@ -97,21 +103,29 @@ export function SignIn({
   );
 
   return (
-    <main id="main" className="mx-auto flex min-h-screen max-w-md flex-col justify-center gap-6 p-6">
-      <p role="note" className="rounded-lg border border-warning-border bg-warning-surface px-3 py-2 text-sm text-warning">
-        <strong>Not audited — never use with real funds.</strong> Testnets only; mainnet stays off until an admin quorum turns it on.
-      </p>
-      <div className="flex items-center gap-2 text-sm font-medium">
-        <span className="console-mark" aria-hidden="true" />
-        The Singularity · local custody console
+    <main id="main" className="grid min-h-screen lg:grid-cols-[minmax(0,1fr)_minmax(26rem,34rem)]">
+      <div className="flex min-w-0 flex-col justify-between gap-10 border-b pt-6 lg:border-r lg:border-b-0 lg:pt-10">
+        <div className="flex items-center gap-2.5 px-6 text-[17px] font-medium tracking-tight lg:px-12">
+          <span className="console-mark" aria-hidden="true" />
+          The Singularity
+        </div>
+        <div className="px-6 lg:px-12">
+          <p className="max-w-[14ch] text-4xl leading-[1.06] font-medium tracking-[-0.04em] text-balance lg:text-6xl">
+            Custody console
+          </p>
+          <p className="mt-4 max-w-[40ch] text-muted-foreground">
+            Start and follow transfers here. Approval happens on a separate page, with a separate key.
+          </p>
+        </div>
+        <div className="ridge lg:h-56" aria-hidden="true" />
       </div>
+      <div className="mx-auto flex w-full max-w-md flex-col justify-center gap-6 px-6 py-10">
       <Card>
         <CardHeader>
-          <KeyRound className="size-5 text-muted-foreground" aria-hidden="true" />
           <CardTitle>
-            <h1 className="font-heading text-2xl font-normal">
+            <h1 className="text-2xl font-medium">
               {mode === "bootstrap"
-                ? "Create the first security administrator"
+                ? "Create the first Admin"
                 : mode === "enroll"
                   ? "Accept an invitation"
                   : mode === "login"
@@ -120,19 +134,21 @@ export function SignIn({
             </h1>
           </CardTitle>
           <CardDescription>
-            {mode === "bootstrap"
+            {mode === "sso"
+              ? `Use your @${sso?.domain} account. Approving a transfer still needs your own approval key.`
+              : mode === "bootstrap"
               ? "No console account exists yet. Read the one-time code from the bootstrap-code file in this console's state directory (OIC_CONSOLE_STATE_DIR). The file is deleted once used."
               : mode === "enroll"
                 ? "Use the username and one-time code an admin gave you, then register a passkey on this device. Codes expire after 24 hours."
                 : mode === "login"
                   ? "For the first administrator and accounts created before passkeys. Add a passkey once signed in."
-                  : "Use the passkey registered to your account. Console identity only: approving a transfer still needs your approval passkey in the independent approver."}
+                  : "Use the passkey registered to your account. This signs you in to the console only: approving a transfer needs your approver key, on a separate page."}
           </CardDescription>
         </CardHeader>
         <CardContent>
           <form className="space-y-4" onSubmit={(e) => void submit(e)}>
             {mode === "bootstrap" && field("bootstrap_code", "Bootstrap code", "password")}
-            {field(
+            {mode !== "sso" && field(
               "username",
               "Username",
               "text",
@@ -149,14 +165,17 @@ export function SignIn({
                 <AlertDescription>{error}</AlertDescription>
               </Alert>
             )}
-            <Button type="submit" className="h-11 w-full" disabled={busy}>
-              {mode === "bootstrap"
+            <Button type="submit" className="h-11 w-full justify-between" disabled={busy}>
+              {mode === "sso"
+                ? "Continue with ETO SSO"
+                : mode === "bootstrap"
                 ? "Create administrator"
                 : mode === "enroll"
                   ? "Register a passkey and sign in"
                   : mode === "login"
                     ? "Sign in"
                     : "Sign in with passkey"}
+              <ArrowRight aria-hidden="true" />
             </Button>
             {mode === "passkey" && (
               <p className="text-xs text-muted-foreground">
@@ -164,7 +183,7 @@ export function SignIn({
               </p>
             )}
           </form>
-          {!bootstrapRequired && (
+          {!bootstrapRequired && !sso && (
             <div className="mt-3 flex flex-wrap justify-between gap-2">
               {(mode === "passkey" ? (["enroll", "login"] as const) : (["passkey"] as const)).map((next) => (
                 <Button
@@ -185,8 +204,15 @@ export function SignIn({
       </Card>
       <p className="flex items-center gap-2 text-xs text-muted-foreground">
         <LockKeyhole className="size-3.5" aria-hidden="true" />
-        Five failed sign-ins lock an account for 15 minutes. Sessions last 8 hours.
+        {sso ? "You stay signed in for 8 hours." : "Five failed sign-ins lock an account for 15 minutes. Sessions last 8 hours."}
       </p>
+      <p className="text-sm">
+        New here?{" "}
+        <Link className="underline underline-offset-4" href="/guide">
+          Read the how-to guide
+        </Link>
+      </p>
+      </div>
     </main>
   );
 }

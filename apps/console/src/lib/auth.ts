@@ -13,6 +13,7 @@
  * deleted. Later accounts arrive by invitation ({@link invite} then
  * {@link enroll}). Tests: `tests/auth.test.ts`.
  */
+import { ssoUsername } from "./sso";
 import {
   createHash,
   randomBytes,
@@ -227,7 +228,7 @@ function checkUsername(username: unknown): string {
   return username;
 }
 
-function checkDisplayName(name: unknown): string {
+export function checkDisplayName(name: unknown): string {
   if (
     typeof name !== "string" ||
     !name.trim() ||
@@ -308,8 +309,9 @@ function cookieValue(request: Request): string | null {
 }
 
 /** `Set-Cookie` value for a new session token. HttpOnly, SameSite=Strict, path `/`. */
-export function sessionCookie(value: string, maxAge = SESSION_SECONDS) {
-  return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}`;
+export function sessionCookie(value: string, maxAge = SESSION_SECONDS, env: Readonly<Record<string, string | undefined>> = process.env) {
+  const secure = relyingParty(env).origin.startsWith("https:") ? "; Secure" : "";
+  return `${SESSION_COOKIE}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAge}${secure}`;
 }
 
 /**
@@ -444,7 +446,7 @@ export function login(
   if (row && row.locked_until > now())
     throw new AuthError(
       429,
-      "Too many failed sign-ins. Wait 15 minutes or ask a security administrator.",
+      "Too many failed sign-ins. Wait 15 minutes or ask an Admin.",
     );
   if (
     !row ||
@@ -501,7 +503,7 @@ export function passkeyLogin(db: DatabaseSync, body: Record<string, unknown>, en
     .prepare("SELECT user_id, status, failed_logins, locked_until FROM users WHERE username = ?")
     .get(username) as { user_id: string; status: string; failed_logins: number; locked_until: number } | undefined;
   if (row && row.locked_until > now())
-    throw new AuthError(429, "Too many failed sign-ins. Wait 15 minutes or ask a security administrator.");
+    throw new AuthError(429, "Too many failed sign-ins. Wait 15 minutes or ask an Admin.");
   try {
     if (!row || row.status !== "active") throw new PasskeyError(401, "That passkey is not registered to this account.");
     verifyPasskey(db, `login:${username}`, row.user_id, (body.credential ?? {}) as Record<string, unknown>, env);
@@ -523,6 +525,40 @@ export function passkeyLogin(db: DatabaseSync, body: Record<string, unknown>, en
   return { session: startSession(db, row.user_id) };
 }
 
+/**
+ * Sign in a person whose company email {@link ssoIdentity} verified. The
+ * first Admin named in the settings is created on an empty console; everyone
+ * else needs an Admin to have added them, and becomes active on their first
+ * sign-in. Call it inside a transaction.
+ */
+export function ssoLogin(db: DatabaseSync, directory: string, email: string, admin: string): { session: string } {
+  const username = checkUsername(ssoUsername(email));
+  if (needsBootstrap(db)) {
+    if (email !== admin) throw new AuthError(403, "The first Admin has to sign in before anyone else.");
+    const user_id = `user-${randomBytes(8).toString("hex")}`;
+    db.prepare(
+      `INSERT INTO users (user_id, username, display_name, roles, vaults, status, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, '["*"]', 'active', 'sso', ?, ?)`,
+    ).run(user_id, username, username, JSON.stringify(["security_admin"]), now(), now());
+    audit(db, username, "identity.bootstrap", user_id, "security_admin via company sign-in");
+    rmSync(join(directory, "bootstrap-code"), { force: true });
+    return { session: startSession(db, user_id) };
+  }
+  const row = db.prepare("SELECT user_id, status FROM users WHERE username = ?").get(username) as
+    | { user_id: string; status: string }
+    | undefined;
+  if (!row) throw new AuthError(403, `${email} has not been added to this wallet. Ask an Admin to add you.`);
+  if (row.status === "disabled") throw new AuthError(403, "Your access to this wallet was turned off. Ask an Admin.");
+  if (row.status === "invited") {
+    db.prepare(
+      "UPDATE users SET status = 'active', invite_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE user_id = ?",
+    ).run(now(), row.user_id);
+    audit(db, username, "people.enroll_sso", row.user_id);
+  }
+  audit(db, username, "identity.sso_login", row.user_id);
+  return { session: startSession(db, row.user_id) };
+}
+
 function invitation(db: DatabaseSync, body: Record<string, unknown>) {
   const username = checkUsername(body.username);
   const code = typeof body.invite_code === "string" ? body.invite_code : "";
@@ -538,7 +574,7 @@ function invitation(db: DatabaseSync, body: Record<string, unknown>) {
     row.invite_expires_at <= now() ||
     !timingSafeEqual(Buffer.from(row.invite_hash), Buffer.from(digest(code)))
   )
-    throw new AuthError(403, "This invitation is not valid. Ask a security administrator for a new one.");
+    throw new AuthError(403, "This invitation is not valid. Ask an Admin for a new one.");
   return { ...row, username };
 }
 
@@ -585,12 +621,13 @@ export function passkeyEnroll(db: DatabaseSync, body: Record<string, unknown>, e
  * Add a passkey to your own account, step 1: `create` options plus the proof
  * step 2 needs. A person who already has a passkey must sign `proof.options`
  * with one of them; a person without one (the bootstrap admin) must type
- * their password. A stolen session alone cannot add a key.
+ * their password, or with company sign-in (`sso`) send a request Access
+ * signed for them. A stolen session alone cannot add a key.
  */
-export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Readonly<Record<string, string | undefined>> = process.env) {
+export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Readonly<Record<string, string | undefined>> = process.env, sso = false) {
   const proof = (passkeyCounts(db).get(actor.user_id) ?? 0) > 0
     ? { kind: "passkey" as const, options: stepUpOptions(db, actor, "passkey-add", env) }
-    : { kind: "password" as const };
+    : { kind: sso ? ("sso" as const) : ("password" as const) };
   return { ...registrationOptions(db, `register:${actor.user_id}`, actor, env), proof };
 }
 
@@ -601,11 +638,13 @@ export function addPasskeyOptions(db: DatabaseSync, actor: Principal, env: Reado
  * passwords count toward the sign-in lockout (429 while locked). Call it
  * outside a transaction.
  */
-export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env) {
+export function addPasskey(db: DatabaseSync, actor: Principal, body: Record<string, unknown>, env: Readonly<Record<string, string | undefined>> = process.env, ssoEmail: string | null = null) {
   const label = typeof body.label === "string" && body.label.trim() ? checkDisplayName(body.label) : "Passkey";
   if ((passkeyCounts(db).get(actor.user_id) ?? 0) > 0) {
     if (!body.assertion) throw new AuthError(403, "Confirm with one of your passkeys before adding another.");
     stepUp(db, actor, "passkey-add", body.assertion, env);
+  } else if (ssoEmail !== null) {
+    if (ssoUsername(ssoEmail) !== actor.username) throw new AuthError(403, "You are signed in to your company account as someone else.");
   } else {
     // The same lockout as sign-in: a stolen session cannot guess the
     // password here without limit.
@@ -734,7 +773,7 @@ export function enroll(
   )
     throw new AuthError(
       403,
-      "This invitation is not valid. Ask a security administrator for a new one.",
+      "This invitation is not valid. Ask an Admin for a new one.",
     );
   db.prepare(
     "UPDATE users SET status = 'active', password_hash = ?, invite_hash = NULL, invite_expires_at = NULL, updated_at = ? WHERE user_id = ?",
@@ -800,7 +839,7 @@ export function updatePerson(
   if (userId === actor.user_id)
     throw new AuthError(
       403,
-      "You cannot change your own roles or scope. Another security administrator must do it.",
+      "You cannot change your own roles or scope. Another Admin must do it.",
     );
   const held = checkRoles(body.roles);
   const vaults = checkVaults(body.vaults);
@@ -826,7 +865,7 @@ export function updatePerson(
   )
     throw new AuthError(
       409,
-      "This is the last active security administrator. Add another before removing the role.",
+      "This is the last active Admin. Add another before removing the role.",
     );
   db.prepare(
     "UPDATE users SET roles = ?, vaults = ?, updated_at = ? WHERE user_id = ?",
@@ -883,7 +922,7 @@ export function offboardLogin(
   )
     throw new AuthError(
       409,
-      "This is the last active security administrator. Add another before disabling this account.",
+      "This is the last active Admin. Add another before disabling this account.",
     );
   const result = db
     .prepare(

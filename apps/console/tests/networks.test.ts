@@ -76,6 +76,9 @@ test("explorer links use each network's own id format", () => {
     "https://mempool.space/signet/tx/ff0201",
   );
   assert.equal(displayTxId("evm", "0xabc1"), "0xabc1");
+  // Singularity has no explorer: no link, but ids still show as base58.
+  assert.equal(explorerTxUrl("solana-48e8a6FH", "0x0102"), null);
+  assert.equal(displayTxId("solana", "0x0102"), "5T");
   assert.equal(
     explorerAddressUrl("solana-EtWTRABZ", "6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62"),
     "https://explorer.solana.com/address/6TSpcbR5ahWx4aqFG6oDNT1iMSb2Qz8dkiBSX2xmqL62?cluster=devnet",

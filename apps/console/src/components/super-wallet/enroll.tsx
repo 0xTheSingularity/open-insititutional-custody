@@ -152,7 +152,7 @@ function Choice({
       disabled={disabled}
       onClick={onSelect}
       className={cn(
-        "flex flex-col gap-2 rounded-2xl border p-4 text-left text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-50",
+        "flex flex-col gap-2 border p-4 text-left text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/30 disabled:opacity-50",
         selected ? "border-primary bg-primary/5" : "border-border hover:bg-muted/50",
       )}
     >
@@ -398,7 +398,7 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
             </Choice>
           </div>
 
-          <fieldset className="space-y-3 rounded-2xl border p-4">
+          <fieldset className="space-y-3 border p-4">
             <legend className="px-1 text-sm font-medium">Backup factor (optional, only now)</legend>
             <Toggle id="backup-on" checked={backupOn} onChange={setBackupOn} label="Add a backup factor" disabled={ctx.busy} />
             {backupOn && (
@@ -424,7 +424,7 @@ export function EnrollTab({ ctx }: { ctx: WalletContext }) {
             </p>
           </fieldset>
 
-          <fieldset className="space-y-3 rounded-2xl border p-4">
+          <fieldset className="space-y-3 border p-4">
             <legend className="px-1 text-sm font-medium">Company recovery (optional, only now)</legend>
             <Toggle id="escrow-on" checked={escrowOn} onChange={setEscrowOn} label="Allow company recovery" disabled={ctx.busy} />
             {escrowOn && (

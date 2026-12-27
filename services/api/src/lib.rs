@@ -35,6 +35,7 @@ mod assets;
 mod checks;
 mod credentials;
 mod admin_roster;
+mod reanchor;
 mod governance;
 mod http;
 mod signer_trust;
@@ -43,6 +44,7 @@ mod store;
 mod users;
 mod webhooks;
 pub use admin_roster::*;
+pub use reanchor::*;
 pub use assets::*;
 pub use checks::*;
 pub use credentials::*;
@@ -206,6 +208,12 @@ pub enum DispatchState {
     Cancelled,
 }
 
+/// How long after `created_at` a bounded-direct-transfer intent may be
+/// approved and submitted: one day.
+pub const BOUNDED_INTENT_SECONDS: u64 = 24 * 60 * 60;
+/// How far a proposer's clock may run ahead of this service.
+const CLOCK_SKEW_SECONDS: u64 = 60;
+
 /// The API's stored view of one intent: what `GET /v1/intents/{id}` returns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentRecord {
@@ -286,6 +294,9 @@ pub struct Api<S: AuthorityStore> {
     /// drills; `None` answers those routes `UnsupportedCapability` and
     /// selects participants without halt state (see `signers.rs`).
     pub signer_domains: Option<Arc<dyn SignerDomains>>,
+    /// Chain profiles whose scan an administrator-signed re-anchor can move
+    /// (see `reanchor.rs`); other profiles refuse it.
+    pub scan_movers: BTreeMap<ChainProfileId, Arc<dyn ScanMover>>,
     /// Holds a source wallet from its native-funds check until the signing
     /// job has reserved, so two submits in this process cannot both pass
     /// the check on the same balance. Start with `Default::default()`.
@@ -436,6 +447,13 @@ impl<S: AuthorityStore> Api<S> {
                 "intent scope, version, proposer, external reference, or idempotency key",
             ));
         }
+        // The payment window counts from `created_at`, so a proposer must not
+        // be able to postdate it.
+        if intent.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer
+            && intent.created_at.0 > self.clock.now().0.saturating_add(CLOCK_SKEW_SECONDS)
+        {
+            return Err(OicError::invalid_request("created_at is in the future"));
+        }
         let key = IdempotencyKey {
             institution_id: intent.institution_id.clone(),
             route: "POST /v1/intents".into(),
@@ -508,6 +526,55 @@ impl<S: AuthorityStore> Api<S> {
         };
         self.reconciler
             .record_operation_state(&record.intent, &candidate, state, tx, self.clock.now())
+    }
+
+    /// The record with a transaction fresh enough to approve and submit.
+    ///
+    /// Approvers of a bounded-direct-transfer intent sign the payment
+    /// (recipient, amount, fee cap), not one transaction, so while nothing was
+    /// signed a candidate past half its evidence window is rebuilt from fresh
+    /// evidence at the next revision and the recorded approvals keep counting.
+    /// Every other record, and one past [`BOUNDED_INTENT_SECONDS`], is
+    /// returned as stored. Test:
+    /// `bounded_transfer_stays_payable_for_a_day_and_then_expires`.
+    pub fn freshen(&self, old: IntentRecord) -> OicResult<IntentRecord> {
+        let evidence = &old.built.package.evidence;
+        let max_age = old.built.package.policy.max_evidence_age_seconds.min(evidence.max_staleness_seconds);
+        if old.intent.constraints.approval_mode != ApprovalMode::BoundedDirectTransfer
+            || old.dispatch != DispatchState::Ready
+            || old.issuance.is_some()
+            || !old.superseded.is_empty()
+            || self.bounded_expired(&old.intent)
+            || self.clock.now().0.saturating_sub(evidence.observed_at.0) <= max_age / 2
+        {
+            return Ok(old);
+        }
+        let family = &old.built.candidate.operation_family_id;
+        let revision = old
+            .built
+            .candidate
+            .candidate_revision
+            .checked_add(1)
+            .ok_or_else(|| OicError::invalid_request("candidate revision overflow"))?;
+        let (adapter, inputs) =
+            self.build_inputs(&old.intent, CandidateId::unchecked(format!("api-{family}-r{revision}")), revision, &[], false)?;
+        let mut new = old.clone();
+        new.built = builder::build(adapter.as_ref(), &inputs)?;
+        self.store.replace(&old, &new)?;
+        Ok(new)
+    }
+
+    fn bounded_expired(&self, intent: &Intent) -> bool {
+        intent.constraints.approval_mode == ApprovalMode::BoundedDirectTransfer
+            && self.clock.now().0.saturating_sub(intent.created_at.0) >= BOUNDED_INTENT_SECONDS
+    }
+
+    /// Refuse a bounded transfer nobody signed within its day.
+    fn check_bounded_window(&self, record: &IntentRecord) -> OicResult<()> {
+        if record.dispatch == DispatchState::Ready && record.superseded.is_empty() && self.bounded_expired(&record.intent) {
+            return Err(OicError::policy_denied("this transfer expired 24 hours after it was created; create a new one"));
+        }
+        Ok(())
     }
 
     /// Build the first candidate from the trusted catalog, active policy, and
@@ -616,7 +683,10 @@ impl<S: AuthorityStore> Api<S> {
         ))
     }
 
-    /// Verify and store a grant belonging to this principal and immutable intent.
+    /// Verify and store a grant for this immutable intent. A software-key grant
+    /// must belong to this principal. A passkey grant may be relayed by any
+    /// principal with approve access, because several people share the approver
+    /// page: the enrolled passkey's own signature names who approved.
     /// Requires approve access and a ready intent. An identical grant ID and body
     /// returns the current record; reusing the ID with different content returns
     /// `Conflict`. Invalid binding, grant verification, grant-count limits, and
@@ -633,7 +703,9 @@ impl<S: AuthorityStore> Api<S> {
                 "intent is no longer accepting approvals",
             ));
         }
-        if grant.body.approver_credential_id != principal.credential_id
+        self.check_bounded_window(&old)?;
+        let relayed = grant.signature.scheme == oic_domain_types::SchemeId::WebAuthnEs256;
+        if (grant.body.approver_credential_id != principal.credential_id && !relayed)
             || grant.body.intent_id != *id
             || grant.body.intent_hash != intent_hash(&old.intent)?
             || grant.body.institution_id != old.intent.institution_id
@@ -750,6 +822,8 @@ impl<S: AuthorityStore> Api<S> {
         if !old.superseded.is_empty() {
             self.check_replaceable(&family, old.built.decoded.is_cancellation())?;
         }
+        self.check_bounded_window(&old)?;
+        let old = self.freshen(old)?;
         let authority = self.coordinator.authority();
         let evaluate = |record: &IntentRecord| -> OicResult<builder::Evaluation> {
             let policy = &record.built.package.policy;

@@ -21,7 +21,7 @@ signatures with `ed25519-dalek` `verify_strict`. All chain state comes in throug
 | replay protection | Ed25519 signature over the exact message, which commits to the recent blockhash. The genesis hash in `profile.network_binding` (32 bytes) must equal evidence `genesis_hash`. The message itself carries no network id, so this is an off-chain binding, not an on-chain signature domain. |
 | expiry | The message expires when the chain passes the blockhash's last valid block height. That height is committed as `ChainValidityConstraints.expires_at_height`. |
 | resource locks | `NativeResource::SolanaBlockhash{network_id, fee_payer, blockhash}`. A fresh blockhash is a different resource and does **not** conflict with the earlier candidate. |
-| fee accounting | `max fee = num_signatures * lamports_per_signature + ceil(cu_limit * cu_price_micro_lamports / 1_000_000) + rent` (rent only when an ATA is created). Computed with checked `u128`. |
+| fee accounting | `max fee = num_signatures * lamports_per_signature + cu_limit * lamports_per_compute_unit + ceil(cu_limit * cu_price_micro_lamports / 1_000_000) + rent` (rent only when an ATA is created; the compute-unit fee is Singularity's, 0 on Solana). Computed with checked `u128`. |
 | replacement | A fresh-blockhash rebuild is a new candidate in the same family. It is not mutually exclusive with the original, so exposure is summed until `prove_invalidation` is `Definitive`. |
 | known external authorities | mint authority; freeze authority; token-2022 permanent delegate (unsupported); transfer hook (unsupported) |
 
@@ -137,6 +137,7 @@ Addresses and signatures in keys are base58. Integers are **little-endian**. Can
 | `blockhash_last_valid_height` | u64 LE. Last valid block height of `recent_blockhash`; becomes `expires_at_height`. |
 | `blockhash_last_valid_height:<blockhash>` | u64 LE. Per-blockhash last valid height, used by `prove_invalidation` for older family candidates. |
 | `lamports_per_signature` | u64 LE |
+| `lamports_per_compute_unit` (optional; Singularity) | u64 LE |
 | `rent_exempt_minimum:token_account` | u64 LE. Required when an ATA is created. |
 | `cu_limit` | u32 LE. Optional; the builder adds `SetComputeUnitLimit`. |
 | `cu_price` | u64 LE, in micro-lamports. Optional; the builder adds `SetComputeUnitPrice`. |

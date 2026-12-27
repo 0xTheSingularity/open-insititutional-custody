@@ -128,25 +128,25 @@ export function indexFreshness(data: PanelData, profile: string) {
   return freshnessOf(data.freshness, "index", profile, cursor.updated_at, data.now);
 }
 
-export function QrImage({ value }: { value: string }) {
+export function QrImage({ value, size = 176 }: { value: string; size?: number }) {
   const [src, setSrc] = useState("");
   useEffect(() => {
     let live = true;
-    QRCode.toDataURL(value, { margin: 1, width: 176, errorCorrectionLevel: "M" })
+    QRCode.toDataURL(value, { margin: 1, width: size, errorCorrectionLevel: "M" })
       .then((url) => live && setSrc(url))
       .catch(() => live && setSrc(""));
     return () => {
       live = false;
     };
-  }, [value]);
+  }, [value, size]);
   return src ? (
     // eslint-disable-next-line @next/next/no-img-element
     <img
       src={src}
-      width={176}
-      height={176}
+      width={size}
+      height={size}
       alt={`QR code encoding the address ${value}`}
-      className="rounded-md border bg-white p-1"
+      className="rounded-2xl bg-white p-2"
     />
   ) : null;
 }
@@ -178,7 +178,7 @@ export function ReceivePanel({ data, vault }: { data: PanelData; vault?: string 
           <section
             key={t.deposit.deposit_address_id}
             aria-label={`Receive on ${t.deposit.network_id}`}
-            className="space-y-3 rounded-lg border p-4"
+            className="space-y-3 border p-4"
           >
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-medium">{t.deposit.network_id}</h3>
@@ -449,7 +449,7 @@ export function CasesList({ data }: { data: PanelData }) {
                       </Badge>
                     </p>
                   </TableCell>
-                  <TableCell className="max-w-80 text-xs break-words">{c.scope}</TableCell>
+                  <TableCell className="max-w-80 min-w-52 text-xs whitespace-normal break-words">{c.scope}</TableCell>
                   <TableCell>{c.signature_may_exist ? "Yes: keep exposure reserved" : "No"}</TableCell>
                   <TableCell>
                     {owner
@@ -588,7 +588,7 @@ export function CaseDetail({ data, caseRef }: { data: PanelData; caseRef: string
                   <Label htmlFor="case-owner">Owner</Label>
                   <select
                     id="case-owner"
-                    className="h-11 rounded-md border bg-background px-3 text-sm"
+                    className="h-11 border border-input bg-background px-3 text-sm"
                     value={owner || assignment?.owner_user_id || ""}
                     onChange={(e) => setOwner(e.target.value)}
                   >
@@ -610,8 +610,8 @@ export function CaseDetail({ data, caseRef }: { data: PanelData; caseRef: string
               </div>
             ) : (
               <p className="text-xs text-muted-foreground">
-                Assigning an owner needs the treasury operator, security
-                administrator or domain operator role.
+                Assigning an owner needs the Proposer, Admin or Domain operator
+                role.
               </p>
             )}
             {status && <p role="status" className="text-sm">{status}</p>}
@@ -735,7 +735,7 @@ function OperationEvidence({ family, principal }: { family: string; principal: P
           : !allowed
             ? `Not offered while the operation is ${lifecycleDisplay[op.lifecycle].label.toLowerCase()}; rebroadcast is for uncertain or reorged outcomes.`
             : !permitted
-              ? "Rebroadcasting needs the treasury operator or security administrator role."
+              ? "Rebroadcasting needs the Proposer or Admin role."
               : "";
 
   async function rebroadcast() {
@@ -900,16 +900,16 @@ export function OperationTimeline({
   const operation = data.operations[record.intent.intent_id];
   const stages = operationTimeline(record, operation, data.exported?.events ?? []);
   return (
-    <section className="space-y-3 border-t pt-5" aria-label="Operation timeline">
-      <h3 className="font-medium">Timeline</h3>
+    <section className="space-y-3" aria-label="Operation timeline">
+      <h3 className="text-lg font-medium">Timeline</h3>
       {!data.exported && (
         <p className="text-xs text-muted-foreground">
           Reconciler events are not shown: {data.exportError}
         </p>
       )}
-      <ol className="space-y-3">
+      <ol>
         {stages.map((s, i) => (
-          <li key={`${s.state}-${s.source}-${i}`} className="grid gap-1 border-l-2 pl-4 sm:grid-cols-[12rem_1fr]">
+          <li key={`${s.state}-${s.source}-${i}`} className="flex flex-col-reverse gap-1 py-3">
             <time className="text-xs text-muted-foreground" dateTime={new Date(s.at * 1000).toISOString()}>
               {time(s.at)}
             </time>
@@ -995,7 +995,7 @@ export function ActivityPanel({ data }: { data: PanelData }) {
           </div>
           <div className="space-y-2">
             <Label htmlFor="event-kind">Kind</Label>
-            <select id="event-kind" className="h-9 rounded-md border bg-background px-3 text-sm" value={kind} onChange={(e) => setKind(e.target.value)}>
+            <select id="event-kind" className="h-9 border border-input bg-background px-3 text-sm" value={kind} onChange={(e) => setKind(e.target.value)}>
               <option value="">All kinds</option>
               {kinds.map((k) => (
                 <option key={k} value={k}>{k.replaceAll("_", " ")}</option>

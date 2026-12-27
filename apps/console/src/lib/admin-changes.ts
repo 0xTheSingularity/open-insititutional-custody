@@ -37,11 +37,26 @@ export const ADMIN_QUORUM = 2;
 const EXPIRY_SECONDS = 48 * 60 * 60;
 const now = () => Math.floor(Date.now() / 1000);
 
+/** Body of the custody API's `POST /v1/approval-credentials/enrollments`; byte strings are hex. */
+export type ApproverEnrollment = {
+  credential: {
+    credential_id: string;
+    person_id: string;
+    role: "treasury_approver";
+    verifying_key: {
+      web_authn: { public_key_sec1: string; rp_id: string; allowed_origins: string[]; backup_eligible: boolean; aaguid: string | null };
+    };
+  };
+  raw_credential_id: string;
+  label: string;
+};
+
 /** What an admin change does once approved. */
 export type AdminChangeAction =
   | { kind: "role"; user_id: string; roles: Role[]; vaults: string[] }
   | { kind: "setting"; key: "mainnet_enabled"; value: boolean }
   | { kind: "custody"; proposal_id: string }
+  | { kind: "approval_key"; enrollment: ApproverEnrollment }
   /** Lift exactly the freeze committed at `at_commit_sequence` (a vault, or `global` for the halt). */
   | { kind: "unfreeze"; scope: string; at_commit_sequence: number };
 
@@ -120,6 +135,10 @@ function apply(db: DatabaseSync, actor: Principal, change: AdminChange): AdminCh
     // The console quorum is met; `POST custody-api/v1/configuration-proposals/{id}/sign`
     // now adds the custody admin signatures (custody-admin.ts).
     audit(db, actor.username, "custody.quorum", action.proposal_id, `quorum=${change.change_id}`);
+  } else if (action.kind === "approval_key") {
+    // The console quorum is met; `POST custody-api/v1/approval-keys/{change}/enroll`
+    // now has the custody admins sign the key in (custody-admin.ts).
+    audit(db, actor.username, "approval_key.quorum", action.enrollment.credential.credential_id, `quorum=${change.change_id}`);
   } else if (action.kind === "unfreeze") {
     // The console quorum is met; `POST custody-api/v1/freezes/.../lift` now
     // has the custody admin quorum sign this freeze's UnfreezeProposal.
@@ -257,6 +276,59 @@ export function proposeUnfreezeChange(db: DatabaseSync, actor: Principal, scope:
   save(db, change);
   audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; needs ${change.required} admins`);
   return liveApprovals(db, change) >= change.required ? apply(db, actor, change) : change;
+}
+
+const approvalKeys = (db: DatabaseSync) =>
+  listRecords<AdminChange>(db, "admin-change")
+    .map((r) => expire(db, r.value))
+    .flatMap((c) => (c.action.kind === "approval_key" ? [{ change: c, enrollment: c.action.enrollment }] : []));
+
+/** The approval keys `actor` asked for that were not rejected or expired, oldest first. */
+export function listOwnApprovalKeys(db: DatabaseSync, actor: Principal) {
+  return approvalKeys(db)
+    .filter(({ change, enrollment }) => enrollment.credential.person_id === actor.user_id && (change.status === "pending" || change.status === "applied"))
+    .sort((a, b) => a.change.created_at - b.change.created_at)
+    .map(({ change, enrollment }) => ({
+      change_id: change.change_id,
+      credential_id: enrollment.credential.credential_id,
+      raw_credential_id: enrollment.raw_credential_id,
+      label: enrollment.label,
+      status: change.status,
+    }));
+}
+
+/**
+ * Open the console admin quorum to enroll `actor`'s approval key. Like
+ * {@link proposeCustodyChange} it always needs {@link ADMIN_QUORUM} distinct
+ * admins; the person's own request counts as one only if they are an admin.
+ */
+export function proposeApprovalKeyChange(db: DatabaseSync, actor: Principal, enrollment: ApproverEnrollment): AdminChange {
+  const action: AdminChangeAction = { kind: "approval_key", enrollment };
+  const eligible = voters(db, action);
+  if (eligible.length < ADMIN_QUORUM) throw new AuthError(409, `Adding an approval key needs ${ADMIN_QUORUM} active admins. Invite a second admin first.`);
+  if (approvalKeys(db).some((k) => k.enrollment.credential.credential_id === enrollment.credential.credential_id))
+    throw new AuthError(409, "This key was already requested.");
+  const change: AdminChange = {
+    change_id: `chg-${randomBytes(6).toString("hex")}`,
+    action,
+    summary: `Let ${actor.display_name} approve transfers with "${enrollment.label}"`.slice(0, 160),
+    status: "pending",
+    required: ADMIN_QUORUM,
+    approvals: eligible.includes(actor.user_id) ? [{ user_id: actor.user_id, at: now() }] : [],
+    proposed_by: actor.user_id,
+    created_at: now(),
+    expires_at: now() + EXPIRY_SECONDS,
+    decided_at: null,
+    reason: null,
+  };
+  save(db, change);
+  audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; ${enrollment.credential.credential_id}; needs ${change.required} of ${eligible.length} admins`);
+  return change;
+}
+
+/** The enrollment the console quorum approved as `changeId`, or null. */
+export function approvedApprovalKey(db: DatabaseSync, changeId: string): ApproverEnrollment | null {
+  return approvalKeys(db).find(({ change }) => change.change_id === changeId && change.status === "applied")?.enrollment ?? null;
 }
 
 /** Whether the console admin quorum approved lifting the freeze of `scope` committed at `atCommitSequence`. */

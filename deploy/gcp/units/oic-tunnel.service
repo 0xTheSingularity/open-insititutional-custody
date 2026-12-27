@@ -1,0 +1,15 @@
+[Unit]
+Description=Wallet: Cloudflare tunnel
+After=oic-console.service
+Wants=network-online.target
+OnFailure=oic-alert@%n.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=token:/etc/oic/tunnel-token
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run --token-file %d/token
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -243,7 +243,7 @@ export function TransferListView({ treasury }: { treasury: SampleTreasury }) {
               </Table>
             </>
           ) : (
-            <div className="space-y-3 rounded-lg border border-dashed p-6">
+            <div className="space-y-3 border border-dashed p-6">
               <h3 className="font-medium">
                 No sample transfers match these filters
               </h3>
@@ -459,7 +459,7 @@ export function TransferDetailView({
                 {transfer.timeline.map((event) => (
                   <li key={event.time} className="relative pb-7 last:pb-0">
                     <span
-                      className="absolute top-1 -left-[1.8rem] size-2.5 rounded-full border-2 border-card bg-primary"
+                      className="absolute top-1 -left-[1.8rem] size-2.5 border-2 border-card bg-primary"
                       aria-hidden="true"
                     />
                     <time

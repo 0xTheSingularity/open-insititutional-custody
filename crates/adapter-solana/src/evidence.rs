@@ -9,6 +9,7 @@
 //! | `blockhash_last_valid_height`                | 8-byte LE last valid block height of `recent_blockhash`       |
 //! | `blockhash_last_valid_height:<blockhash>`    | 8-byte LE last valid block height of that blockhash (invalidation) |
 //! | `lamports_per_signature`                     | 8-byte LE base fee per signature                              |
+//! | `lamports_per_compute_unit`                  | 8-byte LE base fee per compute unit (Singularity only; absent on Solana, which charges none) |
 //! | `rent_exempt_minimum:token_account`          | 8-byte LE rent-exempt minimum for a 165-byte token account    |
 //! | `cu_limit`                                   | 4-byte LE compute-unit limit (build only, optional)           |
 //! | `cu_price`                                   | 8-byte LE compute-unit price in micro-lamports (build only, optional) |
@@ -39,6 +40,9 @@ pub const KEY_BLOCKHASH_LAST_VALID_HEIGHT: &str = "blockhash_last_valid_height";
 pub const KEY_BLOCK_HEIGHT: &str = "block_height";
 /// Key of the 8-byte LE base fee per signature.
 pub const KEY_LAMPORTS_PER_SIGNATURE: &str = "lamports_per_signature";
+/// Optional key of the 8-byte LE base fee per compute unit used. Singularity
+/// charges it on top of the signature fee; Solana does not.
+pub const KEY_LAMPORTS_PER_COMPUTE_UNIT: &str = "lamports_per_compute_unit";
 /// Key of the 8-byte LE rent-exempt minimum of a token account; required
 /// when the message creates one.
 pub const KEY_RENT_TOKEN_ACCOUNT: &str = "rent_exempt_minimum:token_account";

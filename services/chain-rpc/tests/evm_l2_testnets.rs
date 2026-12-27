@@ -1,6 +1,6 @@
 //! How to check the named EVM L2 profiles against their public testnets:
 //! Base Sepolia, OP Sepolia, Arbitrum Sepolia, Polygon Amoy, HyperEVM
-//! testnet and Monad testnet. Every test is `#[ignore]`d because it needs
+//! testnet, Monad testnet and BNB Smart Chain testnet. Every test is `#[ignore]`d because it needs
 //! the internet; none needs a funded key.
 //!
 //! For each chain the macro below generates six tests, named for the
@@ -86,7 +86,9 @@ fn fee_estimation(chain_id: u64, url: &str) {
     let base = u128::from_be_bytes(ev.items[KEY_BASE_FEE].as_slice().try_into().unwrap());
     let priority = u128::from_be_bytes(ev.items[KEY_PRIORITY_FEE].as_slice().try_into().unwrap());
     let est: GasEstimate = oic_canonical_encoding::from_canonical_bytes(ev.items[KEY_GAS_ESTIMATE].as_slice()).unwrap();
-    assert!(base > 0, "base fee {base}");
+    // BNB Smart Chain's base fee is 0: its whole price is the priority fee.
+    let price = if chain_id == 97 { priority } else { base };
+    assert!(price > 0, "base fee {base}, priority fee {priority}");
     // Arbitrum's estimate includes its L1 component. This zero-value call
     // costs 21000 before EIP-2780 and 15000 after it (Sepolia since
     // 2026-10-06); 12000 is EIP-2780's TX_BASE_COST, so nothing lower is
@@ -206,3 +208,4 @@ chain_tests!(arbitrum_sepolia, "OIC_ARBITRUM_SEPOLIA_RPC", 421_614, "https://sep
 chain_tests!(polygon_amoy, "OIC_POLYGON_AMOY_RPC", 80_002, "https://polygon-amoy-bor-rpc.publicnode.com", 137, "https://polygon-bor-rpc.publicnode.com");
 chain_tests!(hyperevm_testnet, "OIC_HYPEREVM_TESTNET_RPC", 998, "https://rpc.hyperliquid-testnet.xyz/evm", 999, "https://rpc.hyperliquid.xyz/evm");
 chain_tests!(monad_testnet, "OIC_MONAD_TESTNET_RPC", 10_143, "https://rpc-testnet.monadinfra.com", 143, "https://rpc.monad.xyz");
+chain_tests!(bnb_testnet, "OIC_BNB_TESTNET_RPC", 97, "https://bsc-testnet-dataseed.bnbchain.org", 56, "https://bsc-dataseed.bnbchain.org");

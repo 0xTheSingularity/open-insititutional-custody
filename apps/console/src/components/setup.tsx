@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ArrowRight, Check, LockKeyhole } from "lucide-react";
+import { ArrowRight, Check } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -14,10 +14,12 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
-import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import type { Snapshot } from "@/lib/contracts";
+import type { PersonView } from "@/lib/auth";
+import { can, consoleApi, type Principal } from "@/lib/console-client";
 import { custodyRequest } from "@/lib/custody-client";
+import { nextSetupJob, proposerState, type ProposerState } from "@/lib/journey";
 import {
   readIntentIds,
   readIntentRecord,
@@ -57,14 +59,70 @@ function useCustodyProgress(enabled: boolean) {
   return progress;
 }
 
+/** Whether anyone can start a transfer. The team list needs `admin.read`. */
+function useProposer(principal: Principal | null): ProposerState {
+  const mayPropose = can(principal, "transfer.propose");
+  const mayRead = can(principal, "admin.read");
+  const [state, setState] = useState<ProposerState>("unknown");
+  useEffect(() => {
+    if (mayPropose || !mayRead) return;
+    let live = true;
+    consoleApi<PersonView[]>("people")
+      .then((people) => live && setState(proposerState(people)))
+      .catch(() => live && setState("unknown"));
+    return () => {
+      live = false;
+    };
+  }, [mayPropose, mayRead]);
+  return mayPropose ? "active" : state;
+}
+
+const jobs = {
+  fund: {
+    title: "add funds",
+    detail: "Copy a vault address, send to it, and watch the balance arrive.",
+    href: "/funding",
+    action: "Open Receive",
+  },
+  invite: {
+    title: "invite a Proposer",
+    detail: "Your account is an Admin, and Admins cannot start transfers. Invite someone with the Proposer role.",
+    href: "/team",
+    action: "Open Team & access",
+  },
+  accept: {
+    title: "get your Proposer signed in",
+    detail: "They were invited but have not signed in yet. They need their username and one-time code, which expires after 24 hours.",
+    href: "/guide#sign-in",
+    action: "Show how they sign in",
+  },
+  ask: {
+    title: "ask a Proposer to send the first transfer",
+    detail: "Your account cannot start one. You can follow it from Transfers.",
+    href: "/transfers",
+    action: "Open transfers",
+  },
+  send: {
+    title: "send your first transfer",
+    detail: "Have your Approver ready first: a transfer must be approved and submitted soon after it is created.",
+    href: "/transfers/new",
+    action: "New transfer",
+  },
+  done: {
+    title: "invite the rest of your team",
+    detail: "Your first transfer went through. Now set who can propose and who can approve.",
+    href: "/team",
+    action: "Open Team & access",
+  },
+} as const;
+
 /** The one thing to do next, as a card with a single action. */
 function NextStep({ title, detail, href, action }: { title: string; detail: string; href: string; action: string }) {
   return (
-    <Card>
+    <Card className="bg-deep [--card-inset:--spacing(6)]">
       <CardHeader>
-        <CardDescription>Next step</CardDescription>
         <CardTitle>
-          <h2 className="max-w-md text-2xl leading-tight tracking-tight">{title}</h2>
+          <h2 className="max-w-md text-2xl leading-tight tracking-tight">Next: {title}</h2>
         </CardTitle>
         <CardDescription>{detail}</CardDescription>
       </CardHeader>
@@ -85,10 +143,12 @@ function NextStep({ title, detail, href, action }: { title: string; detail: stri
  * saving. */
 export function SetupView({
   snapshot,
+  principal,
   disabled,
   onCreate,
 }: {
   snapshot: Snapshot;
+  principal: Principal | null;
   disabled: boolean;
   onCreate: (name: string) => Promise<Snapshot | undefined>;
 }) {
@@ -97,9 +157,17 @@ export function SetupView({
   const demo = snapshot.mode === "demo";
   const connected = preflight.custody_bridge === "configured";
   const progress = useCustodyProgress(connected && !demo);
+  const proposer = useProposer(demo ? null : principal);
+  const mayPropose = can(principal, "transfer.propose");
+  const job = nextSetupJob({
+    funded: Boolean(progress?.funded),
+    settled: Boolean(progress?.settled),
+    mayPropose,
+    proposer,
+  });
   const steps = [
     {
-      title: demo ? "Console service" : "Local preflight",
+      title: demo ? "Console service" : "Start the console",
       detail: demo
         ? "Read-only sample data"
         : preflight.durable_state
@@ -109,30 +177,43 @@ export function SetupView({
       href: "/setup",
     },
     {
-      title: "Test workspace",
-      detail: setup.workspace_name ?? "Name your local environment",
+      title: "Name the workspace",
+      detail: setup.workspace_name ?? "A label for this install",
       complete: Boolean(setup.workspace_name),
       href: "/setup",
     },
     {
-      title: "Fund a test wallet",
+      title: "Add funds",
       detail: !connected
         ? demo
           ? "Unavailable in hosted samples"
           : "Connect the custody stack: set OIC_CONSOLE_CUSTODY_TOKEN on the console server"
         : progress?.funded
-          ? "Test funds settled"
-          : "Send faucet funds to a vault address",
+          ? "Funds arrived"
+          : "Send to a vault address",
       complete: Boolean(progress?.funded),
       href: connected ? "/funding" : null,
     },
     {
-      title: "Send a test transfer",
+      title: "Have a Proposer",
+      detail: demo
+        ? "Unavailable in hosted samples"
+        : {
+            active: "Someone can start transfers",
+            invited: "Invited, not signed in yet",
+            none: "Admins cannot start transfers, so invite someone who can",
+            unknown: "Only an Admin or Auditor can see the team",
+          }[proposer],
+      complete: !demo && proposer === "active",
+      href: demo ? null : "/team",
+    },
+    {
+      title: "Send a transfer",
       detail: progress?.settled
-        ? "A transfer finalized and reconciled"
-        : "Propose, approve in the approver client, sign and reconcile one",
+        ? "A transfer was finalized"
+        : "Propose it, approve it on the approver page, then submit it",
       complete: Boolean(progress?.settled),
-      href: connected ? "/transfers/new" : null,
+      href: connected ? (mayPropose ? "/transfers/new" : "/transfers") : null,
     },
     {
       title: "Import watch-only addresses (optional)",
@@ -162,20 +243,19 @@ export function SetupView({
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <ol className="space-y-6 py-3">
+          <ol className="divide-y border-t">
             {steps.map((step, index) => (
-              <li key={step.title} className="flex items-start gap-3">
+              <li key={step.title} className="flex items-start gap-3 py-3.5">
                 <span
                   className={cn(
-                    "flex size-8 shrink-0 items-center justify-center rounded-full border text-xs text-muted-foreground",
-                    step.complete &&
-                      "border-success-border bg-success-surface text-success",
+                    "flex h-5 w-5 shrink-0 items-center font-mono text-xs text-muted-foreground",
+                    step.complete && "text-brand",
                   )}
                 >
                   {step.complete ? (
                     <Check className="size-4" aria-label="Complete" />
                   ) : (
-                    index + 1
+                    String(index + 1).padStart(2, "0")
                   )}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -196,21 +276,14 @@ export function SetupView({
               </li>
             ))}
           </ol>
-          <p className="mt-5 border-t pt-4 text-xs leading-relaxed text-muted-foreground">
-            Finishing setup is not production readiness.{" "}
-            <Link href="/readiness" className="underline underline-offset-4">
-              See what is still unverified
-            </Link>
-          </p>
         </CardContent>
       </Card>
       <div className="space-y-6">
         {!setup.workspace_name ? (
-          <Card>
+          <Card className="bg-deep [--card-inset:--spacing(6)]">
             <CardHeader>
-              <CardDescription>Test workspace</CardDescription>
               <CardTitle>
-                <h2 className="text-xl">Give your test environment a name.</h2>
+                <h2 className="text-xl">Next: name your workspace</h2>
               </CardTitle>
               <CardDescription>
                 Keep this trial separate from your institution’s production
@@ -248,7 +321,7 @@ export function SetupView({
                   </p>
                 </div>
                 <Button type="submit" disabled={disabled} className="h-11">
-                  Create test workspace
+                  Save workspace name
                   <ArrowRight aria-hidden="true" />
                 </Button>
               </form>
@@ -257,28 +330,9 @@ export function SetupView({
         ) : (
           <NextStep
             {...(connected && !demo
-              ? !progress?.funded
-                ? {
-                    title: "Fund a test wallet.",
-                    detail: "Copy a vault address, use the faucet, and watch the balance arrive.",
-                    href: "/funding",
-                    action: "Open funding",
-                  }
-                : !progress.settled
-                  ? {
-                      title: "Send your first test transfer.",
-                      detail: "Propose it here, approve it in the approver client, then watch it sign, broadcast and reconcile.",
-                      href: "/transfers/new",
-                      action: "New transfer",
-                    }
-                  : {
-                      title: "Your first transfer reconciled.",
-                      detail: "Invite your team and set who can propose and approve.",
-                      href: "/overview",
-                      action: "Open overview",
-                    }
+              ? jobs[job]
               : {
-                  title: demo ? "Explore a watch-only treasury." : "Bring your public addresses. Nothing else.",
+                  title: demo ? "explore a watch-only treasury" : "bring your public addresses, nothing else",
                   detail: "Preview a CSV of existing addresses before you save it. Your current custodian keeps control.",
                   href: "/inventory",
                   action: demo ? "Open sample inventory" : "Preview address inventory",
@@ -288,7 +342,7 @@ export function SetupView({
         <Card>
           <CardHeader>
             <CardTitle className="flex flex-wrap items-center justify-between gap-3">
-              <h2>{demo ? "Demo environment" : "Local preflight"}</h2>
+              <h2>{demo ? "Demo environment" : "Console service"}</h2>
               <Badge variant="outline" className="text-success">
                 Service reached
               </Badge>
@@ -325,17 +379,6 @@ export function SetupView({
             </p>
           </CardContent>
         </Card>
-        <Alert className="border-warning-border bg-warning-surface">
-          <LockKeyhole aria-hidden="true" />
-          <AlertTitle>Production funding is blocked.</AlertTitle>
-          <AlertDescription>
-            Independent domains, separate approvals and a supported recovery
-            drill still need evidence.
-            <Link href="/readiness" className="mt-2 block underline">
-              Inspect readiness requirements
-            </Link>
-          </AlertDescription>
-        </Alert>
       </div>
     </div>
   );

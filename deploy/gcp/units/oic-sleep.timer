@@ -1,0 +1,9 @@
+[Unit]
+Description=Wallet: check every five minutes whether anybody needs it
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

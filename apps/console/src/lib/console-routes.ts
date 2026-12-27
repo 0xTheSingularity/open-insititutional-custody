@@ -16,9 +16,11 @@
  * | Method and path | Capability |
  * |---|---|
  * | GET session; POST session/{bootstrap,login,enroll,logout} | none |
+ * | POST session/sso (only with company sign-in, `sso.ts`, which refuses the others) | verified Access token |
  * | GET people/directory (active names and roles only) | funds.read |
  * | POST session/passkey/{options,login,enroll-options,enroll} | none (passkey sign-in and invitation) |
  * | POST passkeys/options, POST passkeys (add your own passkey) | signed in |
+ * | GET approval-keys (your own), POST approval-keys/options, POST approval-keys | signed in; adding needs the Approver role |
  * | GET people, GET audit, GET audit/export?format=json\|csv, GET admin-changes | admin.read |
  * | POST people, PUT people/{id}, POST people/{id}/{revoke-sessions,disable} | people.manage |
  * | POST admin-changes, POST admin-changes/{id}/{challenge,approve,reject} | people.manage; approve needs a passkey step-up and another admin |
@@ -50,6 +52,7 @@ import {
   invite,
   listPeople,
   login,
+  ssoLogin,
   logout,
   needsBootstrap,
   offboardLogin,
@@ -62,12 +65,15 @@ import {
 import {
   approveAdminChange,
   listAdminChanges,
+  listOwnApprovalKeys,
   mainnetEnabled,
   proposeAdminChange,
   rejectAdminChange,
 } from "./admin-changes";
+import { approvalKeyOptions, requestApprovalKey } from "./approval-keys";
 import { custodyConfig, readCustody } from "./custody-server";
 import { passkeyCounts } from "./passkeys";
+import { ssoConfig, ssoIdentity } from "./sso";
 import { canManageSuperWallet } from "./super-wallet";
 import { stepUpAction } from "./super-wallet-server";
 import { readCatalog, type LocalCatalog } from "./custody-model";
@@ -105,10 +111,10 @@ export type RouteResult = {
 
 const ROUTES: [string, RegExp][] = [
   ["GET", /^session$/],
-  ["POST", /^session\/(bootstrap|login|enroll|logout)$/],
+  ["POST", /^session\/(bootstrap|login|enroll|logout|sso)$/],
   ["POST", /^session\/passkey\/(options|login|enroll-options|enroll)$/],
-  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys)$/],
-  ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options)$/],
+  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys|approval-keys)$/],
+  ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options|approval-keys|approval-keys\/options)$/],
   ["POST", /^admin-changes\/chg-[0-9a-f]{12}\/(challenge|approve|reject)$/],
   ["POST", /^super-wallet\/[0-9a-f]{64}\/step-up\/(escrow-withdraw|network-delegation)$/],
   ["PUT", /^people\/[A-Za-z0-9-]{1,64}$/],
@@ -266,6 +272,7 @@ async function route(
 ): Promise<RouteResult> {
   const method = request.method;
   const parts = path.split("/");
+  const sso = ssoConfig(env);
   if (path === "session") {
     let principal: Principal | null = null;
     try {
@@ -273,20 +280,28 @@ async function route(
     } catch {
       principal = null;
     }
-    return { status: 200, body: { bootstrap_required: needsBootstrap(db), principal } };
+    return { status: 200, body: { bootstrap_required: needsBootstrap(db), sso: sso ? { domain: sso.domain } : null, principal } };
   }
+  if (path === "session/sso") {
+    if (!sso) throw new AuthError(403, "Company sign-in is not set up on this console.");
+    const email = await ssoIdentity(request, sso);
+    const { session } = write(db, () => ssoLogin(db, directory, email, sso.admin));
+    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(session, undefined, env) };
+  }
+  if (sso && parts[0] === "session" && parts[1] !== "logout")
+    throw new AuthError(403, "This wallet only accepts ETO SSO.");
   if (parts[0] === "session" && parts[1] === "passkey") {
     if (parts[2] === "options") return { status: 200, body: write(db, () => passkeyLoginOptions(db, body, env)) };
     if (parts[2] === "enroll-options") return { status: 200, body: write(db, () => passkeyEnrollOptions(db, body, env)) };
     // Passkey login runs in autocommit, like password login, so a refused
     // attempt still counts toward the lockout and uses up its challenge.
     const result = parts[2] === "login" ? passkeyLogin(db, body, env) : write(db, () => passkeyEnroll(db, body, env));
-    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(result.session) };
+    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(result.session, undefined, env) };
   }
   if (parts[0] === "session") {
     if (parts[1] === "logout") {
       write(db, () => logout(db, request));
-      return { status: 200, body: { signed_out: true }, cookie: sessionCookie("", 0) };
+      return { status: 200, body: { signed_out: true }, cookie: sessionCookie("", 0, env) };
     }
     // Login runs in autocommit so a refused attempt still records its
     // failure count; a transaction would roll the lockout back.
@@ -298,7 +313,7 @@ async function route(
               ? bootstrapAdministrator(db, directory, body)
               : enroll(db, body),
           );
-    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(result.session) };
+    return { status: 200, body: { signed_in: true }, cookie: sessionCookie(result.session, undefined, env) };
   }
 
   const principal = authenticate(db, request);
@@ -316,7 +331,8 @@ async function route(
     };
   }
   if (path === "people")
-    return { status: 201, body: write(db, () => invite(db, principal, body)) };
+    // With company sign-in the person just signs in: no code to hand over.
+    return { status: 201, body: write(db, () => (sso ? { user_id: invite(db, principal, body).user_id } : invite(db, principal, body))) };
   if (parts[0] === "people" && method === "PUT") {
     write(db, () => updatePerson(db, principal, parts[1], body));
     return { status: 200, body: listPeople(db, principal) };
@@ -338,11 +354,16 @@ async function route(
     write(db, () => audit(db, principal.username, "audit.export", exported.filename, `${exported.records} records`));
     return { status: 200, body: null, download: exported };
   }
-  if (path === "passkeys/options") return { status: 200, body: write(db, () => addPasskeyOptions(db, principal, env)) };
+  if (path === "passkeys/options") return { status: 200, body: write(db, () => addPasskeyOptions(db, principal, env, sso !== null)) };
   if (path === "passkeys" && method === "GET")
     return { status: 200, body: { count: passkeyCounts(db).get(principal.user_id) ?? 0 } };
   // Autocommit, like sign-in: a refused password proof still counts toward the lockout.
-  if (path === "passkeys") return { status: 201, body: addPasskey(db, principal, body, env) };
+  if (path === "passkeys") return { status: 201, body: addPasskey(db, principal, body, env, sso && (await ssoIdentity(request, sso))) };
+  if (path === "approval-keys/options") return { status: 200, body: write(db, () => approvalKeyOptions(db, principal, env)) };
+  if (path === "approval-keys")
+    return method === "GET"
+      ? { status: 200, body: listOwnApprovalKeys(db, principal) }
+      : { status: 201, body: write(db, () => requestApprovalKey(db, principal, body, env)) };
   if (path === "settings") {
     requireCapability(principal, "funds.read");
     return { status: 200, body: { mainnet_enabled: mainnetEnabled(db) } };
@@ -399,7 +420,7 @@ async function route(
     if (!target || target.status !== "active")
       throw new RouteError(422, "Assign the case to an active person.");
     if (!target.roles.some((r) => ["treasury_operator", "security_admin", "domain_operator"].includes(r)))
-      throw new RouteError(422, "The owner needs a role that can act on cases (treasury operator, security administrator or domain operator).");
+      throw new RouteError(422, "The owner needs a role that can act on cases (Proposer, Admin or Domain operator).");
     const note = typeof body.note === "string" ? body.note.slice(0, 500) : "";
     const value: CaseAssignment = { ref, owner_user_id: owner, note, assigned_by: principal.user_id, assigned_at: now() };
     const next = write(db, () => {
@@ -576,7 +597,7 @@ async function migration(
   let action = "";
   if (approve) {
     if (manifest.owner_user_id === principal.user_id)
-      throw new RouteError(403, "The manifest owner cannot approve its batch; another security administrator must.");
+      throw new RouteError(403, "The manifest owner cannot approve its batch; another Admin must.");
     if (manifest.status !== "draft") throw new RouteError(409, "This batch is already approved.");
     if (canary.status !== "received")
       throw new RouteError(409, "Link the canary's chain receipt before approving the remaining batch.");

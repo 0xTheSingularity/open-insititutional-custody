@@ -171,6 +171,8 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/policies/proposals", post(propose_policy::<S>))
         .route("/v1/recovery-ceremonies/proposals", post(propose_recovery::<S>))
         .route("/v1/recovery-ceremonies/{id}/enrollment", post(propose_key_enrollment::<S>))
+        .route("/v1/approval-credentials", get(approver_passkeys::<S>))
+        .route("/v1/approval-credentials/enrollments", post(propose_approver_enrollment::<S>))
         .route("/v1/approval-credentials/retirements", post(propose_approver_retirement::<S>))
         .route("/v1/admin-roster", get(admin_roster::<S>))
         .route("/v1/admin-roster/proposals", get(admin_roster_proposals::<S>).post(propose_admin_roster::<S>))
@@ -186,6 +188,7 @@ pub fn router<S: AuthorityStore + 'static>(api: Arc<Api<S>>) -> Router {
         .route("/v1/configuration-proposals/{id}/approvals", post(approve_configuration::<S>))
         .route("/v1/configuration-proposals/{id}/activate", post(activate_configuration::<S>))
         .route("/v1/reconciliation/corrections", post(correct_journal::<S>))
+        .route("/v1/reconciliation/reanchor", post(propose_reanchor::<S>))
         .route("/v1/webhooks", post(subscribe_webhook::<S>))
         .route("/v1/webhooks", get(webhooks::<S>))
         .route("/v1/webhooks/{id}", get(webhook::<S>))
@@ -311,6 +314,11 @@ async fn propose_asset<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>
 async fn propose_enrollment_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
     post_body(api, headers, body, Scope::Administer, "enrollment re-signing", |a, p, r| a.propose_enrollment_resign(p, r)).await
 }
+/// `POST /v1/reconciliation/reanchor` (administer on every vault): propose
+/// restarting a stuck chain scan at a recent finalized block.
+async fn propose_reanchor<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "re-anchor", |a, p, r| a.propose_reanchor(p, r)).await
+}
 /// `POST /v1/signer-trust/resign` (administer on every vault): collect more
 /// signatures on the signer trust configuration in force.
 async fn propose_signer_trust_resign<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, body: JsonBody) -> Result<Json<ConfigurationProposal>, HttpError> {
@@ -329,6 +337,21 @@ async fn material_enrollment<S: AuthorityStore + 'static>(State(api): State<Arc<
 async fn chain_balances<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap, Path(id): Path<String>) -> Result<Json<serde_json::Value>, HttpError> {
     let p = principal(&api, &headers).await?;
     blocking(move || api.chain_balances(&p, &ChainWalletId::unchecked(id))).await
+}
+/// `GET /v1/approval-credentials` (read): the passkeys that can approve now.
+async fn approver_passkeys<S: AuthorityStore + 'static>(State(api): State<Arc<Api<S>>>, headers: HeaderMap) -> Result<Json<Vec<crate::ApproverPasskey>>, HttpError> {
+    let p = principal(&api, &headers).await?;
+    require_scope(&api, &p, Scope::Read).await?;
+    blocking(move || api.approver_passkeys(&p)).await
+}
+/// `POST /v1/approval-credentials/enrollments` (administer on every vault):
+/// the proposals that let one more passkey approve.
+async fn propose_approver_enrollment<S: AuthorityStore + 'static>(
+    State(api): State<Arc<Api<S>>>,
+    headers: HeaderMap,
+    body: JsonBody,
+) -> Result<Json<Vec<ConfigurationProposal>>, HttpError> {
+    post_body(api, headers, body, Scope::Administer, "enrollment", |a, p, r| a.propose_approver_enrollment(p, r)).await
 }
 /// `POST /v1/approval-credentials/retirements` (administer on every vault):
 /// one proposal per active approval credential of `person_id`.
@@ -669,7 +692,9 @@ async fn intent<S: AuthorityStore + 'static>(
     let p = principal(&api, &headers).await?;
     blocking(move || api.get(&p, &IntentId::unchecked(id), Scope::Read)).await
 }
-/// Return the stored approval package with read access to its vault.
+/// Return the approval package with read access to its vault. An unsigned
+/// bounded transfer's package is rebuilt first when its evidence is aging
+/// (see [`Api::freshen`]), so an approver can review it at any time that day.
 async fn preview<S: AuthorityStore + 'static>(
     State(api): State<Arc<Api<S>>>,
     headers: HeaderMap,
@@ -677,10 +702,15 @@ async fn preview<S: AuthorityStore + 'static>(
 ) -> Result<Json<ApprovalPackage>, HttpError> {
     let p = principal(&api, &headers).await?;
     blocking(move || {
-        Ok(api
-            .get(&p, &IntentId::unchecked(id), Scope::Read)?
-            .built
-            .package)
+        let id = IntentId::unchecked(id);
+        match api.freshen(api.get(&p, &id, Scope::Read)?) {
+            Ok(record) => Ok(record.built.package),
+            // Another reader or a submit changed the record first; use theirs.
+            Err(e) if e.code == ErrorCode::Conflict || e.code == ErrorCode::ResourceConflict => {
+                Ok(api.get(&p, &id, Scope::Read)?.built.package)
+            }
+            Err(e) => Err(e),
+        }
     })
     .await
 }

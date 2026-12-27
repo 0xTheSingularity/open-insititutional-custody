@@ -1,6 +1,6 @@
 //! The browser approver's origin: a second loopback listener, separate from
 //! the console's origin, that serves the `oic-approval-web` bundle and
-//! forwards exactly two custody calls with the installation's approval
+//! forwards exactly three custody calls with the installation's approval
 //! bearer. Not audited; never use with real funds.
 //!
 //! How to use it: build the bundle with
@@ -12,7 +12,9 @@
 //!   in the page, with the passphrase typed there);
 //! - reads `/api/intents/{id}/preview` and posts the signed grant to
 //!   `/api/intents/{id}/approvals`, which this listener forwards to the
-//!   stack's `/v1/intents/{id}/...` with the approval bearer.
+//!   stack's `/v1/intents/{id}/...` with the approval bearer;
+//! - reads `/api/approval-credentials`, the enrolled passkeys, so the
+//!   browser can ask for the right one.
 //!
 //! Every reply carries a strict Content-Security-Policy (own scripts and
 //! wasm only, no frames, no third-party connections) and
@@ -38,11 +40,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Content-Security-Policy of every approver reply.
-pub const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+pub const CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// Where the approver origin reads its files and forwards its calls.
 pub struct ApproverOrigin {
-    /// The built bundle (index.html, app.js, style.css, pkg/).
+    /// The built bundle (index.html, app.js, style.css, fonts/, pkg/).
     pub web: PathBuf,
     /// The installation directory holding `handoff/` and `independent/`.
     pub install: PathBuf,
@@ -67,6 +69,8 @@ const FILES: &[(&str, &str, &str)] = &[
     ("/", "index.html", "text/html; charset=utf-8"),
     ("/app.js", "app.js", "text/javascript; charset=utf-8"),
     ("/style.css", "style.css", "text/css; charset=utf-8"),
+    ("/fonts/geist.woff2", "fonts/geist.woff2", "font/woff2"),
+    ("/fonts/geist-mono.woff2", "fonts/geist-mono.woff2", "font/woff2"),
     ("/pkg/oic_approval_web.js", "pkg/oic_approval_web.js", "text/javascript; charset=utf-8"),
     ("/pkg/oic_approval_web_bg.wasm", "pkg/oic_approval_web_bg.wasm", "application/wasm"),
 ];
@@ -88,6 +92,7 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
     }
     Ok(r.route("/install/trust.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("handoff/trust.json"), "application/json").await }))
         .route("/install/key.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("independent/approver.json"), "application/json").await }))
+        .route("/api/approval-credentials", get(|State(s): State<Arc<Shared>>| async move { forward(&s, s.http.get(format!("{}/v1/approval-credentials", s.o.stack))).await }))
         .route("/api/intents/{id}/preview", get(preview))
         .route("/api/intents/{id}/approvals", post(approve))
         .fallback(|| async { plain(StatusCode::NOT_FOUND, "Not found") })

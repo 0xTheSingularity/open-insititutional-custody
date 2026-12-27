@@ -31,7 +31,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { AuthError, audit, authenticate, requireCapability, type Principal } from "./auth";
 import type { Capability } from "./roles";
-import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet } from "./admin-changes";
+import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet, approvedApprovalKey, type ApproverEnrollment } from "./admin-changes";
 import type { PolicyDraft } from "./console-routes";
 import { custodyConfig } from "./custody-server";
 import { validateDraft, type ActivePolicy } from "./policy";
@@ -63,7 +63,7 @@ type Route = {
   method: "GET" | "POST";
   capability: Capability;
   upstream: string;
-  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill";
+  kind: "lookup" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill" | "approval-key";
   id?: string;
   /** Freeze routes: `global` or the vault id. */
   scope?: string;
@@ -104,6 +104,8 @@ function route(path: string, method: string): Route | null {
   if (method === "POST" && path === "assets/lookup") return { method, capability: "config.request", upstream: "/v1/assets/lookup", kind: "lookup" };
   if (method === "POST" && path === "assets/proposals") return { method, capability: "config.request", upstream: "/v1/assets/proposals", kind: "asset" };
   if (method === "POST" && path === "policies/proposals") return { method, capability: "config.request", upstream: "/v1/policies/proposals", kind: "policy" };
+  const key = /^approval-keys\/(chg-[0-9a-f]{12})\/enroll$/.exec(path);
+  if (key && method === "POST") return { method, capability: "people.manage", upstream: "/v1/approval-credentials/enrollments", kind: "approval-key", id: key[1] };
   const [resource, id, action] = path.split("/");
   if (resource !== "configuration-proposals" || !id || !PROPOSAL.test(id)) return null;
   if (method === "GET" && action === undefined) return { method, capability: "admin.read", upstream: `/v1/configuration-proposals/${id}`, kind: "read", id };
@@ -117,7 +119,7 @@ function route(path: string, method: string): Route | null {
 export function isCustodyAdminPath(path: string, method = "GET"): boolean {
   // Reading drills is a plain read through the read bearer (custody-server.ts).
   if (path === "recovery-drills") return method === "POST";
-  return /^(api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
+  return /^(approval-keys\/[^/]+\/enroll|api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
 }
 
 /** A freeze in force as `GET /v1/freezes` lists it; `scope` is `"global"` or `{ vault: { vault_id } }`. */
@@ -308,6 +310,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list API credentials.");
     return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable credential inventory.");
   }
+  if (r.kind === "approval-key") return enrollApprovalKey(principal, r, config.origin, admin, env);
   if (r.kind === "draft") return proposeDraft(principal, r, config.origin, admin, env);
   if (r.kind === "lift-request" || r.kind === "lift") return liftFreeze(principal, r, config.origin, admin, env);
 
@@ -352,7 +355,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   }
 
   if (r.kind === "sign") {
-    const signers = (env.OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS ?? "local-admin-1,local-admin-2").split(",").map((s) => s.trim()).filter(Boolean);
+    const signers = adminSigners(env);
     let last: unknown = null;
     for (const credential_id of signers) {
       const got = await upstream(config.origin, admin, r.upstream, "POST", { credential_id }).catch(() => null);
@@ -374,10 +377,15 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     const proposal = (got.value ?? {}) as Record<string, unknown>;
     if (proposal.state !== "pending_approvals")
       return fail(409, "Only a custody proposal still waiting for admin signatures can be opened for approval again.");
-    const change = proposal.change as { asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> }; signer_trust?: { config?: { config_epoch?: unknown } } } | undefined;
-    if (!change?.asset && !change?.policy && !change?.api_credential && !change?.signer_trust)
-      return fail(409, "Only token, policy, API credential and signer trust proposals are approved in the console.");
-    const summary = change.signer_trust
+    const change = proposal.change as { approval_credential?: { change: { credential_id: unknown; credential: unknown } }; asset?: unknown; policy?: { bundle?: { policy_epoch?: unknown } }; api_credential?: { change: Record<string, unknown> }; signer_trust?: { config?: { config_epoch?: unknown } } } | undefined;
+    // Enrolling an approval key has its own console change (approval-keys.ts);
+    // only retiring one, for an offboarded person, is approved here.
+    const retired = change?.approval_credential?.change;
+    if (!change?.asset && !change?.policy && !change?.api_credential && !change?.signer_trust && !(retired && !retired.credential))
+      return fail(409, "Only token, policy, API credential, signer trust and approval key retirement proposals are approved in the console.");
+    const summary = retired
+      ? `Retire approval key ${String(retired.credential_id)}`
+      : change.signer_trust
       ? trustSummary(proposal)
       : change.asset
       ? summaryOf("asset", {}, proposal)
@@ -444,6 +452,65 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   } catch (e) {
     return fail(e instanceof AuthError ? e.status : 500, e instanceof AuthError ? e.message : "The console could not record the admin change.");
   }
+}
+
+const adminSigners = (env: Readonly<Record<string, string | undefined>>) =>
+  (env.OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS ?? "local-admin-1,local-admin-2").split(",").map((s) => s.trim()).filter(Boolean);
+
+/**
+ * `approval-keys/{change_id}/enroll`: once the console quorum approved a
+ * person's key, have the custody admins sign it into the signers' trust and
+ * then the authority. The custody service lists what is still to be signed,
+ * in order, so repeating this continues where it stopped. Answers
+ * `{ state: "active" }`, or `{ state: "scheduled", activates_at }` while a
+ * widening delay runs.
+ */
+async function enrollApprovalKey(principal: Principal, r: Route, origin: string, admin: string, env: Readonly<Record<string, string | undefined>>): Promise<Response> {
+  const unconfirmed = "The custody service did not confirm the key. Finish it again: repeating this is harmless.";
+  let enrollment: ApproverEnrollment | null;
+  try {
+    enrollment = withDb(env, (db) => {
+      const approved = approvedApprovalKey(db, r.id!);
+      if (approved) audit(db, principal.username, "approval_key.enroll", approved.credential.credential_id, "sent to the custody service");
+      return approved;
+    });
+  } catch {
+    return fail(500, "Console audit storage is unavailable. Nothing was sent.");
+  }
+  if (!enrollment) return fail(409, "The admins have not approved this key yet.");
+  const id = enrollment.credential.credential_id;
+  // The signers' trust, then the authority, then a last look at the result.
+  for (let step = 0; step < 3; step++) {
+    const listed = await upstream(origin, admin, "/v1/approval-credentials", "GET").catch(() => null);
+    if (!listed) return fail(502, unconfirmed);
+    if (listed.status !== 200 || !Array.isArray(listed.value)) return refusal(listed.status, listed.value, "The custody service could not list approval keys.");
+    if (listed.value.some((k) => (k as { credential_id?: unknown }).credential_id === id)) {
+      withDb(env, (db) => audit(db, principal.username, "approval_key.enrolled", id, "can approve transfers"));
+      return Response.json({ state: "active" }, { headers });
+    }
+    const got = await upstream(origin, admin, r.upstream, "POST", enrollment).catch(() => null);
+    if (!got) return fail(502, unconfirmed);
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused this key.");
+    let proposal = (Array.isArray(got.value) ? got.value[0] : null) as { proposal_id?: unknown; state?: unknown } | null;
+    const path = String(proposal?.proposal_id ?? "");
+    if (!PROPOSAL.test(path)) return fail(502, "The custody service returned an unreadable proposal.");
+    if (proposal!.state === "pending_approvals")
+      for (const credential_id of adminSigners(env)) {
+        const signed = await upstream(origin, admin, `/local/v1/configuration-proposals/${path}/approve`, "POST", { credential_id }).catch(() => null);
+        if (!signed) return fail(502, unconfirmed);
+        if (signed.status !== 200) return refusal(signed.status, signed.value, "A custody admin signature was not recorded. Finish it again.");
+        proposal = signed.value as typeof proposal;
+      }
+    const state = proposal!.state as { scheduled?: { activates_at?: unknown }; active?: unknown } | string;
+    if (typeof state === "object" && state.scheduled) {
+      const due = await upstream(origin, admin, `/v1/configuration-proposals/${path}/activate`, "POST").catch(() => null);
+      if (!due) return fail(502, unconfirmed);
+      if ((due.value as { code?: unknown } | null)?.code === "POLICY_DENIED")
+        return Response.json({ state: "scheduled", activates_at: state.scheduled.activates_at }, { headers });
+      if (due.status !== 200) return refusal(due.status, due.value, "The key could not be put in force.");
+    } else if (typeof state !== "object" || !state.active) return fail(409, "The custody service recorded the signatures but the key is not in force yet. Finish it again.");
+  }
+  return fail(502, unconfirmed);
 }
 
 /** Read the freeze in force for `scope` (`global` or a vault id), or null. */

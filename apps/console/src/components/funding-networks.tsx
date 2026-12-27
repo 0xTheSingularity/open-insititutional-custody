@@ -13,6 +13,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Amount } from "@/components/amount";
+import { NetworkMark, TokenIcon } from "@/components/network-mark";
 import { QrImage } from "@/components/operations-panels";
 import { ExternalLink } from "@/components/wallet-holdings";
 import { custodyRequest } from "@/lib/custody-client";
@@ -20,8 +21,10 @@ import {
   balanceFor,
   catalogNetwork,
   readStatus,
+  type LocalAsset,
   type LocalCatalog,
   type LocalStatus,
+  type LocalWallet,
 } from "@/lib/custody-model";
 import {
   explorerAddressUrl,
@@ -87,119 +90,136 @@ export function FundingView({
   const first = useRef(initial);
   const simulator = catalogNetwork(catalog) === "simulator";
   const funded = status.balances.some((b) => b.holdings && BigInt(b.holdings.settled) > 0n);
+  // Singularity first: it is the network this wallet mainly runs on.
+  const [chosen, setChosen] = useState(
+    () => (catalog.wallets.find((w) => publicNetworks[w.network_id]?.name === "Singularity") ?? catalog.wallets[0])?.chain_wallet_id,
+  );
+  const wallet = catalog.wallets.find((w) => w.chain_wallet_id === chosen);
+  const network = wallet && publicNetworks[wallet.network_id];
+  const address = wallet ? fundingAddress(wallet) : null;
+  const assets = catalog.assets.filter((a) => a.network_id === wallet?.network_id);
+  const explorer = wallet && address ? explorerAddressUrl(wallet.network_id, address) : null;
+  const arrived = (w: LocalWallet, asset: LocalAsset) => {
+    const before = balanceFor(first.current, w, asset.asset_id)?.holdings?.settled;
+    const after = balanceFor(status, w, asset.asset_id)?.holdings?.settled;
+    return before !== undefined && after !== undefined && BigInt(after) > BigInt(before);
+  };
   return (
-    <div className="space-y-6">
-      <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground" aria-live="polite">
-        <span>
-          Balances checked {age}s ago. They refresh every {POLL_SECONDS}s while this page is open.
-        </span>
-        {error && <span className="text-destructive">{error}</span>}
-      </p>
+    <div className="mx-auto w-full max-w-[30rem] space-y-4">
+      <h2 className="text-3xl font-medium">Receive</h2>
       {simulator && (
         <p className="text-sm text-muted-foreground">
           This install runs local simulators. Their wallets are funded at
           bootstrap and need no faucet.
         </p>
       )}
-      {catalog.wallets.map((wallet) => {
-        const network = publicNetworks[wallet.network_id];
-        const address = fundingAddress(wallet);
-        const assets = catalog.assets.filter((a) => a.network_id === wallet.network_id);
-        const explorer = address ? explorerAddressUrl(wallet.network_id, address) : null;
-        return (
-          <Card key={wallet.chain_wallet_id}>
-            <CardHeader>
-              <CardTitle>
-                <h2>{network?.name ?? wallet.network_id}</h2>
-              </CardTitle>
-              <CardDescription>
-                Accepts {assets.map((a) => a.symbol).join(" and ")} · {wallet.chain_wallet_id}
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-wrap items-start gap-6">
-              {address && <QrImage value={address} />}
-              <div className="min-w-0 flex-1 space-y-4">
-                <div className="space-y-2">
-                  <p className="text-xs text-muted-foreground">Deposit address</p>
-                  <code className="block font-mono text-sm break-all">
-                    {address ?? "This wallet's descriptor has no single receive address."}
-                  </code>
-                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
-                    {address && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-9 gap-2"
-                        onClick={() => void navigator.clipboard?.writeText(address)}
-                      >
-                        <Copy aria-hidden="true" />
-                        Copy address
-                      </Button>
-                    )}
-                    {network?.faucets.map((f) => (
-                      <ExternalLink key={f.url} href={f.url}>
-                        {f.label}
-                      </ExternalLink>
-                    ))}
-                    {explorer && <ExternalLink href={explorer}>Explorer</ExternalLink>}
-                  </div>
-                </div>
-                <dl className="grid gap-4 sm:grid-cols-2">
-                  {assets.map((asset) => {
-                    const row = balanceFor(status, wallet, asset.asset_id);
-                    const before = balanceFor(first.current, wallet, asset.asset_id)?.holdings?.settled;
-                    const arrived =
-                      row?.holdings && before !== undefined && BigInt(row.holdings.settled) > BigInt(before);
-                    return (
-                      <div key={asset.asset_id} className="min-w-0">
-                        <dt className="text-xs text-muted-foreground">{asset.symbol} settled</dt>
-                        <dd className="mt-1 flex flex-wrap items-center gap-2">
-                          {row?.holdings ? <Amount units={row.holdings.settled} asset={asset} /> : "—"}
-                          {arrived && (
-                            <Badge variant="outline" className="border-success-border text-success">
-                              Received
-                            </Badge>
-                          )}
-                        </dd>
-                        {row?.caught_up === false && (
-                          <p className="mt-1 text-xs text-muted-foreground">Scanning the chain…</p>
-                        )}
-                        {row?.error && <p className="mt-1 text-xs text-destructive">{row.error}</p>}
-                        {row?.holdings_error && (
-                          <p className="mt-1 text-xs text-destructive">{row.holdings_error}</p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </dl>
+      <div role="group" aria-label="Choose a network" className="flex flex-wrap gap-2">
+        {catalog.wallets.map((w) => (
+          <button
+            key={w.chain_wallet_id}
+            type="button"
+            title={w.chain_wallet_id}
+            aria-pressed={w === wallet}
+            onClick={() => setChosen(w.chain_wallet_id)}
+            className="flex h-11 cursor-pointer items-center gap-2 border pr-4 pl-1.5 text-sm font-medium transition-colors hover:bg-muted aria-pressed:border-transparent aria-pressed:bg-secondary"
+          >
+            <NetworkMark networkId={w.network_id} className="size-8" />
+            {publicNetworks[w.network_id]?.name ?? w.network_id}
+            {catalog.assets.some((a) => a.network_id === w.network_id && arrived(w, a)) && (
+              <span className="text-success">Received</span>
+            )}
+          </button>
+        ))}
+      </div>
+      {wallet && (
+        <section className="space-y-1">
+          <div className="space-y-5 border p-6 text-center">
+            <p className="text-muted-foreground">
+              Send {assets.map((a) => a.symbol).join(" or ")} on {network?.name ?? wallet.network_id} to
+            </p>
+            {address && (
+              <div className="flex justify-center">
+                <QrImage value={address} size={224} />
               </div>
-            </CardContent>
-          </Card>
-        );
-      })}
-      <div className="flex flex-wrap items-center gap-4">
+            )}
+            <code className="mx-auto block max-w-[26ch] text-lg leading-snug font-medium break-all">
+              {address ?? "This wallet's descriptor has no single receive address."}
+            </code>
+            <p className="text-sm text-muted-foreground">{wallet.chain_wallet_id}</p>
+          </div>
+          <dl className="space-y-3 bg-muted p-5">
+            {assets.map((asset) => {
+              const row = balanceFor(status, wallet, asset.asset_id);
+              return (
+                <div key={asset.asset_id} className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1">
+                  <dt className="flex items-center gap-3">
+                    <TokenIcon asset={asset} className="size-7" />
+                    {asset.symbol} settled
+                  </dt>
+                  <dd className="text-right">
+                    <span className="flex flex-wrap items-center justify-end gap-3 font-medium">
+                      {arrived(wallet, asset) && (
+                        <Badge variant="outline" className="border-success-border text-success">
+                          Received
+                        </Badge>
+                      )}
+                      {row?.holdings ? <Amount units={row.holdings.settled} asset={asset} className="[&>span]:hidden" /> : "—"}
+                    </span>
+                    {row?.caught_up === false && (
+                      <span className="block text-xs text-muted-foreground">Scanning the chain…</span>
+                    )}
+                    {row?.error && <span className="block text-xs text-destructive">{row.error}</span>}
+                    {row?.holdings_error && (
+                      <span className="block text-xs text-destructive">{row.holdings_error}</span>
+                    )}
+                  </dd>
+                </div>
+              );
+            })}
+          </dl>
+          {address && (
+            <Button size="lg" className="w-full" onClick={() => void navigator.clipboard?.writeText(address)}>
+              <Copy aria-hidden="true" />
+              Copy address
+            </Button>
+          )}
+          <div className="flex flex-wrap justify-center gap-x-5 gap-y-2 pt-3 text-sm">
+            {network?.faucets.map((f) => (
+              <ExternalLink key={f.url} href={f.url}>
+                {f.label}
+              </ExternalLink>
+            ))}
+            {explorer && <ExternalLink href={explorer}>Explorer</ExternalLink>}
+          </div>
+        </section>
+      )}
+      <p className="text-center text-sm text-muted-foreground">
+        Checked {age}s ago. Refreshes every {POLL_SECONDS}s while this page is open.
+        {error && <span className="block text-destructive">{error}</span>}
+      </p>
+      <div className="flex flex-wrap items-center justify-center gap-4">
         {mayPropose ? (
           funded ? (
-            <Button asChild>
+            <Button asChild variant="outline">
               <Link href="/transfers/new">
-                Propose a test transfer
+                Send a transfer
                 <ArrowRight aria-hidden="true" />
               </Link>
             </Button>
           ) : (
             <Button disabled aria-describedby="funding-next">
-              Propose a test transfer
+              Send a transfer
               <ArrowRight aria-hidden="true" />
             </Button>
           )
         ) : (
           <p className="text-sm text-muted-foreground">
-            Proposing a transfer needs the treasury operator role.
+            Proposing a transfer needs the Proposer role.
           </p>
         )}
         {mayPropose && !funded && (
           <p id="funding-next" className="text-sm text-muted-foreground">
-            Send test funds to any address above first.
+            Add funds to any address above first.
           </p>
         )}
       </div>
@@ -210,6 +230,7 @@ export function FundingView({
 const rpcVariables: Record<string, string> = {
   "evm-11155111": "OIC_SEPOLIA_RPC_URL",
   "solana-EtWTRABZ": "OIC_SOLANA_DEVNET_RPC_URL",
+  "solana-48e8a6FH": "OIC_SINGULARITY_RPC_URL",
   "bitcoin-signet": "OIC_BITCOIN_SIGNET_ESPLORA_URL",
   "xrpl-testnet": "OIC_XRPL_TESTNET_RPC_URL",
 };
@@ -312,9 +333,9 @@ export function NetworksView({
               aria-checked={kind === "mainnet"}
               aria-describedby="mainnet-lock"
               disabled
-              className="relative h-6 w-11 cursor-not-allowed rounded-full bg-muted opacity-70"
+              className="relative h-6 w-11 cursor-not-allowed bg-muted opacity-70"
             >
-              <span className="absolute top-1 left-1 size-4 rounded-full bg-muted-foreground" />
+              <span className="absolute top-1 left-1 size-4 bg-muted-foreground" />
             </button>
             Use mainnet
           </label>

@@ -1,150 +1,112 @@
 ---
 name: OIC console
-description: Calm, dark operator console for test-network custody, built on shadcn preset b6nq9FmNO4
+description: The Singularity Markets identity on a wallet laid out like Uniswap; green-black ground, square corners, one obvious action
 colors:
-  background: "oklch(0.153 0.006 107.1)"
-  foreground: "oklch(0.988 0.003 106.5)"
-  card: "oklch(0.228 0.013 107.4)"
-  muted: "oklch(0.286 0.016 107.4)"
-  muted-foreground: "oklch(0.737 0.021 106.9)"
-  primary: "oklch(0.432 0.095 166.913)"
-  primary-foreground: "oklch(0.979 0.021 166.113)"
-  destructive: "oklch(0.704 0.191 22.216)"
-  success: "#8bcead"
-  success-surface: "#15211b"
-  success-border: "#3b6650"
-  warning: "#edbb87"
-  warning-surface: "#29241d"
-  warning-border: "#796249"
-  border: "oklch(1 0 0 / 10%)"
+  background: "#111615"
+  card: "#161d1c"
+  raised: "#222827"
+  border: "#343c3a"
+  input: "#66726e"
+  foreground: "#f4f8f7"
+  muted-foreground: "#aab4b2"
+  brand: "#6dc3a9"
+  deep: "#1c4436"
+  primary: "#f4f8f7"
+  primary-foreground: "#111615"
+  destructive: "#ff8f85"
+  success: "#85e5b5"
+  warning: "#e8c382"
 typography:
   display:
-    fontFamily: "Montserrat, sans-serif"
-    fontSize: "2.25rem"
-    fontWeight: 400
-    lineHeight: 1.25
-    letterSpacing: "-0.02em"
+    fontFamily: "Geist, sans-serif"
+    fontSize: "2rem"
+    fontWeight: 500
+    letterSpacing: "-0.03em"
   heading:
-    fontFamily: "Montserrat, sans-serif"
-    fontSize: "1.25rem"
-    fontWeight: 400
+    fontFamily: "Geist, sans-serif"
+    fontSize: "1rem"
+    fontWeight: 500
   body:
-    fontFamily: "IBM Plex Sans, sans-serif"
+    fontFamily: "Geist, sans-serif"
     fontSize: "0.875rem"
     fontWeight: 400
-    lineHeight: 1.6
   data:
-    fontFamily: "ui-monospace, monospace"
-    fontSize: "0.75rem"
+    fontFamily: "Geist Mono, ui-monospace, monospace"
+    fontSize: "0.875rem"
 rounded:
-  md: "0.417rem"
-  lg: "0.625rem"
-  2xl: "1.125rem"
-  pill: "9999px"
+  none: "0px"
 spacing:
   sm: "8px"
   md: "16px"
   lg: "24px"
-  xl: "32px"
-  page: "48px"
+  page: "40px"
 components:
   button-primary:
     backgroundColor: "{colors.primary}"
     textColor: "{colors.primary-foreground}"
-    rounded: "{rounded.pill}"
-    height: "36px"
+    rounded: "{rounded.none}"
+    height: "56px"
   card:
     backgroundColor: "{colors.card}"
-    rounded: "{rounded.2xl}"
-    padding: "24px"
-  audit-notice:
-    backgroundColor: "{colors.warning-surface}"
-    textColor: "{colors.warning}"
-    rounded: "{rounded.2xl}"
-    padding: "10px 16px"
+    rounded: "{rounded.none}"
+    padding: "0px"
 ---
 
 # Design System: OIC console
 
 ## Overview
 
-**Creative North Star: "The quiet control room"**
+The console is the Singularity Markets website used as a wallet. The look is ours: green-black ground, square corners, Geist, near-ink buttons, deep green for the active thing, the mark and the dashed ridge. The layout is Uniswap's: a slim top bar, one job per screen, big amounts, coin logos, stacked panels and one full-width button.
 
-An operator console people keep open all day while money moves on test networks. It is dark by default, olive-tinted and low-contrast in its chrome, so the few things that carry meaning stand out: the network, the audit notice, state colours and the one primary action on each screen. Density is moderate; cards hold one job each.
+Tokens live in `apps/console/src/app/globals.css`. The frontmatter records the dark set, which is the default. The light set in `:root` is the same system on a cool paper ground with a darker brand green (`#0d6848`).
 
-Tokens come from shadcn preset `b6nq9FmNO4` (style radix-rhea, olive base, hugeicons) as applied in `apps/console/src/app/globals.css`. The frontmatter records the dark set; the light set in `:root` is the same system.
-
-**Key Characteristics:**
-- Dark by default; light is a toggle, not a second design.
-- Few borders: cards separate by surface colour, not outlines.
-- One type scale: Montserrat for headings at weight 400, IBM Plex Sans for everything else, monospace only for addresses, hashes and amounts.
-- Pill-shaped buttons and inputs; softly rounded cards.
+The approver page (`apps/approval-web/web/style.css`) is one 480 px column in the same look and copies the dark tokens by hand. It is dark only.
 
 ## Colors
 
-### Primary
-The deep green primary marks the one action a screen exists for, such as "Create local intent". It is never decoration.
-
-### Neutral
-Background, card and muted are three olive-tinted steps of the same hue. The sidebar and top bar use the card step.
-
-### Named Rules
-**The Meaning-Only Colour Rule.** Success, warning and destructive appear only where they carry state: a matched checkpoint, the audit notice and stale evidence, a mainnet badge or a failed action.
-**The Loud Mainnet Rule.** Only a mainnet badge uses the destructive fill. Testnet and simulator badges are outlined.
+- **Primary** is near-ink (near-white in dark, near-black in light): the one action a screen exists for.
+- **Brand teal** marks focus rings, tile icons, the current menu entry and the current step number.
+- **Deep green** fills the action tiles, the current transfer step and the next-step panel.
+- **Success, warning, destructive** appear only where they carry state. Only a mainnet badge uses the destructive fill.
 
 ## Typography
 
-### Hierarchy
-- **Page title** (display): one per screen, at the top of the main column.
-- **Card title** (heading): names the card's job.
-- **Body** (body): descriptions, table cells, form labels.
-- **Data** (data): addresses, transaction hashes, intent IDs, amounts with their symbol.
+Geist for everything, amounts included, with tabular numerals. Geist Mono for addresses, hashes and IDs. Both are self-hosted from `src/app/fonts` under the SIL Open Font License. The approver page serves its own copies.
 
-### Named Rules
-**The No-Display-In-Data Rule.** Montserrat never appears in tables, buttons or labels.
+The amount is the largest text on Portfolio, Send and a transfer. Screen titles are 36 px, section titles 24 px.
 
 ## Layout
 
-A fixed 256 px sidebar with Operations and Workspace groups, a 56 px top bar (breadcrumb, network badge, search, person, theme, sign out) and a main column up to 1280 px wide with 48 px padding. Below 1024 px the sidebar becomes a sheet and tables scroll inside a labelled region.
+A 64 px top bar holds Portfolio, Send, Receive, Transfers and Approvals. More lists every screen in four groups (`src/lib/navigation.ts`). Below 1024 px the same list is a sheet. The main column is up to 1200 px.
 
-Every custody screen, top to bottom: the audit notice strip, the page title and description, then content.
+- **Portfolio:** main balance, four action tiles, transfers in progress, then every coin. On a phone the tiles come before the coins.
+- **Send and Receive:** one centred 480 px column.
+- **A transfer:** the 480 px panel with its actions on the left, what happens next and the record on the right.
+
+Sign-in is two panes: the name and one plain sentence on the left, the form on the right. They stack below 1024 px.
 
 ## Elevation & Depth
 
-Flat. Cards sit on surface colour with no shadow; overlays (sheets, dialogs, popovers) use the popover surface and a scrim.
+Flat. A panel is either a hairline outline (what you are acting on) or a raised fill (supporting facts). Only overlays have a shadow.
 
 ## Shapes
 
-Cards 2xl (about 18 px), controls fully rounded pills, badges pills, inline code square.
+Every corner is square (`--radius: 0px`). Only coin and network logos are round.
 
 ## Components
 
-### Buttons
-Primary pill for the screen's main action, outline pill for secondary actions, ghost for navigation. A disabled button always has a visible reason next to it or in its description.
-
-### Cards / Containers
-One job per card. No nested cards. Empty states say what will appear and how to make it appear.
-
-### Inputs / Fields
-Pill inputs with a label above; errors name the problem and the fix.
-
-### Navigation
-Sidebar links show the current page with the secondary surface. Pages without a nav entry, such as search, highlight nothing.
-
-### Audit notice strip
-`AuditNotice` inside a warning-surface strip at the top of the main column on every console screen, with a short qualifier: "Test networks and simulators only." or "Sample data only."
-
-### Network badge
-`NetworkBadge` in the top bar and in every card that shows balances, addresses or a transfer.
+- **Buttons:** square. The main one is full width in a 480 px column. Forward actions end in an arrow; one that leaves the console ends in an up-right arrow. A disabled button has a visible reason.
+- **Sections (`Card`):** no box, only a heading and space. Do not put boxes back around them.
+- **Coins:** `TokenIcon` always, with the network's mark on tokens. The network name is printed beside it.
+- **Tables:** muted header on a raised row, no lines between rows, a fill on hover, amounts right-aligned.
+- **Transfer steps:** four cells with numerals 1 to 4. The current cell is deep green.
+- **Ridge:** the website's dashed line art (`public/art/ridge.svg`). Decoration on sign-in, the guide header and under the main balance only.
 
 ## Do's and Don'ts
 
-### Do:
-- Show the reason next to every disabled action.
-- Label stale evidence stale, with its age and threshold.
-- Link transaction hashes to the network's explorer.
-
-### Don't:
-- Don't add a second accent colour.
+- Do show the reason next to every disabled action.
+- Do label stale evidence stale, with its age and threshold.
+- Do link transaction hashes to the network's explorer.
 - Don't sum amounts across networks.
-- Don't put the audit notice only in a footer.
+- Don't round corners, add a second accent colour, or repeat one box down a page.
+- Don't claim the wallet is audited, secure or production-ready.

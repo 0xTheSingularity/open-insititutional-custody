@@ -352,7 +352,23 @@ impl IndependentVerifier {
         now: UnixSeconds,
         ttl_seconds: u64,
     ) -> OicResult<ApprovalGrant> {
-        let (approver_credential_id, approver_role, signing_key) = credential;
+        let (credential_id, role, signing_key) = credential;
+        sign_grant(signing_key, self.grant_body(display, inputs, (credential_id, role), grant_id, now, ttl_seconds)?)
+    }
+
+    /// The unsigned grant [`approve`](Self::approve) signs, with the same
+    /// checks and errors, for an approver whose key signs elsewhere: a
+    /// passkey signs `grant_signing_hash(body)` as its WebAuthn challenge.
+    pub fn grant_body(
+        &self,
+        display: &ApprovalDisplay,
+        inputs: &DisplayInputs<'_>,
+        credential: (CredentialId, ApprovalRole),
+        grant_id: GrantId,
+        now: UnixSeconds,
+        ttl_seconds: u64,
+    ) -> OicResult<ApprovalGrantBody> {
+        let (approver_credential_id, approver_role) = credential;
         if ttl_seconds == 0 {
             return Err(OicError::invalid_request("grant ttl must be positive"));
         }
@@ -376,7 +392,7 @@ impl IndependentVerifier {
             },
             Some(template) => GrantScope::BoundedDirectTransfer { template },
         };
-        let body = ApprovalGrantBody {
+        Ok(ApprovalGrantBody {
             grant_id,
             institution_id: intent.institution_id.clone(),
             environment_id: intent.environment_id.clone(),
@@ -390,7 +406,6 @@ impl IndependentVerifier {
             approver_role,
             issued_at: now,
             expires_at,
-        };
-        sign_grant(signing_key, body)
+        })
     }
 }

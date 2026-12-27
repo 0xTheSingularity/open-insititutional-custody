@@ -1,0 +1,21 @@
+[Unit]
+Description=Wallet: console
+After=oic-stack.service
+Wants=network-online.target
+OnFailure=oic-alert@%n.service
+
+[Service]
+ExecStart=/opt/oic/scripts/oic-up.sh console
+User=oic
+Group=oic
+EnvironmentFile=/etc/oic/wallet.env
+Restart=on-failure
+RestartSec=5s
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+ReadWritePaths=/var/lib/oic /opt/oic/apps/console/.next/cache
+
+[Install]
+WantedBy=multi-user.target

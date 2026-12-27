@@ -32,6 +32,7 @@ use oic_service_chain_rpc::evm::{EvmRpcClient, EvmRpcConfig};
 use oic_service_chain_rpc::jsonrpc::Endpoint;
 use oic_service_chain_rpc::solana::{SolanaRpcClient, SolanaRpcConfig};
 use oic_service_chain_rpc::xrpl::{XrplNetwork, XrplRpcClient, XrplRpcConfig};
+use oic_service_api::ScanMover;
 use oic_service_reconciler::{BlockSource, IndexedBlock, Reconciler};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
@@ -43,13 +44,17 @@ pub const DEFAULT_SEPOLIA_RPC: &str = "https://ethereum-sepolia-rpc.publicnode.c
 /// Public Solana devnet JSON-RPC endpoint used when `OIC_SOLANA_DEVNET_RPC_URL` is unset.
 pub const DEFAULT_SOLANA_DEVNET_RPC: &str = "https://api.devnet.solana.com";
 
+/// Singularity JSON-RPC endpoint used when `OIC_SINGULARITY_RPC_URL` is unset.
+pub const DEFAULT_SINGULARITY_RPC: &str = "https://rpc.thesingularity.so";
+
 /// The networks a live install expects each endpoint to serve.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Expected {
     pub evm_chain_id: u64,
     pub evm_name: &'static str,
-    pub solana_genesis: &'static str,
+    pub solana_genesis: String,
     pub solana_name: &'static str,
+    pub solana_symbol: &'static str,
     pub bitcoin: BitcoinNetwork,
     pub bitcoin_name: &'static str,
     pub xrpl: XrplNetwork,
@@ -59,14 +64,21 @@ pub struct Expected {
 impl Expected {
     /// Sepolia, Solana devnet, Bitcoin signet and the XRPL testnet for
     /// [`NetworkKind::Testnet`]; Ethereum, Solana mainnet-beta, Bitcoin and
-    /// the XRP Ledger for [`NetworkKind::Mainnet`].
+    /// the XRP Ledger for [`NetworkKind::Mainnet`]. A testnet install with
+    /// [`crate::testnet::singularity_genesis`] has that chain, not devnet.
     pub fn for_kind(kind: NetworkKind) -> OicResult<Self> {
+        let (solana_genesis, solana_name, solana_symbol) = match (kind, crate::testnet::singularity_genesis()?) {
+            (NetworkKind::Mainnet, _) => (oic_service_chain_rpc::network::SOLANA_MAINNET_GENESIS.into(), "Solana mainnet-beta (REAL FUNDS)", "SOL"),
+            (_, Some(genesis)) => (genesis, "Singularity (internal testnet)", "SING"),
+            (_, None) => (crate::testnet::SOLANA_DEVNET_GENESIS.into(), "Solana devnet (testnet)", "SOL"),
+        };
         match kind {
             NetworkKind::Testnet => Ok(Expected {
                 evm_chain_id: 11_155_111,
                 evm_name: "Ethereum Sepolia (testnet)",
-                solana_genesis: crate::testnet::SOLANA_DEVNET_GENESIS,
-                solana_name: "Solana devnet (testnet)",
+                solana_genesis,
+                solana_name,
+                solana_symbol,
                 bitcoin: BitcoinNetwork::Signet,
                 bitcoin_name: "Bitcoin signet (testnet)",
                 xrpl: XrplNetwork::Testnet,
@@ -75,8 +87,9 @@ impl Expected {
             NetworkKind::Mainnet => Ok(Expected {
                 evm_chain_id: 1,
                 evm_name: "Ethereum mainnet (REAL FUNDS)",
-                solana_genesis: oic_service_chain_rpc::network::SOLANA_MAINNET_GENESIS,
-                solana_name: "Solana mainnet-beta (REAL FUNDS)",
+                solana_genesis,
+                solana_name,
+                solana_symbol,
                 bitcoin: BitcoinNetwork::Mainnet,
                 bitcoin_name: "Bitcoin mainnet (REAL FUNDS)",
                 xrpl: XrplNetwork::Mainnet,
@@ -104,7 +117,9 @@ pub struct LiveConfig {
 impl LiveConfig {
     /// Endpoints from the environment, defaulting to public RPCs. Testnet
     /// reads `OIC_SEPOLIA_RPC_URL`, `OIC_SOLANA_DEVNET_RPC_URL`,
-    /// `OIC_BITCOIN_SIGNET_ESPLORA_URL` and `OIC_XRPL_TESTNET_RPC_URL`;
+    /// `OIC_BITCOIN_SIGNET_ESPLORA_URL` and `OIC_XRPL_TESTNET_RPC_URL`, and
+    /// `OIC_SINGULARITY_RPC_URL` instead of the devnet one when
+    /// `OIC_SINGULARITY_GENESIS` is set;
     /// mainnet reads `OIC_ETHEREUM_RPC_URL`, `OIC_SOLANA_MAINNET_RPC_URL`,
     /// `OIC_BITCOIN_ESPLORA_URL` and `OIC_XRPL_RPC_URL`.
     pub fn from_env(kind: NetworkKind, mainnet_enabled: bool) -> Self {
@@ -119,7 +134,11 @@ impl LiveConfig {
         } else {
             (
                 var("OIC_SEPOLIA_RPC_URL", DEFAULT_SEPOLIA_RPC),
-                var("OIC_SOLANA_DEVNET_RPC_URL", DEFAULT_SOLANA_DEVNET_RPC),
+                // A malformed genesis is refused by `Expected::for_kind` before any connection.
+                match crate::testnet::singularity_genesis() {
+                    Ok(None) => var("OIC_SOLANA_DEVNET_RPC_URL", DEFAULT_SOLANA_DEVNET_RPC),
+                    _ => var("OIC_SINGULARITY_RPC_URL", DEFAULT_SINGULARITY_RPC),
+                },
                 var("OIC_BITCOIN_SIGNET_ESPLORA_URL", BitcoinNetwork::Signet.public_url()),
                 var("OIC_XRPL_TESTNET_RPC_URL", XrplNetwork::Testnet.public_url()),
             )
@@ -468,6 +487,17 @@ impl Paced {
         Ok(cap.is_none())
     }
 
+    /// Scan again from `from` to the last committed height.
+    fn rescan(&self, reconciler: &Reconciler, from: u64) -> OicResult<()> {
+        let scanned = self.scanned.lock().map_err(|_| OicError::internal("paced scan lock"))?;
+        let tip = scanned.ok_or_else(|| OicError::internal("rescan before any scan"))?;
+        self.refresh_above(Some(tip), Some(tip))?;
+        match reconciler.backfill(self, from, tip)?.state {
+            oic_domain_types::BackfillState::Failed { reason } => Err(OicError::stale_evidence(format!("rescan from slot {from} for a late transfer: {reason}"))),
+            _ => Ok(()),
+        }
+    }
+
     /// Read the inner head and finality and hold them; with `cap`, hold the
     /// block at `cap` as the head when the chain is further ahead, so one
     /// sync scans a bounded range.
@@ -553,6 +583,11 @@ impl BlockSource for Paced {
 /// commitment and the head is the finalized slot, so no cached block can be
 /// orphaned later. Deposits show up about 13 s after they confirm.
 ///
+/// The signature list is not trusted to be complete up to the finalized
+/// slot: Singularity ignores `minContextSlot` and can list a transfer after
+/// its slot was already scanned. Every refresh lists [`RELIST_SLOTS`] again,
+/// and [`SolanaWatchedBlocks::repair`] rescans from a slot that appears late.
+///
 /// It watches the wallet and its associated token account (ATA) for each
 /// registered mint, the account transfers spend from. Token effects and
 /// token balances cover exactly those ATAs, so tokens moved to another
@@ -574,7 +609,6 @@ pub struct SolanaWatchedBlocks {
     /// The bootstrap ATAs alone. With [`WatchState::added`], the only
     /// token accounts whose changes count.
     token_accounts: BTreeSet<Pubkey>,
-    anchor: (u64, Bytes),
     /// Where ATAs added later are saved, and the slot the reconciler had
     /// scanned when this process started ([`SolanaWatchedBlocks::with_enrolled`]).
     enrolled: Option<(std::path::PathBuf, u64)>,
@@ -587,18 +621,24 @@ pub const SOLANA_WATCH_FILE: &str = "solana-watch.json";
 
 #[derive(Default)]
 struct WatchState {
+    /// Slot and hash the scan starts after; only a re-anchor moves it.
+    anchor: (u64, Bytes),
     /// ATAs of tokens enrolled after bootstrap, each with the slot after
     /// which its changes count.
     added: BTreeMap<Pubkey, u64>,
-    newest: BTreeMap<Pubkey, String>,
-    slots: BTreeSet<u64>,
+    /// Relevant slots, each with the signatures listed for it.
+    slots: BTreeMap<u64, BTreeSet<String>>,
+    /// Block hashes the reconciler already recorded for relevant slots; they
+    /// are not read from the endpoint again.
+    known: BTreeMap<u64, Bytes>,
+    /// Late slots a signed correction already booked.
+    ignored: BTreeSet<u64>,
     blocks: BTreeMap<u64, IndexedBlock>,
     head: Option<oic_domain_types::StateReference>,
-    /// Highest finalized slot whose signatures a successful refresh listed:
-    /// the slot was read before the refresh, so every watched signature at
-    /// or below it is in `slots`. Blocks above it are refused.
+    /// Highest finalized slot whose signatures a successful refresh listed.
+    /// Blocks above it are refused.
     covered: u64,
-    /// Whether the endpoint's block at the anchor slot has the stored hash.
+    /// Whether the endpoint agreed with a stored block hash.
     anchor_checked: bool,
     /// The last successful [`SolanaWatchedBlocks::refresh_to_finalized`],
     /// reused for [`REFRESH_REUSE`] so one sync does not repeat it.
@@ -609,12 +649,18 @@ struct WatchState {
 /// HTTP 429 when every head, finality and balance read lists signatures.
 const REFRESH_REUSE: Duration = Duration::from_secs(5);
 
+/// How far behind the covered slot every refresh lists signatures again.
+/// A transfer listed later than this is found at the next restart, which
+/// lists everything after the anchor; until then the balance check reports it.
+pub const RELIST_SLOTS: u64 = 20_000;
+
 impl SolanaWatchedBlocks {
     /// Watch `wallet` and its associated token accounts for the SPL mints in `assets`.
     pub fn new(client: Arc<SolanaRpcClient>, rpc: Endpoint, wallet: &[u8], assets: &[Asset], anchor: (u64, Bytes)) -> OicResult<Self> {
         let watched = solana_watch_list(wallet, assets)?;
         let token_accounts = watched[1..].iter().copied().collect();
-        Ok(SolanaWatchedBlocks { client, rpc, watched, token_accounts, anchor, enrolled: None, state: Mutex::new(WatchState::default()) })
+        let state = Mutex::new(WatchState { anchor, ..Default::default() });
+        Ok(SolanaWatchedBlocks { client, rpc, watched, token_accounts, enrolled: None, state })
     }
 
     /// How to let tokens enrolled after bootstrap join the watch set: name
@@ -655,7 +701,7 @@ impl SolanaWatchedBlocks {
             wallets.push(to_pubkey(e.address.address.as_slice(), "enrolled address")?);
         }
         let mut s = self.lock()?;
-        let since = s.covered.max(*scanned).max(self.anchor.0);
+        let since = s.covered.max(*scanned).max(s.anchor.0);
         let mut added = s.added.clone();
         let atas = solana_watch_list(&self.watched[0], &mine)?.into_iter().skip(1);
         // A system account never carries token balances, so a wallet
@@ -677,28 +723,24 @@ impl SolanaWatchedBlocks {
         self.state.lock().map_err(|_| OicError::internal("solana watch lock"))
     }
 
-    /// List new signatures of every watched account and record their slots.
+    /// List the recent signatures of every watched account and record their
+    /// slots.
     ///
-    /// Every read carries `minContextSlot: min_slot`, so a node behind the
-    /// slot being marked covered refuses instead of answering from an older
-    /// view. Nothing is stored until every read succeeded, so a failed
-    /// refresh leaves the last good index untouched.
+    /// Every read carries `minContextSlot: min_slot`, which a node that
+    /// honors it uses to refuse an older view. Nothing is stored until every
+    /// read succeeded, so a failed refresh leaves the last good index
+    /// untouched.
     fn refresh_slots(&self, s: &mut WatchState, min_slot: u64) -> OicResult<()> {
-        let base = s.covered.max(self.anchor.0);
-        let mut slots = Vec::new();
-        let mut newest_by_account = Vec::new();
+        let recent = s.covered.saturating_sub(RELIST_SLOTS);
+        let mut slots: Vec<(u64, String)> = Vec::new();
         // An added ATA lists only slots after the one it joined at.
-        let accounts: Vec<(Pubkey, u64)> = self.watched.iter().map(|a| (*a, base)).chain(s.added.iter().map(|(a, since)| (*a, base.max(*since)))).collect();
-        for (account, floor) in &accounts {
-            let floor = *floor;
+        let anchor = s.anchor.0;
+        let accounts: Vec<(Pubkey, u64)> = self.watched.iter().map(|a| (*a, anchor)).chain(s.added.iter().map(|(a, since)| (*a, anchor.max(*since)))).collect();
+        for (account, joined) in &accounts {
+            let floor = recent.max(*joined);
             let mut before: Option<String> = None;
-            let until = s.newest.get(account).cloned();
-            let mut newest = None;
             loop {
                 let mut opts = json!({ "commitment": "finalized", "limit": 1000, "minContextSlot": min_slot });
-                if let Some(u) = &until {
-                    opts["until"] = json!(u);
-                }
                 if let Some(b) = &before {
                     opts["before"] = json!(b);
                 }
@@ -707,9 +749,8 @@ impl SolanaWatchedBlocks {
                 for entry in page {
                     let slot = entry["slot"].as_u64().ok_or_else(|| OicError::stale_evidence("signature without slot"))?;
                     let sig = entry["signature"].as_str().ok_or_else(|| OicError::stale_evidence("signature entry without signature"))?;
-                    newest.get_or_insert_with(|| sig.to_string());
                     if slot > floor {
-                        slots.push(slot);
+                        slots.push((slot, sig.to_string()));
                     }
                 }
                 let reached_floor = page.last().and_then(|e| e["slot"].as_u64()).is_some_and(|slot| slot <= floor);
@@ -718,13 +759,79 @@ impl SolanaWatchedBlocks {
                 }
                 before = page.last().and_then(|e| e["signature"].as_str()).map(str::to_string);
             }
-            if let Some(n) = newest {
-                newest_by_account.push((*account, n));
+        }
+        for (slot, sig) in slots {
+            if !s.ignored.contains(&slot) {
+                s.slots.entry(slot).or_default().insert(sig);
             }
         }
-        s.slots.extend(slots);
-        s.newest.extend(newest_by_account);
         Ok(())
+    }
+
+    /// Take over what the reconciler already recorded, then return the
+    /// earliest relevant slot it scanned as empty: a transfer the endpoint
+    /// listed after its slot was passed.
+    ///
+    /// A recorded block hash that differs from the one before it is a block
+    /// that was read; an empty slot repeats it. A slot at or below a signed
+    /// correction is left alone, because the correction may already have
+    /// booked that transfer and counting it again would double the money.
+    fn resume(&self, export: &oic_service_reconciler::OperationsExport) -> OicResult<Option<u64>> {
+        let profile = self.client.profile().chain_profile_id;
+        let Some(recorded) = export.scanned_blocks.get(&profile) else { return Ok(None) };
+        let Some(&tip) = recorded.keys().next_back() else { return Ok(None) };
+        let booked = export
+            .journal
+            .iter()
+            .map(|e| &e.body)
+            .filter(|b| matches!(b.kind, oic_domain_types::JournalEntryKind::ExternalAdjustment { .. }))
+            .filter(|b| export.enrollments.values().any(|e| e.address.chain_profile_id == profile && e.address.chain_wallet_id.as_ref() == Some(&b.chain_wallet_id)))
+            .map(|b| b.posted_at_state.height)
+            .max();
+        let mut s = self.lock()?;
+        let anchor = s.anchor.0;
+        s.known = recorded
+            .iter()
+            .filter(|(h, hash)| **h > anchor && recorded.get(&(**h - 1)).is_some_and(|before| before != *hash))
+            .map(|(h, hash)| (*h, hash.clone()))
+            .collect();
+        // Already counted, so kept even when the endpoint stops listing them.
+        let counted: Vec<u64> = s.known.keys().copied().collect();
+        for slot in counted {
+            s.slots.entry(slot).or_default();
+        }
+        self.refresh_to_finalized(&mut s)?;
+        loop {
+            let late = s.slots.range(anchor + 1..).map(|(h, _)| *h).take_while(|h| *h <= tip).find(|h| !s.known.contains_key(h));
+            match late {
+                Some(slot) if booked.is_some_and(|b| slot <= b) => {
+                    eprintln!("oic-local-stack: slot {slot} was listed after a signed correction covering it; not counted again. Compare the wallet's chain and journal balances");
+                    s.slots.remove(&slot);
+                    s.ignored.insert(slot);
+                }
+                late => {
+                    // `head` keeps its last value when the endpoint fails, so
+                    // fail here instead of reporting a wallet that stopped
+                    // counting as caught up.
+                    self.check_anchor(&mut s)?;
+                    let next = s.covered + 1;
+                    self.carried(&mut s, next)?;
+                    return Ok(late);
+                }
+            }
+        }
+    }
+
+    /// Rescan from a transfer listed late, so it is counted exactly once
+    /// (a movement is identified by its transaction, so what the rescan reads
+    /// again is not posted again). Call it before [`Paced::scan`].
+    ///
+    /// Verify: `cargo test -p oic-service-local-stack --lib listed_late`
+    pub fn repair(&self, paced: &Paced, reconciler: &Reconciler, export: &oic_service_reconciler::OperationsExport) -> OicResult<()> {
+        match self.resume(export)? {
+            Some(from) => paced.rescan(reconciler, from),
+            None => Ok(()),
+        }
     }
 
     /// Read the finalized slot, then list signatures up to it, and record it
@@ -745,23 +852,40 @@ impl SolanaWatchedBlocks {
         Ok(f)
     }
 
-    /// Refuse to scan from an anchor the endpoint does not agree with.
+    /// Refuse to scan an endpoint that agrees with neither the anchor nor
+    /// the newest block this installation read. Either one proves the same
+    /// history; an endpoint that serves old slots wrongly after a restart is
+    /// still recognised by the newer one. Retried at every sync.
     fn check_anchor(&self, s: &mut WatchState) -> OicResult<()> {
         if s.anchor_checked {
             return Ok(());
         }
-        if BlockSource::block_hash(self.client.as_ref(), self.anchor.0)? != self.anchor.1 {
-            return Err(OicError::scope("the Solana endpoint's block at the scan anchor slot has a different hash; this installation was anchored on another cluster"));
+        let points = std::iter::once(s.anchor.clone()).chain(s.known.iter().next_back().map(|(h, hash)| (*h, hash.clone())));
+        let mut refused = Vec::new();
+        for (slot, hash) in points {
+            match BlockSource::block_hash(self.client.as_ref(), slot) {
+                Ok(served) if served == hash => {
+                    s.anchor_checked = true;
+                    return Ok(());
+                }
+                Ok(_) => refused.push(format!("slot {slot} has another block hash")),
+                Err(e) => refused.push(format!("slot {slot}: {}", e.detail)),
+            }
         }
-        s.anchor_checked = true;
-        Ok(())
+        Err(OicError::scope(format!(
+            "deposits are not being counted: the RPC endpoint does not agree with this wallet's records ({}). It serves wrong or missing history, or another cluster. Nothing was changed; counting resumes when the endpoint answers correctly",
+            refused.join("; ")
+        )))
     }
 
     /// Hash of the last relevant block strictly below `height`, or the anchor's.
     fn carried(&self, s: &mut WatchState, height: u64) -> OicResult<Bytes> {
-        match s.slots.range(self.anchor.0 + 1..height).next_back().copied() {
-            Some(slot) => Ok(self.fetch(s, slot)?.state.hash),
-            None => Ok(self.anchor.1.clone()),
+        match s.slots.range(s.anchor.0 + 1..height).next_back().map(|(h, _)| *h) {
+            Some(slot) => match s.known.get(&slot) {
+                Some(hash) => Ok(hash.clone()),
+                None => Ok(self.fetch(s, slot)?.state.hash),
+            },
+            None => Ok(s.anchor.1.clone()),
         }
     }
 
@@ -789,10 +913,17 @@ impl SolanaWatchedBlocks {
         }
         let mut accounts = self.token_accounts.clone();
         accounts.extend(s.added.iter().filter(|(_, since)| **since < slot).map(|(a, _)| *a));
-        let block = self.client.block_scoped(slot, Some(&accounts))?;
+        // The listed signatures must be in the block, so a wrong block served
+        // for the slot is refused instead of recorded as the transfer's.
+        let listed = s.slots.get(&slot).cloned().unwrap_or_default();
+        let block = self.client.block_listing(slot, Some(&accounts), &listed)?;
         s.blocks.insert(slot, block.clone());
         Ok(block)
     }
+}
+
+fn at_anchor(s: &WatchState) -> oic_domain_types::StateReference {
+    oic_domain_types::StateReference { height: s.anchor.0, hash: s.anchor.1.clone(), commitment: "finalized".into() }
 }
 
 impl BlockSource for SolanaWatchedBlocks {
@@ -817,8 +948,8 @@ impl BlockSource for SolanaWatchedBlocks {
         let unavailable = || oic_domain_types::StateReference { height: 0, hash: Bytes::default(), commitment: "finalized".into() };
         let Ok(mut s) = self.lock() else { return unavailable() };
         let Ok(tip) = self.refresh_to_finalized(&mut s) else { return s.head.clone().unwrap_or_else(unavailable) };
-        if tip.height <= self.anchor.0 {
-            return oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
+        if tip.height <= s.anchor.0 {
+            return at_anchor(&s);
         }
         let Ok(hash) = self.carried(&mut s, tip.height + 1) else { return s.head.clone().unwrap_or_else(unavailable) };
         let head = oic_domain_types::StateReference { height: tip.height, hash, commitment: tip.commitment };
@@ -831,31 +962,36 @@ impl BlockSource for SolanaWatchedBlocks {
     /// the signature index first; if that fails it reports the last covered
     /// slot, never a slot the index has not listed.
     fn finalized(&self) -> oic_domain_types::StateReference {
-        let anchor = || oic_domain_types::StateReference { height: self.anchor.0, hash: self.anchor.1.clone(), commitment: "finalized".into() };
-        let Ok(mut s) = self.lock() else { return anchor() };
+        let Ok(mut s) = self.lock() else { return oic_domain_types::StateReference { height: 0, hash: Bytes::default(), commitment: "finalized".into() } };
         let height = match self.refresh_to_finalized(&mut s) {
             Ok(f) => f.height,
             Err(_) => s.covered,
         };
-        if height <= self.anchor.0 {
-            return anchor();
+        if height <= s.anchor.0 {
+            return at_anchor(&s);
         }
         match self.carried(&mut s, height + 1) {
             Ok(hash) => oic_domain_types::StateReference { height, hash, commitment: "finalized".into() },
-            Err(_) => anchor(),
+            Err(_) => at_anchor(&s),
         }
     }
     fn block(&self, height: u64) -> OicResult<IndexedBlock> {
         let mut s = self.lock()?;
-        if height < self.anchor.0 {
+        if height < s.anchor.0 {
             return Err(OicError::stale_evidence("slot is below the scan anchor"));
         }
         self.check_anchor(&mut s)?;
-        if height > s.covered.max(self.anchor.0) {
+        if height > s.covered.max(s.anchor.0) {
             return Err(OicError::stale_evidence("slot is past the indexed finalized history; retry at the next sync"));
         }
-        let parent = if height == self.anchor.0 { self.anchor.1.clone() } else { self.carried(&mut s, height)? };
-        if s.slots.contains(&height) {
+        let parent = if height == s.anchor.0 { s.anchor.1.clone() } else { self.carried(&mut s, height)? };
+        if s.slots.contains_key(&height) {
+            // A block already recorded posted its movements, so only its
+            // hash is needed again.
+            if let (None, Some(hash)) = (s.blocks.get(&height), s.known.get(&height)) {
+                let state = oic_domain_types::StateReference { height, hash: hash.clone(), commitment: "finalized".into() };
+                return Ok(IndexedBlock { state, parent_hash: parent, effects: Vec::new(), approvals: Vec::new() });
+            }
             let mut block = self.fetch(&mut s, height)?;
             block.parent_hash = parent;
             return Ok(block);
@@ -908,6 +1044,79 @@ impl BlockSource for SolanaWatchedBlocks {
     }
 }
 
+/// Re-anchors the live Solana scan (see `oic_service_api::ScanMover`).
+pub struct SolanaMover {
+    /// The watch index, restarted at the new anchor.
+    pub watched: Arc<SolanaWatchedBlocks>,
+    /// The scan over `watched`, held still while the anchor moves.
+    pub paced: Arc<Paced>,
+}
+
+impl SolanaMover {
+    fn read(&self, method: &str, params: serde_json::Value) -> OicResult<serde_json::Value> {
+        self.watched.rpc.call_value(method, params)
+    }
+}
+
+impl ScanMover for SolanaMover {
+    fn genesis(&self) -> OicResult<Bytes> {
+        let served = self.read("getGenesisHash", json!([]))?;
+        let expected = self.watched.client.genesis_hash();
+        if from_base58(served.as_str().unwrap_or_default())? != expected {
+            return Err(OicError::scope("the Solana endpoint serves another genesis hash"));
+        }
+        Ok(Bytes(expected.to_vec()))
+    }
+
+    /// From `getSlot`, not `getLatestBlockhash`: Singularity reports the
+    /// latter at the next, not yet produced slot, and a transfer landing in
+    /// the anchor slot would never be counted.
+    fn recent(&self) -> OicResult<oic_domain_types::StateReference> {
+        let slot = self.read("getSlot", json!([{ "commitment": "finalized" }]))?;
+        let height = slot.as_u64().ok_or_else(|| OicError::stale_evidence("getSlot did not return a slot"))?;
+        let hash = BlockSource::block_hash(self.watched.client.as_ref(), height)?;
+        Ok(oic_domain_types::StateReference { height, hash, commitment: "finalized".into() })
+    }
+
+    /// An endpoint may invent a hash for a block it no longer holds, so
+    /// agreeing on the hash is not enough: it must also still be a valid
+    /// recent blockhash, which lasts about 150 blocks.
+    // shortcut: all signatures must arrive within that window, so a quorum
+    // signing on separate devices needs a longer-lived proof of the block.
+    fn verify(&self, at: &oic_domain_types::StateReference) -> OicResult<()> {
+        if self.recent()?.height < at.height {
+            return Err(OicError::stale_evidence("the new anchor is not finalized"));
+        }
+        if BlockSource::block_hash(self.watched.client.as_ref(), at.height)? != at.hash {
+            return Err(OicError::stale_evidence("the endpoint serves another hash for the new anchor"));
+        }
+        let hash: [u8; 32] = at.hash.as_slice().try_into().map_err(|_| OicError::invalid_request("blockhash length"))?;
+        let valid = self.read("isBlockhashValid", json!([to_base58(&hash), { "commitment": "finalized" }]))?;
+        if valid["value"].as_bool() != Some(true) {
+            return Err(OicError::stale_evidence("the new anchor's hash is not a valid recent blockhash (too old, or a placeholder)"));
+        }
+        Ok(())
+    }
+
+    fn balance(&self, at: &oic_domain_types::StateReference, address: &Bytes, asset: &AssetKind) -> OicResult<Amount> {
+        BlockSource::balance(self.watched.as_ref(), at, address, asset)
+    }
+
+    fn restart_at(&self, at: &oic_domain_types::StateReference, commit: &mut dyn FnMut() -> OicResult<()>) -> OicResult<()> {
+        let mut scanned = self.paced.scanned.lock().map_err(|_| OicError::internal("paced scan lock"))?;
+        // Only the scan lock is held across `commit`: a reconciliation holds
+        // the reconciler's store while it takes the two locks below.
+        commit()?;
+        let mut view = self.paced.view.lock().map_err(|_| OicError::internal("paced view lock"))?;
+        let mut s = self.watched.lock()?;
+        let added = std::mem::take(&mut s.added);
+        *s = WatchState { anchor: (at.height, at.hash.clone()), added, covered: at.height, anchor_checked: true, ..Default::default() };
+        *scanned = Some(at.height);
+        *view = None;
+        Ok(())
+    }
+}
+
 /// The accounts to watch for a Solana wallet: the wallet itself and its
 /// associated token account for each SPL asset.
 pub fn solana_watch_list(wallet: &[u8], assets: &[Asset]) -> OicResult<Vec<Pubkey>> {
@@ -933,7 +1142,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
 
     /// Serve canned JSON-RPC results by method on 127.0.0.1 until the test ends.
-    fn mock_rpc(answer: fn(&str, &serde_json::Value) -> serde_json::Value) -> String {
+    fn mock_rpc(answer: impl Fn(&str, &serde_json::Value) -> serde_json::Value + Send + 'static) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
@@ -954,8 +1163,12 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let result = answer(request["method"].as_str().unwrap(), &request["params"]);
-                let reply = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }).to_string();
+                let reply = match request["method"].as_str().unwrap() {
+                    // A Solana cluster has no EVM methods.
+                    "eth_chainId" => json!({ "jsonrpc": "2.0", "id": request["id"], "error": { "code": -32601, "message": "Method not found" } }),
+                    method => json!({ "jsonrpc": "2.0", "id": request["id"], "result": answer(method, &request["params"]) }),
+                }
+                .to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
             }
         });
@@ -1140,7 +1353,7 @@ mod tests {
         let head = source.head();
         assert!(head.hash.0.is_empty(), "unavailable, not the anchor: {head:?}");
         let s = source.lock().unwrap();
-        assert!(s.slots.is_empty() && s.newest.is_empty(), "nothing from the failed refresh was kept");
+        assert!(s.slots.is_empty(), "nothing from the failed refresh was kept");
     }
 
     /// A block source whose head drops after its first read, as a lagging
@@ -1340,7 +1553,11 @@ mod tests {
                 }
                 "getSignaturesForAddress" => json!([]),
                 "getBlock" if params[0] == json!(100) => json!({ "blockhash": to_base58(&[1; 32]) }),
-                "getBlock" => block_json(&ata),
+                "getBlock" => {
+                    let mut block = block_json(&ata);
+                    block["transactions"][0]["transaction"]["signatures"][0] = json!(if params[0] == json!(120) { "late" } else { "early" });
+                    block
+                }
                 other => panic!("unexpected RPC call {other}"),
             }
         });
@@ -1455,5 +1672,301 @@ mod tests {
         let closed: BTreeSet<Pubkey> = [CLOSED].into();
         let effects = client.block_scoped(105, Some(&closed)).unwrap().effects;
         assert_eq!(effects.iter().filter(|e| matches!(e.asset, AssetKind::SplToken { .. })).map(|e| (e.direction, e.amount)).collect::<Vec<_>>(), [(MovementDirection::Outbound, Amount(25))]);
+    }
+
+    /// A chain the test drives: deposits of 1,000 to the wallet exist at
+    /// `deposits`, the endpoint lists only those in `listed`, and serves the
+    /// slots in `wrong` as some other block.
+    #[derive(Default)]
+    struct Chain {
+        tip: u64,
+        deposits: Vec<u64>,
+        listed: Vec<u64>,
+        wrong: Vec<u64>,
+    }
+
+    fn chain_rpc(chain: Arc<Mutex<Chain>>) -> String {
+        let hash = |slot: u64| to_base58(&[slot as u8; 32]);
+        mock_rpc(move |method, params| {
+            let c = chain.lock().unwrap();
+            match method {
+                "getSlot" => json!(c.tip),
+                "getBalance" => json!({ "context": { "slot": c.tip }, "value": 1000 * c.deposits.iter().filter(|d| **d <= c.tip).count() }),
+                "getGenesisHash" => json!("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
+                // A placeholder hash ([255; 32]) is never valid.
+                "isBlockhashValid" => {
+                    let slot = u64::from(from_base58(params[0].as_str().unwrap()).unwrap()[0]);
+                    json!({ "context": { "slot": c.tip }, "value": slot != 255 && slot + 151 >= c.tip })
+                }
+                "getBlockHeight" => json!(1000),
+                "getLatestBlockhash" => json!({ "context": { "slot": c.tip }, "value": { "blockhash": hash(c.tip), "lastValidBlockHeight": 1150 } }),
+                "getSignaturesForAddress" if params[0] == json!(to_base58(&WALLET)) => {
+                    let mut listed = c.listed.clone();
+                    listed.sort_unstable_by(|a, b| b.cmp(a));
+                    json!(listed.iter().map(|s| json!({ "slot": s, "signature": format!("deposit-{s}") })).collect::<Vec<_>>())
+                }
+                "getSignaturesForAddress" => json!([]),
+                "getBlock" => {
+                    let slot = params[0].as_u64().unwrap();
+                    if c.wrong.contains(&slot) {
+                        return json!({ "blockhash": to_base58(&[255; 32]), "previousBlockhash": hash(0), "transactions": [] });
+                    }
+                    let transactions: Vec<_> = c.deposits.contains(&slot).then(|| json!({
+                        "transaction": { "signatures": [format!("deposit-{slot}")], "message": { "accountKeys": [to_base58(&OTHER), to_base58(&WALLET)] } },
+                        "meta": { "fee": 5000, "preBalances": [1_000_000, 0], "postBalances": [994_000, 1000], "preTokenBalances": [], "postTokenBalances": [] },
+                    })).into_iter().collect();
+                    json!({ "blockhash": hash(slot), "previousBlockhash": hash(slot - 1), "transactions": transactions })
+                }
+                other => panic!("unexpected RPC call {other}"),
+            }
+        })
+    }
+
+    /// A running wallet over [`chain_rpc`]: its reconciler, and the watched
+    /// source, which [`Wallet::restart`] rebuilds as a new process would.
+    struct Wallet {
+        chain: Arc<Mutex<Chain>>,
+        url: String,
+        reconciler: Reconciler,
+        source: Arc<SolanaWatchedBlocks>,
+        paced: Arc<Paced>,
+    }
+
+    const ANCHOR: u64 = 100;
+
+    impl Wallet {
+        fn new() -> Self {
+            let chain = Arc::new(Mutex::new(Chain { tip: ANCHOR, ..Chain::default() }));
+            let url = chain_rpc(chain.clone());
+            let reconciler = Reconciler::open(
+                Arc::new(oic_service_reconciler::OperationsStore::memory()),
+                crate::provision::inst(),
+                crate::provision::environment(),
+                KeyId::unchecked("events"),
+                ed25519_dalek::SigningKey::from_bytes(&[3; 32]),
+            )
+            .unwrap();
+            let anchor_source = source(url.clone(), &[], ANCHOR);
+            anchor_source.lock().unwrap().anchor.1 = Bytes(vec![ANCHOR as u8; 32]);
+            let anchor_source = Arc::new(anchor_source);
+            let network = anchor_source.client.profile().network_id;
+            let native = Asset { asset_id: AssetId::unchecked("sing"), network_id: network.clone(), asset: AssetKind::Native, decimals: 9, symbol: "SING".into(), behavior: AssetBehaviorProfile::Standard };
+            let id = DepositAddressId::unchecked("operating");
+            let address = DepositAddress {
+                deposit_address_id: id.clone(),
+                institution_id: crate::provision::inst(),
+                environment_id: crate::provision::environment(),
+                vault_id: VaultId::unchecked("operating"),
+                chain_wallet_id: Some(ChainWalletId::unchecked("wallet")),
+                chain_profile_id: anchor_source.client.profile().chain_profile_id,
+                network_id: network,
+                address: Bytes(WALLET.to_vec()),
+                address_display: to_base58(&WALLET),
+                custody: AddressCustody::Controlled,
+                supported_assets: vec![native.asset_id.clone()],
+                routing_reference: None,
+                state: DepositAddressState::Inactive,
+                created_at: UnixSeconds(0),
+                retired_at: None,
+            };
+            reconciler.enroll(address, &[native], Amount::ZERO).unwrap();
+            let step = || Some(ActivationStep { commitment: Hash32([1; 32]), actor: "test".into(), committed_at: UnixSeconds(0) });
+            reconciler
+                .activate(AddressActivation { deposit_address_id: id, public_key_agreement: step(), asset_network_configuration: step(), recovery_metadata: step(), monitoring_registration: step() })
+                .unwrap();
+            reconciler.start_at(anchor_source.as_ref(), ANCHOR).unwrap();
+            let paced = Arc::new(Paced::new(anchor_source.clone()).with_step(5_000).resume_from(ANCHOR));
+            Wallet { chain, url, reconciler, source: anchor_source, paced }
+        }
+
+        fn restart(&mut self) {
+            // As `Stack::open` does: the reconciler's anchor, when it has one.
+            let anchor = self.reconciler.export().unwrap().anchors.values().next().cloned().unwrap_or((ANCHOR, Bytes(vec![ANCHOR as u8; 32])));
+            let next = source(self.url.clone(), &[], anchor.0);
+            next.lock().unwrap().anchor = anchor;
+            self.source = Arc::new(next);
+            let scanned = self.reconciler.export().unwrap().scanned_blocks.values().next().and_then(|b| b.keys().next_back().copied());
+            self.paced = Arc::new(Paced::new(self.source.clone()).with_step(5_000).resume_from(scanned.unwrap()));
+        }
+
+        /// One sync as `sync_live` runs it, after the chain reaches `tip`.
+        fn sync(&self, tip: u64) -> OicResult<()> {
+            self.chain.lock().unwrap().tip = tip;
+            self.source.lock().unwrap().refreshed = None;
+            let export = self.reconciler.export()?;
+            self.source.repair(&self.paced, &self.reconciler, &export)?;
+            self.paced.scan(&self.reconciler).map(|_| ())
+        }
+
+        /// The settled balance and the number of journal entries behind it.
+        fn booked(&self) -> (u128, usize) {
+            let asset = AssetId::unchecked("sing");
+            let settled = self.reconciler.holdings(&ChainWalletId::unchecked("wallet"), &asset, Amount::ZERO).unwrap().settled.0;
+            (settled, self.reconciler.export().unwrap().journal.len())
+        }
+
+        fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
+            self.chain.lock().unwrap()
+        }
+    }
+
+    /// The lost deposit: two transfers, the earlier one listed only after its
+    /// slot was scanned. It is counted once, whether the list catches up
+    /// while running or only after a restart, and also when no later transfer
+    /// follows it.
+    #[test]
+    fn a_transfer_listed_late_is_counted_exactly_once() {
+        for restart in [false, true] {
+            let mut w = Wallet::new();
+            w.chain().deposits = vec![105, 112, 125];
+            w.sync(110).unwrap();
+            w.chain().listed = vec![112];
+            w.sync(130).unwrap();
+            assert_eq!(w.booked(), (1000, 1), "the earlier transfer is not listed yet");
+            w.chain().listed = vec![112, 105];
+            if restart {
+                w.restart();
+            }
+            w.sync(131).unwrap();
+            assert_eq!(w.booked(), (2000, 2), "restart={restart}");
+            w.chain().listed = vec![112, 105, 125];
+            w.sync(132).unwrap();
+            assert_eq!(w.booked(), (3000, 3), "the last relevant slot, restart={restart}");
+            for tip in [133, 140] {
+                w.sync(tip).unwrap();
+                w.restart();
+                w.sync(tip).unwrap();
+            }
+            assert_eq!(w.booked(), (3000, 3), "never twice, restart={restart}");
+        }
+    }
+
+    /// A signed correction after the transfer may already have booked it, so
+    /// listing it late must not book it again.
+    #[test]
+    fn a_transfer_listed_late_after_a_correction_is_not_counted_again() {
+        let w = Wallet::new();
+        w.chain().deposits = vec![105, 112];
+        w.chain().listed = vec![112];
+        w.sync(130).unwrap();
+        let mut export = w.reconciler.export().unwrap();
+        let mut correction = export.journal[0].clone();
+        correction.body.kind = oic_domain_types::JournalEntryKind::ExternalAdjustment { case_id: CaseId::unchecked("difference"), authorized_by: vec![], reason: "missed transfer".into() };
+        correction.body.posted_at_state.height = 130;
+        export.journal.push(correction);
+        w.chain().listed = vec![112, 105];
+        w.source.lock().unwrap().refreshed = None;
+        w.source.repair(&w.paced, &w.reconciler, &export).unwrap();
+        w.paced.scan(&w.reconciler).unwrap();
+        assert_eq!(w.booked(), (1000, 1));
+    }
+
+    /// After a restart the endpoint may serve old slots as other blocks.
+    /// Recorded blocks are not read again, one matching block proves the
+    /// endpoint, and when none matches the scan stops with a clear error,
+    /// changes nothing and resumes by itself.
+    #[test]
+    fn a_restart_survives_wrong_old_blocks_and_stops_visibly_when_nothing_matches() {
+        let mut w = Wallet::new();
+        w.chain().deposits = vec![105, 112, 135];
+        w.chain().listed = vec![105, 112];
+        w.sync(130).unwrap();
+        w.restart();
+        w.chain().wrong = vec![ANCHOR, 105];
+        w.chain().listed = vec![105, 112, 135];
+        w.sync(140).unwrap();
+        assert_eq!(w.booked(), (3000, 3), "the newest recorded block proves the endpoint");
+
+        w.restart();
+        w.chain().wrong = vec![ANCHOR, 135];
+        let err = w.sync(150).unwrap_err();
+        assert!(err.detail.contains("deposits are not being counted"), "{}", err.detail);
+        assert_eq!(w.booked(), (3000, 3), "nothing reversed");
+        w.chain().wrong.clear();
+        w.sync(150).unwrap();
+
+        // A wrong block for a new transfer is refused, not recorded as empty.
+        w.chain().deposits.push(155);
+        w.chain().listed.push(155);
+        w.chain().wrong = vec![155];
+        assert!(w.sync(160).is_err());
+        assert_eq!(w.booked(), (3000, 3));
+        w.chain().wrong.clear();
+        w.sync(160).unwrap();
+        assert_eq!(w.booked(), (4000, 4));
+    }
+
+    /// Singularity keeps real hashes for its last 151 blocks only: an older
+    /// block comes back with an invented hash and no transactions. Nothing is
+    /// counted, reversed or re-anchored; if the endpoint serves the real
+    /// blocks, a transfer listed late is counted exactly once.
+    #[test]
+    fn invented_old_blocks_are_refused_until_the_endpoint_serves_the_real_ones() {
+        let mut w = Wallet::new();
+        w.chain().deposits = vec![105, 112];
+        w.chain().listed = vec![105];
+        w.sync(130).unwrap();
+        assert_eq!(w.booked(), (1000, 1));
+        let scanned = w.reconciler.export().unwrap().scanned_blocks;
+
+        w.chain().listed = vec![105, 112];
+        w.chain().wrong = (0..=150).collect();
+        w.restart();
+        for tip in [200, 210] {
+            let err = w.sync(tip).unwrap_err();
+            assert_eq!(err.code, ErrorCode::ScopeMismatch, "{}", err.detail);
+            assert!(err.detail.contains("deposits are not being counted"), "{}", err.detail);
+        }
+        assert_eq!(w.booked(), (1000, 1));
+        assert_eq!(w.reconciler.export().unwrap().scanned_blocks, scanned, "no record changed");
+
+        w.chain().wrong.clear();
+        w.sync(220).unwrap();
+        w.sync(230).unwrap();
+        assert_eq!(w.booked(), (2000, 2));
+    }
+
+    /// Old history is gone, so only a re-anchor moves the scan. It refuses a
+    /// placeholder or wrong hash; afterwards nothing at or below the new
+    /// anchor is ever counted, also after a restart.
+    #[test]
+    fn a_re_anchor_needs_a_real_block_and_never_counts_what_it_skipped() {
+        let mut w = Wallet::new();
+        w.chain().deposits = vec![105, 112];
+        w.chain().listed = vec![105];
+        w.sync(110).unwrap();
+        w.chain().wrong = (0..=150).collect();
+        w.chain().listed = vec![105, 112];
+        w.restart();
+        assert!(w.sync(200).is_err(), "stuck: the old blocks are gone");
+
+        let mover = SolanaMover { watched: w.source.clone(), paced: w.paced.clone() };
+        mover.genesis().unwrap();
+        let at = mover.recent().unwrap();
+        assert_eq!(at.height, 200);
+        mover.verify(&at).unwrap();
+        // Both deposits are on chain though only one is listed in a block.
+        assert_eq!(mover.balance(&at, &Bytes(WALLET.to_vec()), &AssetKind::Native).unwrap(), Amount(2000));
+        let reference = |height, byte| oic_domain_types::StateReference { height, hash: Bytes(vec![byte; 32]), commitment: "finalized".into() };
+        for (bad, why) in [
+            (reference(120, 255), "placeholder"),
+            (reference(200, 7), "another hash"),
+            (reference(201, 201), "not finalized"),
+        ] {
+            let err = mover.verify(&bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::StaleEvidence, "{why}: {}", err.detail);
+            assert!(err.detail.contains(why), "{why}: {}", err.detail);
+        }
+
+        let profile = w.source.client.profile().chain_profile_id;
+        let last = w.reconciler.export().unwrap().scanned_blocks[&profile].last_key_value().map(|(h, hash)| (*h, hash.clone())).unwrap();
+        mover.restart_at(&at, &mut || w.reconciler.reanchor(&profile, last.clone(), (at.height, at.hash.clone()), UnixSeconds(1))).unwrap();
+        w.chain().deposits.push(205);
+        w.chain().listed.push(205);
+        w.sync(210).unwrap();
+        assert_eq!(w.booked(), (2000, 2), "105 before, 205 after; 112 was skipped");
+        w.restart();
+        w.sync(220).unwrap();
+        assert_eq!(w.booked(), (2000, 2));
     }
 }

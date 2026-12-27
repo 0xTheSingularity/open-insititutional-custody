@@ -166,7 +166,10 @@ export type CustodyIntent = {
   };
   constraints: {
     max_network_fee_base_units: string;
-    approval_mode: "exact_candidate";
+    /** Bounded: approvers sign the payment (recipient, amount, fee cap), so
+     * it stays payable for {@link BOUNDED_SECONDS} while the wallet rebuilds
+     * the transaction. Exact: they sign one transaction, valid for minutes. */
+    approval_mode: "exact_candidate" | "bounded_direct_transfer";
     maximum_successful_payments: 1;
   };
   purpose: "settlement";
@@ -174,6 +177,25 @@ export type CustodyIntent = {
   proposer_credential_id: string;
   created_at: number;
 };
+/** How long a bounded transfer may be approved and sent, matching
+ * `BOUNDED_INTENT_SECONDS` in `services/api`. */
+export const BOUNDED_SECONDS = 24 * 60 * 60;
+/** When an unsent transfer stops being payable (Unix seconds), or null when the policy sets no limit. */
+export function payableUntil(record: CustodyIntentRecord): number | null {
+  if (record.intent.constraints.approval_mode === "bounded_direct_transfer") return record.intent.created_at + BOUNDED_SECONDS;
+  const age = record.built.package.policy.max_evidence_age_seconds;
+  return age ? record.intent.created_at + age : null;
+}
+
+/** Whether the console sends this transfer by itself once it is approved
+ * (`transfer-worker.ts`): payment-level approvals only, and never after an
+ * error, a fee bump or a cancellation. */
+export function sendsItself(record: CustodyIntentRecord): boolean {
+  return (
+    record.intent.constraints.approval_mode === "bounded_direct_transfer" && !record.last_error && !record.superseded?.length
+  );
+}
+
 /** Approvals the first matching policy rule requires for this transfer's
  * amount, mirroring the kernel's `match_rule` (empty scope lists match
  * everything) and `required_approvals_for` (the largest of the base count
@@ -620,7 +642,7 @@ function intent(value: unknown) {
   const c = object(v.constraints);
   amount(c.max_network_fee_base_units);
   require(
-    c.approval_mode === "exact_candidate" &&
+    (c.approval_mode === "exact_candidate" || c.approval_mode === "bounded_direct_transfer") &&
       c.maximum_successful_payments === 1,
   );
 }

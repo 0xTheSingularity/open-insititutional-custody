@@ -3,13 +3,16 @@
 // How it works: the console links here with #intent=ID. This page fetches
 // the trust roots and the approval package from its own origin, asks the
 // wasm module to recompute the card from the package bytes, and shows only
-// that card. On confirm it unlocks the approver key in wasm memory with the
-// typed passphrase, signs a grant for exactly that card, posts it and frees
-// the key. Nothing is written to storage.
+// that card. The person approves with one tap of an enrolled passkey, YubiKey
+// or Ledger, which signs a grant for exactly that card. Only an installation
+// with no such key enrolled uses the approver key file: it is unlocked in
+// wasm memory with the typed passphrase and freed after signing. Nothing is
+// written to storage. #person=ID, set by the console, narrows the keys shown;
+// it grants nothing.
 //
 // Verify: open http://127.0.0.1:8788/#intent=ID from the console's transfer
 // page; the card matches oic-approve show for the same intent.
-import init, { reviewPackage, ApproverSession } from "/pkg/oic_approval_web.js";
+import init, { reviewPackage, passkeyRequest, passkeyGrant, ApproverSession } from "/pkg/oic_approval_web.js";
 
 const $ = (id) => document.getElementById(id);
 const NETWORKS = {
@@ -18,6 +21,7 @@ const NETWORKS = {
   "evm-11155111": "Sepolia testnet",
   "evm-84532": "Base Sepolia testnet",
   "solana-EtWTRABZ": "Solana devnet",
+  "solana-48e8a6FH": "Singularity (internal testnet)",
   "bitcoin-signet": "Bitcoin signet",
   "xrpl-testnet": "XRPL testnet",
   "evm-1": "Ethereum mainnet",
@@ -28,10 +32,25 @@ let trust = null;
 let pkg = null;
 let intent = "";
 let deadline = 0;
+// A payment-level approval stays open for a day; the service rebuilds the
+// transaction, so this page only has to fetch the package again.
+let bounded = false;
+let openUntil = 0;
+let renewing = false;
+let intentHash = "";
+const DAY_SECONDS = 24 * 60 * 60; // BOUNDED_INTENT_SECONDS in services/api
 let timer = 0;
 // Bumped by every review, so a signature started for one review is
 // abandoned if another intent is loaded before it is posted.
 let reviewSeq = 0;
+let person = "";
+
+const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
+// The custody service writes byte strings with a 0x prefix.
+const unhex = (text) => Uint8Array.from(text.replace(/^0x/, "").match(/../g) ?? [], (pair) => parseInt(pair, 16));
+const setDisabled = (off) => {
+  for (const button of [$("approve"), ...$("key-buttons").children]) button.disabled = off;
+};
 
 function status(text, kind = "") {
   $("status").textContent = text;
@@ -43,7 +62,7 @@ async function bytes(path) {
   const body = new Uint8Array(await r.arrayBuffer());
   if (!r.ok) {
     let msg = new TextDecoder().decode(body);
-    try { msg = JSON.parse(msg).message ?? msg; } catch {}
+    try { const e = JSON.parse(msg); msg = e.detail ?? e.message ?? msg; } catch {}
     throw new Error(`${path.split("?")[0]} answered ${r.status}: ${msg}`);
   }
   return body;
@@ -62,19 +81,51 @@ function row(label, value, mono = false) {
 
 function tick() {
   const left = deadline - now();
-  const approve = $("approve");
+  if (left <= 0 && bounded && now() < openUntil) {
+    if (!renewing && !$("load").disabled) void renew();
+    return;
+  }
   if (left <= 0) {
     $("window").textContent = "Evidence expired";
     $("window").className = "badge bad";
-    approve.disabled = true;
+    setDisabled(true);
     $("approve-reason").textContent =
-      "The chain evidence in this package is too old to approve. Create a new transfer in the console and approve it within its window.";
+      bounded
+        ? "This transfer ran out of time: it could be approved for 24 hours. Create a new one in the console if you still need it."
+        : "The chain evidence in this package is too old to approve. Create a new transfer in the console and approve it within its window.";
     clearInterval(timer);
     return;
   }
-  $("window").textContent = `${left}s left to approve`;
-  $("window").className = left <= 15 ? "badge warn" : "badge";
+  $("window").textContent = bounded
+    ? `Open until ${new Date(openUntil * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" })}`
+    : `${left}s left to approve`;
+  $("window").className = !bounded && left <= 15 ? "badge warn" : "badge";
 }
+
+/** Swap in a freshly built package for the same payment, keeping what the
+ * person has typed. Anything but the same intent hash starts a new review. */
+async function renew() {
+  const seq = reviewSeq;
+  renewing = true;
+  try {
+    const fetched = await bytes(`/api/intents/${encodeURIComponent(intent)}/preview`);
+    if (seq !== reviewSeq || $("load").disabled) return;
+    const card = JSON.parse(reviewPackage(trust, fetched, BigInt(now())));
+    if (String(card.intent_hash) !== intentHash) return void review(intent);
+    pkg = fetched;
+    deadline = evidenceDeadline(JSON.parse(new TextDecoder().decode(fetched)));
+  } catch (e) {
+    if (seq !== reviewSeq) return;
+    clearInterval(timer);
+    setDisabled(true);
+    $("approve-reason").textContent = `${String(e.message ?? e)} Press Review to try again.`;
+  } finally {
+    renewing = false;
+  }
+}
+
+const evidenceDeadline = (p) =>
+  p.evidence.observed_at + Math.min(p.evidence.max_staleness_seconds, p.policy.max_evidence_age_seconds);
 
 async function review(id) {
   // Only the newest review may change the page: a slower reply for an
@@ -85,6 +136,8 @@ async function review(id) {
   pkg = null;
   $("review").hidden = true;
   $("done").hidden = true;
+  // A tick given for one transfer never carries over to the next.
+  $("confirm").checked = false;
   clearInterval(timer);
   status("Fetching the approval package…");
   try {
@@ -95,17 +148,21 @@ async function review(id) {
     if (superseded()) return;
     const card = JSON.parse(reviewPackage(trust, fetched, BigInt(now())));
     if (String(card.intent_id) !== id) throw new Error(`The package is for intent ${card.intent_id}, not ${id}; nothing to approve.`);
+    const enrolled = JSON.parse(new TextDecoder().decode(await bytes("/api/approval-credentials")));
+    if (superseded()) return;
+    showKeys(enrolled);
     pkg = fetched;
     const p = JSON.parse(new TextDecoder().decode(pkg));
     const network = NETWORKS[card.network_id] ?? card.network_id;
     $("network").textContent = network;
     $("network").className = /mainnet/i.test(network) ? "badge bad" : "badge";
     $("card").replaceChildren();
-    row("Network", network);
-    row("Amount", `${card.amount_display} ${card.asset_symbol_from_registry}`);
+    $("amount").textContent = card.amount_display;
+    $("symbol").textContent = card.asset_symbol_from_registry;
+    $("on").textContent = network;
+    $("to").textContent = card.destination_display_name;
+    $("recipient").textContent = card.recipient_address_display;
     row("Asset", card.asset_identity, true);
-    row("To", card.destination_display_name);
-    row("Recipient address", card.recipient_address_display, true);
     row("From wallet", card.wallet_address_display, true);
     row("Maximum network fee (base units)", card.max_native_fee_base_units, true);
     row("Purpose", String(card.purpose));
@@ -113,41 +170,90 @@ async function review(id) {
     row("Intent", String(card.intent_id), true);
     row("Intent hash", String(card.intent_hash), true);
     row("Evidence age", `${card.evidence_age_seconds}s`);
-    const windowSeconds = Math.min(
-      p.evidence.max_staleness_seconds,
-      p.policy.max_evidence_age_seconds,
-    );
-    deadline = p.evidence.observed_at + windowSeconds;
-    $("approve").disabled = false;
+    deadline = evidenceDeadline(p);
+    openUntil = p.intent.created_at + DAY_SECONDS;
+    intentHash = String(card.intent_hash);
+    bounded = p.intent.constraints.approval_mode === "bounded_direct_transfer";
+    setDisabled(false);
     $("approve-reason").textContent = "";
+    if (enrolled.length && !$("key-buttons").children.length)
+      $("approve-reason").textContent = "You have no approval key here yet. Add one in the console under Team & access.";
     tick();
     timer = setInterval(tick, 1000);
     $("review").hidden = false;
     status("Recomputed in this page from the signed package bytes. Check it before you approve.");
-    $("passphrase").focus();
+    ($("key-buttons").firstElementChild ?? $("passphrase")).focus({ preventScroll: true });
   } catch (e) {
     if (!superseded()) status(String(e.message ?? e), "bad");
   }
 }
 
-async function sign(event) {
-  event.preventDefault();
-  const pass = $("passphrase");
+/** One approve button per key, so approving is one tap. */
+function showKeys(enrolled) {
+  const mine = person ? enrolled.filter((key) => key.person_id === person) : enrolled;
+  $("keys").hidden = !mine.length;
+  $("sign").hidden = enrolled.length > 0;
+  $("key-buttons").replaceChildren(
+    ...mine.map((key) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = `Approve with ${key.label}`;
+      button.addEventListener("click", () => void approveWith(() => tapKey(key), "Waiting for your key…"));
+      return button;
+    }),
+  );
+}
+
+/** Ask one enrolled key to sign a grant for the confirmed package. */
+async function tapKey(key) {
+  const at = now();
+  const request = JSON.parse(passkeyRequest(trust, pkg, BigInt(at), `grant-${intent}-${at}-${key.credential_id.slice(-6)}`, key.credential_id, key.role));
+  let answer;
+  try {
+    answer = await navigator.credentials.get({
+      publicKey: {
+        challenge: unhex(request.challenge),
+        rpId: key.rp_id,
+        allowCredentials: [{ type: "public-key", id: unhex(key.raw_credential_id) }],
+        userVerification: "required",
+      },
+    });
+  } catch (e) {
+    if (e.name === "NotAllowedError") throw new Error("The key was not used, so nothing was approved. Try again when you are ready.");
+    throw e;
+  }
+  const { authenticatorData, clientDataJSON, signature } = answer.response;
+  const grant = passkeyGrant(
+    JSON.stringify(request.body),
+    JSON.stringify({ authenticator_data: hex(authenticatorData), client_data_json: hex(clientDataJSON), signature: hex(signature) }),
+  );
+  return { grant, name: key.label };
+}
+
+/** Sign with the installation's approver key file and the typed passphrase. */
+async function unlockAndSign(passphrase, confirmed) {
+  const key = await bytes("/install/key.json");
+  const session = new ApproverSession(key, passphrase);
+  try {
+    const grant = session.sign(confirmed.trust, confirmed.pkg, BigInt(now()), `grant-${confirmed.intent}-${now()}`);
+    return { grant, name: session.credentialId };
+  } finally {
+    session.free();
+  }
+}
+
+async function approveWith(makeGrant, waiting) {
   // Sign exactly what the operator confirmed: capture it before any await.
-  const confirmed = { seq: reviewSeq, intent, pkg, trust, passphrase: pass.value };
-  pass.value = "";
+  const confirmed = { seq: reviewSeq, intent, pkg, trust };
   const changed = () => {
     if (reviewSeq !== confirmed.seq) throw new Error("The review changed while signing; nothing was approved. Check the new card and approve again.");
   };
-  $("approve").disabled = true;
+  setDisabled(true);
   $("load").disabled = true;
-  status("Unlocking the key and signing…");
-  let session = null;
+  status(waiting);
+  $("approve-reason").textContent = "";
   try {
-    const key = await bytes("/install/key.json");
-    changed();
-    session = new ApproverSession(key, confirmed.passphrase);
-    const grant = session.sign(confirmed.trust, confirmed.pkg, BigInt(now()), `grant-${confirmed.intent}-${now()}`);
+    const { grant, name } = await makeGrant(confirmed);
     changed();
     const r = await fetch(`/api/intents/${encodeURIComponent(confirmed.intent)}/approvals`, {
       method: "POST",
@@ -158,32 +264,46 @@ async function sign(event) {
     const text = await r.text();
     if (!r.ok) {
       let msg = text;
-      try { msg = JSON.parse(text).message ?? text; } catch {}
-      throw new Error(`The stack refused the approval (${r.status}): ${msg}`);
+      try { const e = JSON.parse(text); msg = e.detail ?? e.message ?? text; } catch {}
+      throw new Error(`The wallet refused this approval: ${msg}.`);
     }
     clearInterval(timer);
     $("review").hidden = true;
-    $("done-text").textContent = `Intent ${confirmed.intent} is approved by ${session.credentialId}.`;
+    $("done-text").textContent = `Approved with ${name}.`;
+    $("done-next").textContent = bounded
+      ? "You can close this page. The transfer sends itself once it has every approval it needs."
+      : "Go back to the console to submit it. It has to be submitted within a couple of minutes.";
     $("done").hidden = false;
     status("Approval sent.", "ok");
   } catch (e) {
     status(String(e.message ?? e), "bad");
-    $("approve").disabled = deadline - now() <= 0;
+    const late = now() >= (bounded ? openUntil : deadline);
+    setDisabled(late);
+    // Repeat it beside the button: the status line is off screen on a phone.
+    if (!$("review").hidden && !late) $("approve-reason").textContent = String(e.message ?? e);
   } finally {
-    confirmed.passphrase = "";
     $("load").disabled = false;
-    session?.free();
   }
+}
+
+function sign(event) {
+  event.preventDefault();
+  const pass = $("passphrase");
+  const passphrase = pass.value;
+  pass.value = "";
+  void approveWith((confirmed) => unlockAndSign(passphrase, confirmed), "Unlocking the key and signing…");
 }
 
 await init();
 $("load").addEventListener("click", () => {
   const id = $("intent").value.trim();
-  if (id) location.hash = `intent=${encodeURIComponent(id)}`;
+  if (id) location.hash = String(new URLSearchParams(person ? { intent: id, person } : { intent: id }));
 });
 $("sign").addEventListener("submit", sign);
 function fromHash() {
-  const id = new URLSearchParams(location.hash.slice(1)).get("intent");
+  const link = new URLSearchParams(location.hash.slice(1));
+  const id = link.get("intent");
+  person = link.get("person") ?? "";
   if (id) {
     $("intent").value = id;
     review(id);

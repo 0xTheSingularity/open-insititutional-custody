@@ -16,6 +16,8 @@ Use [core concepts](concepts.md) when a custody term is unfamiliar.
 | Set up local approval trust and credentials | [Approval client](approval-client.md) |
 | Screen destinations before approval and require an automated co-signer (not audited) | [Screening and co-signer](screening-and-cosigner.md) |
 | Exercise D1 signing and D2 consensus over Commonware | [Signer network](signer-network.md) |
+| See what a production deployment still needs | [Production deployment](production-deployment.md) |
+| See why the signer network cannot move funds yet | [Live-chain gaps](signer-network-live-chain.md) |
 | Keep sealing keys in a PKCS#11 token and require TEE attestation (opt-in, not audited) | [HSM key protection and TEE attestation](hsm-and-tee.md) |
 | See which RFC 0001 acceptance scenarios have tests | [Acceptance test coverage](acceptance-coverage.md) |
 | Build the separate fixed-committee WASM/passkey verifier | [Independent D2 approver](../apps/approver-client/README.md) |

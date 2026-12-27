@@ -236,7 +236,7 @@ export function ApproveTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUs
     return (
       <StateCard
         kind="forbidden"
-        detail="Approving signatures needs transfer.propose (the treasury operator role), which your account does not have."
+        detail="Approving signatures needs transfer.propose (the Proposer role), which your account does not have."
       />
     );
   if (state) return <StateCard kind={state} detail={state === "forbidden" ? error : undefined} onReload={() => void poll()} />;

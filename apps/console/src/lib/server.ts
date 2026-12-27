@@ -19,6 +19,7 @@ import { parse } from "csv-parse/sync";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import bs58 from "bs58";
 import { consoleRequestAllowed } from "./boundary";
+import { custodyBlockers, custodyEvidence, type Evidence } from "./custody-readiness";
 import type { Setup, Snapshot, Preview } from "./contracts";
 import { sampleTreasury } from "./sample-treasury";
 
@@ -50,13 +51,13 @@ function custodyBridge(demo: boolean): Snapshot["preflight"]["custody_bridge"] {
 /**
  * How the console links to the stack's browser approver: the origin in
  * OIC_CONSOLE_APPROVER_ORIGIN (scripts/oic-up.sh sets it to the approver's
- * portal URL), else http://127.0.0.1:8788. A value that is not an http(s)
+ * portal URL), else http://localhost:8788 (passkeys do not work on a bare IP). A value that is not an http(s)
  * URL falls back to the default rather than producing a broken link.
  *
  * Verify: `npm test` ("the approver link follows OIC_CONSOLE_APPROVER_ORIGIN").
  */
 function approverOrigin() {
-  const fallback = "http://127.0.0.1:8788";
+  const fallback = "http://localhost:8788";
   try {
     const url = new URL(process.env.OIC_CONSOLE_APPROVER_ORIGIN || fallback);
     return url.protocol === "http:" || url.protocol === "https:" ? url.origin : fallback;
@@ -65,7 +66,9 @@ function approverOrigin() {
   }
 }
 
-function snapshot(setup: Setup, demo = false): Snapshot {
+const NO_EVIDENCE: Evidence = { signers: null, drills: null, adminRoster: null, signerTrust: null };
+
+function snapshot(setup: Setup, demo = false, evidence = NO_EVIDENCE): Snapshot {
   const bridge = custodyBridge(demo);
   return {
     schema_version: 1,
@@ -97,26 +100,7 @@ function snapshot(setup: Setup, demo = false): Snapshot {
                   : "This console server has no local custody API bearer (OIC_CONSOLE_CUSTODY_TOKEN).",
             },
           ]),
-      {
-        title: "Independent signer domains",
-        reason:
-          "Domain ownership and independent provisioning have not been verified.",
-      },
-      {
-        title: "Separate approval authority",
-        reason:
-          "Business and administrative credential enrollment have not been verified.",
-      },
-      {
-        title: "Supported recovery",
-        reason:
-          "A supported backend and a completed recovery drill have not been verified.",
-      },
-      {
-        title: "Production controls",
-        reason:
-          "Authentication, authority fencing, monitoring, policy review and receiving-address activation have not been verified.",
-      },
+      ...custodyBlockers(evidence),
     ],
   };
 }
@@ -341,6 +325,7 @@ export async function handle(
       );
     const body = mutation ? await commandBody(request) : {};
     let setup: Setup;
+    let evidence = NO_EVIDENCE;
     if (demo) {
       setup = {
         revision: 0,
@@ -377,6 +362,8 @@ export async function handle(
               ? "config.request"
               : "migration.manage";
       requireCapability(authenticate(db, request), need);
+      // Read before the write lock, and only for a request that was allowed.
+      if (path !== "inventory/preview" && custodyBridge(demo) === "configured") evidence = await custodyEvidence(process.env);
       db.exec("BEGIN IMMEDIATE");
       const row = db.prepare("SELECT value FROM setup WHERE id = 1").get() as {
         value: string;
@@ -439,7 +426,7 @@ export async function handle(
       setup.revision += 1;
       setup.updated_at = now();
       changed = true;
-      result = snapshot(setup, demo);
+      result = snapshot(setup, demo, evidence);
     } else if (path === "inventory/preview") {
       exactFields(body, ["csv"]);
       if (typeof body.csv !== "string")
@@ -453,7 +440,7 @@ export async function handle(
         kind: "watch_only_inventory",
         exported_at: now(),
         source: demo ? "public_sample_fixtures" : "operator_public_address_csv",
-        snapshot: { ...snapshot(setup, demo), sample_treasury: null },
+        snapshot: { ...snapshot(setup, demo, evidence), sample_treasury: null },
         limitations: [
           demo
             ? "Read-only sample fixtures; no user data is saved. Not a custody audit."
@@ -463,7 +450,7 @@ export async function handle(
         ],
       };
     } else {
-      result = snapshot(setup, demo);
+      result = snapshot(setup, demo, evidence);
     }
     if (changed)
       db!

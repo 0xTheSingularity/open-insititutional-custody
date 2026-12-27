@@ -62,9 +62,16 @@ pub enum Action {
     Receive { amount: Amount },
     /// Same transfer as `Receive`, used to fund network fees.
     FundFees { amount: Amount },
+    /// `Receive` without the sync that follows a control, so a test can
+    /// leave a deposit unscanned, as after an outage. Refused unless the
+    /// stack was started with `--enable-faults`.
+    ReceiveUnscanned { amount: Amount },
     /// Mine `blocks` EVM or Bitcoin blocks, advance that many Solana slots
     /// or close that many XRPL ledgers; `blocks` must be in 1..=64.
     Advance { blocks: u8 },
+    /// `Advance` without the sync that follows a control (see
+    /// [`Action::ReceiveUnscanned`]).
+    AdvanceUnscanned { blocks: u8 },
     /// Accept the next signed submission but drop its acknowledgement.
     /// Refused unless the stack was started with `--enable-faults`.
     LoseNextSubmissionAck,
@@ -238,11 +245,11 @@ impl Pair {
         self.sims.set_clocks(at)?;
         let mut result = Outcome::default();
         match mutation {
-            Mutation::Control(c) if c.to.is_some() && !matches!(c.action, Action::Receive { .. } | Action::FundFees { .. }) => {
+            Mutation::Control(c) if c.to.is_some() && !matches!(c.action, Action::Receive { .. } | Action::FundFees { .. } | Action::ReceiveUnscanned { .. }) => {
                 return Err(OicError::invalid_request("\"to\" names whom a funding control pays"));
             }
             Mutation::Control(c) => match c.action {
-                Action::Receive { amount } | Action::FundFees { amount } => {
+                Action::Receive { amount } | Action::FundFees { amount } | Action::ReceiveUnscanned { amount } => {
                     if amount.0 == 0 || amount.0 > 100_000_000_000_000_000_000u128 {
                         return Err(OicError::invalid_request(
                             "development funding amount outside bounds",
@@ -267,7 +274,7 @@ impl Pair {
                         Chain::Xrpl => self.sims.xrpl()?.fund(self.xrpl_account, small("drops")?)?,
                     });
                 }
-                Action::Advance { blocks } => {
+                Action::Advance { blocks } | Action::AdvanceUnscanned { blocks } => {
                     if !(1..=64).contains(&blocks) {
                         return Err(OicError::invalid_request("advance requires 1..64 blocks"));
                     }

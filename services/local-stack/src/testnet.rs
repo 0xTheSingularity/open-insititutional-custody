@@ -46,6 +46,30 @@ pub const BASE_SEPOLIA: &str = "evm-84532";
 pub const SOLANA_DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 /// Network id of Solana devnet: `solana-` and the first 8 genesis characters.
 pub const SOLANA_DEVNET: &str = "solana-EtWTRABZ";
+/// Genesis hash (base58) of the Singularity chain a testnet install uses in
+/// place of Solana devnet, from `OIC_SINGULARITY_GENESIS`; `None` keeps
+/// devnet. Set it for `keys`, `bootstrap` and every start: a start without it
+/// is refused, because the enrolled profile names the Singularity chain. The
+/// internal chain gets a new genesis on every reset, and wallets do not carry
+/// over. Refuses (`InvalidRequest`) a value that is not a 32-byte hash.
+pub fn singularity_genesis() -> OicResult<Option<String>> {
+    match std::env::var("OIC_SINGULARITY_GENESIS").ok().filter(|v| !v.is_empty()) {
+        Some(g) => parse_genesis(&g).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn parse_genesis(value: &str) -> OicResult<String> {
+    oic_adapter_solana::address::from_base58(value)
+        .map(|hash| oic_adapter_solana::address::to_base58(&hash))
+        .map_err(|e| OicError::invalid_request(format!("OIC_SINGULARITY_GENESIS: {}", e.detail)))
+}
+
+/// Network id of a Solana-API chain, as `oic-service-chain-rpc` names it.
+fn solana_network_id(genesis: Option<&str>) -> String {
+    genesis.map_or(SOLANA_DEVNET.into(), |g| format!("solana-{}", &g[..8]))
+}
+
 /// Network id of Bitcoin signet.
 pub const BITCOIN_SIGNET: &str = "bitcoin-signet";
 /// Network id of the XRPL testnet (NetworkID 1).
@@ -226,6 +250,7 @@ pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
         k.chain = chain.into();
         k
     };
+    let solana_network = solana_network_id(singularity_genesis()?.as_deref());
     let record = KeyCeremonyRecord {
         schema_version: 1,
         environment_id: EnvironmentId::unchecked(ENVIRONMENT),
@@ -234,7 +259,7 @@ pub fn key_ceremony(state: &Path) -> OicResult<KeyCeremonyRecord> {
                 "evm",
                 cggmp(SchemeId::EcdsaSecp256k1Keccak256Prehashed, "testnet-evm", "evm", &[SEPOLIA, BASE_SEPOLIA])?,
             ),
-            with_chain("solana", frost("testnet-solana", "sol", &[SOLANA_DEVNET])?),
+            with_chain("solana", frost("testnet-solana", "sol", &[&solana_network])?),
             with_chain(
                 "bitcoin",
                 cggmp(SchemeId::EcdsaSecp256k1Sha256dPrehashed, "testnet-bitcoin", "btc", &[BITCOIN_SIGNET])?,
@@ -331,4 +356,19 @@ pub fn scan_anchors(state: &Path, record: &KeyCeremonyRecord, chains: &crate::li
     }
     write_new(&path, &anchors)?;
     Ok(anchors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_singularity_genesis_names_the_network_and_a_malformed_one_is_refused() {
+        let genesis = parse_genesis("48e8a6FHB3CANQetLYE83frAu5zUy12uBiE75bdq5tYo").unwrap();
+        assert_eq!(solana_network_id(Some(&genesis)), "solana-48e8a6FH");
+        assert_eq!(solana_network_id(None), SOLANA_DEVNET);
+        for bad in ["devnet", "48e8a6FH", "0OIl"] {
+            assert_eq!(parse_genesis(bad).unwrap_err().code, oic_domain_types::ErrorCode::InvalidRequest, "{bad}");
+        }
+    }
 }

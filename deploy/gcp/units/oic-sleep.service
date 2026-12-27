@@ -1,0 +1,7 @@
+[Unit]
+Description=Wallet: power off when idle
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/oic/wallet.env
+ExecStart=/opt/oic/deploy/gcp/sleep.sh

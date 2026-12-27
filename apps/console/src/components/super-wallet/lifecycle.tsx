@@ -268,7 +268,7 @@ export function RotateTab({ ctx, user }: { ctx: WalletContext; user: EnrolledUse
       </CardHeader>
       <CardContent className="space-y-4">
         {view.pending_rotation && (
-          <div className="rounded-2xl border p-4 text-sm" data-testid="rotation-pending">
+          <div className="border p-4 text-sm" data-testid="rotation-pending">
             <p className="font-medium">
               Rotation pending · completes in <Countdown readyAt={view.pending_rotation.ready_at} />
             </p>

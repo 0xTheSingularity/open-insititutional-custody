@@ -19,7 +19,7 @@
 use crate::*;
 use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
 use oic_canonical_encoding::domain_hash;
-use oic_policy_kernel::{asset_hash, chain_wallet_hash, key_descriptor_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
+use oic_policy_kernel::{asset_hash, chain_wallet_hash, destination_hash, key_descriptor_hash, material_enrollment_hash, verify_material_enrollment_admin_signatures};
 pub use oic_service_chain_rpc::tokens::{TokenDirectory, TokenFacts};
 
 /// Body of `POST /v1/assets/lookup` and `POST /v1/assets/proposals`.
@@ -236,13 +236,17 @@ impl<S: AuthorityStore> Api<S> {
     }
 
     /// Propose signing the material enrollment in force again, one epoch up
-    /// and otherwise unchanged (`POST /v1/material-enrollment/proposals`,
+    /// (`POST /v1/material-enrollment/proposals`,
     /// body `{"min_signatures": n}`), requiring `administer` on every vault.
+    /// It also enrolls every activated destination version the signers do not
+    /// hold yet (and drops the versions it replaces): a destination proposal
+    /// alone does not let signers pay it. Adding one widens, so it waits for
+    /// the active policy's `privilege_expansion_delay_seconds`.
     /// The proposal collects administrator signatures through
     /// `POST /v1/configuration-proposals/{id}/approvals` and stays
     /// `pending_approvals` until at least `min_signatures` count (and every
-    /// quorum an asset enrollment needs is met), then goes in force at once:
-    /// nothing widens. Use it to prepare an enrollment that a higher
+    /// quorum an asset enrollment needs is met), then goes in force: at once
+    /// when no destination is added. Use it to prepare an enrollment that a higher
     /// administrator quorum accepts before proposing that quorum.
     /// `InvalidRequest` for `min_signatures` 0 or above the number of
     /// administrators who could sign.
@@ -258,12 +262,29 @@ impl<S: AuthorityStore> Api<S> {
         let before = next.administrative_signatures.len();
         next.enrollment_epoch = Epoch(next.enrollment_epoch.0.checked_add(1).ok_or_else(|| OicError::internal("enrollment epoch exhausted"))?);
         next.administrative_signatures.clear();
-        let diff = ConfigDiff::from_entries(vec![DiffEntry {
+        let mut entries = vec![DiffEntry {
             path: "administrative_signatures".into(),
             before: Some(format!("{before} signatures")),
             after: Some(format!("at least {} signatures", request.min_signatures)),
             widens: false,
-        }]);
+        }];
+        for destination in self.destinations()? {
+            if !next.destinations.insert(destination_hash(&destination)?) {
+                continue;
+            }
+            for old in self.destination_versions(&destination.destination_id)? {
+                if old.version < destination.version {
+                    next.destinations.remove(&destination_hash(&old)?);
+                }
+            }
+            entries.push(DiffEntry {
+                path: format!("destinations[{}]", destination.destination_id),
+                before: None,
+                after: Some(format!("{} version {} at {}", destination.display_name, destination.version, destination.address_display)),
+                widens: true,
+            });
+        }
+        let diff = ConfigDiff::from_entries(entries);
         let hash = material_enrollment_hash(&next)?;
         // The hash names only the content, so the id also names the
         // requirement: a request asking for more signatures is its own
@@ -290,6 +311,8 @@ impl<S: AuthorityStore> Api<S> {
             }
             let mut base = current.clone();
             base.enrollment_epoch = enrollment.enrollment_epoch;
+            // The destinations are the change itself (`propose_enrollment_resign`).
+            base.destinations = enrollment.destinations.clone();
             base.administrative_signatures.clear();
             if current.enrollment_epoch.0.checked_add(1) != Some(enrollment.enrollment_epoch.0) || base != *enrollment {
                 let reason = format!("the material enrollment moved to epoch {} after this proposal; propose again", current.enrollment_epoch.0);

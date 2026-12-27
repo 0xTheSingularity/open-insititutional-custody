@@ -62,6 +62,8 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/controls", post(control))
         .route("/local/v1/vaults", post(create_vault))
         .route("/local/v1/configuration-proposals/{id}/approve", post(approve_proposal))
+        .route("/local/v1/reanchors/{id}/approve", post(approve_reanchor))
+        .route("/local/v1/cases/{id}/correct", post(correct_case))
         .route("/local/v1/vaults/{id}/freeze", post(freeze_vault))
         .route("/local/v1/vaults/{id}/unfreeze", post(unfreeze_vault))
         .route("/local/v1/halt", post(halt))
@@ -132,7 +134,8 @@ async fn control(
     }
     let Json(control) =
         body.map_err(|_| OicError::invalid_request("invalid local control JSON"))?;
-    if control.action == Action::LoseNextSubmissionAck && !s.faults {
+    let unscanned = matches!(control.action, Action::ReceiveUnscanned { .. } | Action::AdvanceUnscanned { .. });
+    if (unscanned || control.action == Action::LoseNextSubmissionAck) && !s.faults {
         return Err(OicError::invalid_request(
             "fault injection is disabled; start with --enable-faults",
         )
@@ -140,7 +143,8 @@ async fn control(
     }
     let result = tokio::task::spawn_blocking(move || {
         let outcome = s.chains.control(control, s.api.clock.now())?;
-        Ok::<_, OicError>(json!({"outcome":outcome,"status":s.sync()?}))
+        let status = if unscanned { Value::Null } else { s.sync()? };
+        Ok::<_, OicError>(json!({"outcome":outcome,"status":status}))
     })
     .await
     .map_err(io)??;
@@ -259,8 +263,136 @@ async fn approve_proposal(
     let who = body(b)?;
     governed(s, &h, move |s, p, keys| {
         let proposal = s.api.configuration_proposal(p, &id)?;
+        if matches!(proposal.change, oic_service_api::ConfigurationChange::Reanchor { .. }) {
+            return Err(OicError::invalid_request("approve a re-anchor through /local/v1/reanchors/{id}/approve, typing its reason and amounts"));
+        }
         let signature = keys.admin_sign(&who.credential_id, &proposal.signed_hash)?;
         s.api.approve_configuration(p, &id, signature)
+    })
+    .await
+}
+
+/// Which side of a difference is larger, as the operator was shown it.
+#[derive(Clone, Copy, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+enum ChainHas {
+    More,
+    Less,
+}
+
+/// An amount the operator typed, for one wallet and asset.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Difference {
+    chain_wallet_id: ChainWalletId,
+    asset_id: AssetId,
+    chain_has: ChainHas,
+    amount: Amount,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApproveReanchor {
+    reason: String,
+    /// Every row whose chain and journal balances differ.
+    differences: Vec<Difference>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Correct {
+    reason: String,
+    chain_has: ChainHas,
+    amount: Amount,
+}
+
+/// `POST /local/v1/reanchors/{id}/approve`: sign a re-anchor proposal with
+/// the development administrators, only when the operator typed back its
+/// reason and every difference it leaves (administer on every vault).
+async fn approve_reanchor(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<ApproveReanchor>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<oic_service_api::ConfigurationProposal>, HttpError> {
+    let typed = body(b)?;
+    governed(s, &h, move |s, p, keys| {
+        let mut proposal = s.api.configuration_proposal(p, &id)?;
+        let oic_service_api::ConfigurationChange::Reanchor { reanchor } = &proposal.change else {
+            return Err(OicError::invalid_request("not a re-anchor proposal"));
+        };
+        let expected: std::collections::BTreeSet<_> = reanchor
+            .balances
+            .iter()
+            .filter(|b| b.chain_balance != b.journal_balance)
+            .map(|b| {
+                let side = if b.chain_balance > b.journal_balance { ChainHas::More } else { ChainHas::Less };
+                (b.chain_wallet_id.clone(), b.asset_id.clone(), side, b.chain_balance.0.abs_diff(b.journal_balance.0))
+            })
+            .collect();
+        let given = typed.differences.into_iter().map(|d| (d.chain_wallet_id, d.asset_id, d.chain_has, d.amount.0)).collect();
+        if typed.reason != reanchor.reason || expected != given {
+            return Err(OicError::invalid_request("the typed reason or amounts do not match the proposal; nothing was signed"));
+        }
+        let roster = s.api.coordinator.authority().admin_roster()?;
+        for signature in keys.roster_sign(&roster, &proposal.signed_hash)? {
+            if proposal.state != oic_service_api::ProposalState::PendingApprovals {
+                break;
+            }
+            proposal = s.api.approve_configuration(p, &id, signature)?;
+        }
+        // Quorum already collected but the endpoint failed: try again.
+        if proposal.state == oic_service_api::ProposalState::PendingApprovals {
+            proposal = s.api.activate_configuration(p, &id)?;
+        }
+        Ok(proposal)
+    })
+    .await
+}
+
+/// `POST /local/v1/cases/{id}/correct`: sign the journal correction for an
+/// open difference case with the development administrators, only when the
+/// operator typed its exact amount (administer on the vault). The
+/// reconciler checks the quorum, case and checkpoint as for any correction.
+async fn correct_case(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<Correct>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<JournalEntryId>, HttpError> {
+    let typed = body(b)?;
+    governed(s, &h, move |s, p, keys| {
+        s.api.authorize(p, &vault_id(), oic_service_api::Scope::Administer)?;
+        let export = s.api.reconciler.export()?;
+        let missing = || OicError::new(ErrorCode::NotFound, "no difference case with this id");
+        let case = export.cases.get(&CaseId::unchecked(id)).ok_or_else(missing)?;
+        let (Some(checkpoint_id), Some(wallet), Some(asset)) = (&case.checkpoint_id, &case.chain_wallet_id, &case.asset_id) else {
+            return Err(missing());
+        };
+        let balance = export
+            .checkpoints
+            .iter()
+            .find(|c| &c.body.checkpoint_id == checkpoint_id)
+            .and_then(|c| c.body.balances.iter().find(|b| &b.chain_wallet_id == wallet && &b.asset_id == asset))
+            .ok_or_else(missing)?;
+        let (negative, difference) = balance.difference();
+        let side = if negative { ChainHas::Less } else { ChainHas::More };
+        if typed.amount != difference || typed.chain_has != side {
+            return Err(OicError::invalid_request("the typed amount or direction is not this case's difference; nothing was signed"));
+        }
+        let config = s.api.coordinator.authority().config().clone();
+        let correction = oic_service_reconciler::JournalCorrection {
+            institution_id: config.institution_id,
+            environment_id: config.environment_id,
+            case_id: case.case_id.clone(),
+            checkpoint_id: checkpoint_id.clone(),
+            chain_wallet_id: wallet.clone(),
+            asset_id: asset.clone(),
+            side: if negative { EntrySide::Debit } else { EntrySide::Credit },
+            amount: difference,
+            reason: typed.reason,
+        };
+        let roster = s.api.coordinator.authority().admin_roster()?;
+        let signatures = keys.roster_sign(&roster, &correction.hash()?)?;
+        s.api.reconciler.resolve_difference(&correction, &signatures, s.api.coordinator.authority(), s.api.clock.now())
     })
     .await
 }

@@ -5,9 +5,11 @@
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {
-  --font-heading: var(--font-heading);
+  --font-heading: var(--font-sans);
   --font-sans: var(--font-sans);
-  --font-mono: ui-monospace, monospace;
+  --font-mono: var(--font-mono-face), ui-monospace, monospace;
+  --color-brand: var(--brand);
+  --color-deep: var(--deep);
   --color-success: var(--success);
   --color-success-surface: var(--success-surface);
   --color-success-border: var(--success-border);
@@ -54,178 +56,178 @@
   --radius-4xl: calc(var(--radius) * 2.6);
 }
 
+/* The Singularity Markets look (green-black ground, square corners, near-ink
+   buttons, deep green for the active thing) laid out the way Uniswap lays out
+   a wallet. See DESIGN.md. */
 :root {
   color-scheme: light;
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.153 0.006 107.1);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.153 0.006 107.1);
-  --primary: oklch(0.508 0.118 165.612);
-  --primary-foreground: oklch(0.979 0.021 166.113);
-  --secondary: oklch(0.967 0.001 286.375);
-  --secondary-foreground: oklch(0.21 0.006 285.885);
-  --muted: oklch(0.966 0.005 106.5);
-  --muted-foreground: oklch(0.58 0.031 107.3);
-  --accent: oklch(0.966 0.005 106.5);
-  --accent-foreground: oklch(0.228 0.013 107.4);
-  --destructive: oklch(0.577 0.245 27.325);
-  --success: #216147;
-  --success-surface: #eef4ef;
-  --success-border: #93af9e;
-  --warning: #8a480e;
-  --warning-surface: #fbf8f3;
-  --warning-border: #d5bca1;
-  --border: oklch(0.93 0.007 106.5);
-  --input: oklch(0.93 0.007 106.5);
-  --ring: oklch(0.737 0.021 106.9);
-  --chart-1: oklch(0.845 0.143 164.978);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.596 0.145 163.225);
-  --chart-4: oklch(0.508 0.118 165.612);
-  --chart-5: oklch(0.432 0.095 166.913);
-  --radius: 0.625rem;
-  --sidebar: oklch(0.988 0.003 106.5);
-  --sidebar-foreground: oklch(0.153 0.006 107.1);
-  --sidebar-primary: oklch(0.596 0.145 163.225);
-  --sidebar-primary-foreground: oklch(0.979 0.021 166.113);
-  --sidebar-accent: oklch(0.966 0.005 106.5);
-  --sidebar-accent-foreground: oklch(0.228 0.013 107.4);
-  --sidebar-border: oklch(0.93 0.007 106.5);
-  --sidebar-ring: oklch(0.737 0.021 106.9);
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.153 0.006 107.1);
+  --background: #f6f8f7;
+  --foreground: #111615;
+  --card: #ffffff;
+  --card-foreground: #111615;
+  --popover: #ffffff;
+  --popover-foreground: #111615;
+  --primary: #111615;
+  --primary-foreground: #f4f8f7;
+  --secondary: #ebf0ee;
+  --secondary-foreground: #111615;
+  --muted: #ebf0ee;
+  --muted-foreground: #4f5d59;
+  --accent: #ebf0ee;
+  --accent-foreground: #111615;
+  --destructive: #b42318;
+  --brand: #0d6848;
+  --deep: #dcefe7;
+  --success: #0d6848;
+  --success-surface: #e5f2ec;
+  --success-border: #93c2ad;
+  --warning: #76480a;
+  --warning-surface: #f9f2e2;
+  --warning-border: #d5bb86;
+  --border: #d6dfdc;
+  --input: #7c8b86;
+  --ring: #0d6848;
+  --chart-1: #0d6848;
+  --chart-2: #0d6848;
+  --chart-3: #0d6848;
+  --chart-4: #0d6848;
+  --chart-5: #0d6848;
+  --sidebar: #f6f8f7;
+  --sidebar-foreground: #111615;
+  --sidebar-primary: #0d6848;
+  --sidebar-primary-foreground: #f4f8f7;
+  --sidebar-accent: #ebf0ee;
+  --sidebar-accent-foreground: #111615;
+  --sidebar-border: #d6dfdc;
+  --sidebar-ring: #0d6848;
+  --radius: 0px;
 }
 
 .dark {
   color-scheme: dark;
-  --background: oklch(0.153 0.006 107.1);
-  --foreground: oklch(0.988 0.003 106.5);
-  --card: oklch(0.228 0.013 107.4);
-  --card-foreground: oklch(0.988 0.003 106.5);
-  --popover: oklch(0.228 0.013 107.4);
-  --popover-foreground: oklch(0.988 0.003 106.5);
-  --primary: oklch(0.432 0.095 166.913);
-  --primary-foreground: oklch(0.979 0.021 166.113);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.286 0.016 107.4);
-  --muted-foreground: oklch(0.737 0.021 106.9);
-  --accent: oklch(0.286 0.016 107.4);
-  --accent-foreground: oklch(0.988 0.003 106.5);
-  --destructive: oklch(0.704 0.191 22.216);
-  --success: #8bcead;
-  --success-surface: #15211b;
-  --success-border: #3b6650;
-  --warning: #edbb87;
-  --warning-surface: #29241d;
-  --warning-border: #796249;
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.58 0.031 107.3);
-  --chart-1: oklch(0.845 0.143 164.978);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.596 0.145 163.225);
-  --chart-4: oklch(0.508 0.118 165.612);
-  --chart-5: oklch(0.432 0.095 166.913);
-  --sidebar: oklch(0.228 0.013 107.4);
-  --sidebar-foreground: oklch(0.988 0.003 106.5);
-  --sidebar-primary: oklch(0.696 0.17 162.48);
-  --sidebar-primary-foreground: oklch(0.262 0.051 172.552);
-  --sidebar-accent: oklch(0.286 0.016 107.4);
-  --sidebar-accent-foreground: oklch(0.988 0.003 106.5);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.58 0.031 107.3);
+  --background: #111615;
+  --foreground: #f4f8f7;
+  --card: #161d1c;
+  --card-foreground: #f4f8f7;
+  --popover: #222827;
+  --popover-foreground: #f4f8f7;
+  --primary: #f4f8f7;
+  --primary-foreground: #111615;
+  --secondary: #222827;
+  --secondary-foreground: #f4f8f7;
+  --muted: #222827;
+  --muted-foreground: #aab4b2;
+  --accent: #222827;
+  --accent-foreground: #f4f8f7;
+  --destructive: #ff8f85;
+  --brand: #6dc3a9;
+  --deep: #1c4436;
+  --success: #85e5b5;
+  --success-surface: #132b23;
+  --success-border: #2f6b57;
+  --warning: #e8c382;
+  --warning-surface: #282317;
+  --warning-border: #6b5932;
+  --border: #343c3a;
+  --input: #66726e;
+  --ring: #6dc3a9;
+  --chart-1: #6dc3a9;
+  --chart-2: #6dc3a9;
+  --chart-3: #6dc3a9;
+  --chart-4: #6dc3a9;
+  --chart-5: #6dc3a9;
+  --sidebar: #111615;
+  --sidebar-foreground: #f4f8f7;
+  --sidebar-primary: #6dc3a9;
+  --sidebar-primary-foreground: #111615;
+  --sidebar-accent: #222827;
+  --sidebar-accent-foreground: #f4f8f7;
+  --sidebar-border: #343c3a;
+  --sidebar-ring: #6dc3a9;
 }
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
   }
   body {
     @apply bg-background text-foreground;
+    font-weight: 450;
+    letter-spacing: -0.01em;
     text-rendering: optimizeLegibility;
+    font-variant-numeric: tabular-nums;
   }
   html {
     @apply font-sans;
+    scrollbar-color: var(--border) var(--background);
+    accent-color: var(--brand);
+    caret-color: var(--brand);
+  }
+  h1,
+  h2 {
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
   }
   ::selection {
-    background: var(--foreground);
+    background: var(--brand);
     color: var(--background);
   }
 }
 
-/* Match the live Singularity app's open canvas and softly rounded controls. */
 .console-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 40;
   display: flex;
-  min-height: 56px;
+  height: 64px;
   align-items: center;
-  gap: 16px;
-  padding: 6px 40px;
+  gap: 12px;
+  padding: 0 20px;
   border-bottom: 1px solid var(--border);
   background: var(--card);
 }
 
 .console-mark {
-  width: 25px;
-  height: 25px;
+  display: inline-block;
+  width: 26px;
+  height: 26px;
   flex: none;
   background: currentColor;
   mask: url("/brand/mark.svg") center / contain no-repeat;
 }
 
-.console-workspace {
-  margin-left: 256px;
-}
-
-.console-rail {
-  position: fixed;
-  inset: 0 auto 0 0;
-  width: 256px;
-  display: flex;
-  flex-direction: column;
-  overflow-y: auto;
-  padding: 0 12px 24px;
-  border-right: 1px solid var(--border);
-  background: var(--card);
-}
-
 .console-brand {
-  display: flex;
-  min-height: 72px;
-  align-items: center;
-  gap: 10px;
-  padding: 0 12px;
-  font-size: 16px;
-  font-weight: 600;
-}
-
-.console-nav-heading {
-  margin: 24px 12px 8px;
-  color: var(--muted-foreground);
-  font-size: 12px;
+  display: grid;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  place-items: center;
+  color: var(--brand);
 }
 
 .console-nav-link {
-  justify-content: flex-start;
-  width: 100%;
-  height: 44px;
-  gap: 12px;
-  padding: 0 12px;
-  border-radius: 8px;
+  padding: 8px 14px;
   color: var(--muted-foreground);
+  font-size: 16px;
+  font-weight: 500;
+  transition: color 0.12s;
 }
 
-.console-nav-link[aria-current="page"] {
-  background: var(--secondary);
+.console-nav-link:is(:hover, [aria-current="page"], [data-state="open"]) {
   color: var(--foreground);
 }
 
 .console-main {
   width: 100%;
-  max-width: 1280px;
+  max-width: 1200px;
   min-width: 0;
+  min-height: calc(100dvh - 64px);
   margin: 0 auto;
-  padding: 48px;
+  padding: 40px 24px 64px;
 }
 
 .sample-notice {
@@ -233,26 +235,19 @@
   background: var(--muted);
 }
 
-@media (max-width: 1023px) {
-  .console-workspace {
-    margin-left: 0;
-  }
-  .console-rail {
-    display: none;
-  }
-  .console-main {
-    padding: 24px;
-  }
+/* The website's dashed ridge. Decoration only: sign-in, the guide header and under the main balance. */
+.ridge {
+  height: 120px;
+  background: url("/art/ridge.svg") center bottom / auto 100% repeat-x;
 }
 
 @media (max-width: 639px) {
   .console-topbar {
-    min-height: 56px;
-    gap: 12px;
-    padding: 6px 16px;
+    gap: 4px;
+    padding: 0 12px;
   }
   .console-main {
-    padding: 24px 16px;
+    padding: 20px 16px 48px;
   }
 }
 

@@ -7,9 +7,9 @@
 //! `halt-<i>.json` before it takes effect, survives restart, and makes that
 //! signer's endpoint refuse to open or release any session (`NodeHalted`).
 //! It never freezes authorization state: the API signs with another
-//! threshold subset of the key while one remains, so halting one Solana
-//! FROST signer only reduces availability, while halting the EVM 1-of-1
-//! signer stops EVM signing. Resuming needs the same credential.
+//! threshold subset of the key while one remains, so halting one signer of a
+//! 2-of-3 key only reduces availability, while halting a 1-of-1 development
+//! key stops it signing. Resuming needs the same credential.
 //!
 //! How to use: `POST /local/v1/signers/{participant}/halt` and
 //! `.../resume` with the operator bearer and `{"reason":"..."}`.
@@ -66,6 +66,8 @@ impl LocalSigner {
 pub(crate) struct LocalSigners {
     pub(crate) signers: Vec<Arc<LocalSigner>>,
     pub(crate) authority: Arc<Authority<FileAuthorityStore>>,
+    /// The Solana key's signers exchange rounds over Commonware.
+    pub(crate) commonware: bool,
 }
 
 impl LocalSigners {
@@ -125,6 +127,7 @@ impl SignerDomains for LocalSigners {
     }
 
     fn deployment(&self) -> String {
-        "DEVELOPMENT: every signer runs co-resident in this one local-stack process. There are no independent trust domains; the install's operator credential stands in for each signer's domain operator.".into()
+        let network = if self.commonware { " The Solana or Singularity key's signers exchange signing rounds as separate Commonware nodes on 127.0.0.1." } else { "" };
+        format!("DEVELOPMENT: every signer runs co-resident in this one local-stack process. There are no independent trust domains; the install's operator credential stands in for each signer's domain operator.{network}")
     }
 }

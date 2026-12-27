@@ -18,8 +18,9 @@ type Chain = "evm" | "solana" | "bitcoin" | "xrpl";
 export type PublicNetwork = {
   chain: Chain;
   name: string;
-  /** Explorer origin and path prefix, without a trailing slash. */
-  explorer: string;
+  /** Explorer origin and path prefix, without a trailing slash; `null` when
+   * the network has none. */
+  explorer: string | null;
   /** Query string every explorer URL needs, such as `?cluster=devnet`. */
   explorerQuery: string;
   /** Explorer path segments for an address and a transaction, when not
@@ -54,6 +55,14 @@ export const publicNetworks: Record<string, PublicNetwork> = {
       { label: "Devnet USDC faucet", url: "https://faucet.circle.com" },
     ],
   },
+  // shortcut: named by the internal chain's current genesis, update it when that chain is reset.
+  "solana-48e8a6FH": {
+    chain: "solana",
+    name: "Singularity",
+    explorer: null,
+    explorerQuery: "",
+    faucets: [],
+  },
   "bitcoin-signet": {
     chain: "bitcoin",
     name: "Bitcoin signet",
@@ -73,7 +82,7 @@ export const publicNetworks: Record<string, PublicNetwork> = {
 
 function link(networkId: string, path: string) {
   const n = publicNetworks[networkId];
-  return n ? `${n.explorer}/${path}${n.explorerQuery}` : null;
+  return n?.explorer ? `${n.explorer}/${path}${n.explorerQuery}` : null;
 }
 
 /**

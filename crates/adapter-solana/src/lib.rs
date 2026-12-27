@@ -669,8 +669,10 @@ fn decode_message(msg: &Message, message_bytes: &[u8], ctx: &VerifyContext<'_>, 
     let price = cu_price.unwrap_or(0);
     let priority = (unit_limit as u128 * price as u128).div_ceil(1_000_000);
     let sig_fee = msg.header.num_required_signatures as u128 * lamports_per_signature as u128;
+    let unit_fee = if ev.items.contains_key(KEY_LAMPORTS_PER_COMPUTE_UNIT) { get_u64(ev, KEY_LAMPORTS_PER_COMPUTE_UNIT)? } else { 0 };
     let max_fee = sig_fee
-        .checked_add(priority)
+        .checked_add(unit_limit as u128 * unit_fee as u128)
+        .and_then(|x| x.checked_add(priority))
         .and_then(|x| x.checked_add(rent as u128))
         .ok_or_else(|| OicError::unverifiable("fee computation overflows"))?;
     let priority_u64 = u64::try_from(priority).map_err(|_| OicError::unverifiable("priority fee exceeds u64"))?;
@@ -859,7 +861,7 @@ impl ChainAdapter for SolanaAdapter {
                 does not conflict with the earlier candidate; a durable-nonce message reserves SolanaDurableNonce{network_id, \
                 nonce_account, nonce_value}, which every message signed against that stored value shares"
                 .to_string(),
-            fee_accounting: "max fee = num_signatures * lamports_per_signature + ceil(cu_limit * cu_price / 1e6) + token-account rent \
+            fee_accounting: "max fee = num_signatures * lamports_per_signature + cu_limit * lamports_per_compute_unit (0 on Solana) + ceil(cu_limit * cu_price / 1e6) + token-account rent \
                 when an ATA is created; cu_limit defaults to 200000 per non-compute-budget instruction capped at 1400000; checked u128"
                 .to_string(),
             replacement_rules: REPLACEMENT_RULE.to_string(),

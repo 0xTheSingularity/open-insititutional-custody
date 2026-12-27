@@ -15,7 +15,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { CircleAlert, Info, KeyRound, Wallet } from "lucide-react";
-import { AuditNotice, NetworkBadge } from "@/components/custody-notice";
+import { NetworkBadge } from "@/components/custody-notice";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -272,10 +272,9 @@ export function SuperWalletView({
         </h2>
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <NetworkBadge network={demo ? "sample" : "simulator"} detail={network?.label} />
-          <AuditNotice />
         </div>
       </div>
-      <nav aria-label="Super wallet" className="-mx-1 flex gap-1 overflow-x-auto px-1 pb-1">
+      <nav aria-label="Super wallet" className="flex flex-wrap gap-1">
         {WALLET_TABS.map((item) => (
           <Button
             key={item.slug}

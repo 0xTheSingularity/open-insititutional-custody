@@ -82,7 +82,12 @@ pub(crate) fn protect_files(path: &Path) -> OicResult<()> {
     for entry in fs::read_dir(path).map_err(io)? {
         let entry = entry.map_err(io)?;
         if entry.file_type().map_err(io)?.is_file() {
-            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600)).map_err(io)?;
+            match fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o600)) {
+                // Running signers replace files through temporary ones, which
+                // can be gone again by now.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                done => done.map_err(io)?,
+            }
         }
     }
     Ok(())

@@ -56,6 +56,7 @@ function upstreamPath(path: string, method: string): string | null {
   if (method === "GET" && path === "signers") return "/v1/signers";
   if (method === "GET" && path === "recovery-drills") return "/v1/recovery-drills";
   if (method === "GET" && path === "signer-trust") return "/v1/signer-trust";
+  if (method === "GET" && path === "approval-credentials") return "/v1/approval-credentials";
   if (method === "POST" && path === "intents") return "/v1/intents";
   if (method === "POST" && path === "approval-credentials/retirements")
     return "/v1/approval-credentials/retirements";

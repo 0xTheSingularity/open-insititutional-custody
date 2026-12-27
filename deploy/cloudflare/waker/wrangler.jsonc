@@ -1,0 +1,15 @@
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "oic-waker",
+  "main": "waker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  // Set these to the wallet's own host names, zone and server.
+  "routes": [
+    { "pattern": "wallet.example.com/*", "zone_name": "example.com" },
+    { "pattern": "approve.wallet.example.com/*", "zone_name": "example.com" }
+  ],
+  "vars": { "GCP_INSTANCE": "projects/PROJECT/zones/ZONE/instances/oic-wallet" }
+}

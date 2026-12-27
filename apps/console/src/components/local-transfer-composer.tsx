@@ -2,9 +2,9 @@
 
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { ArrowDown, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { TokenIcon } from "@/components/network-mark";
 import {
   Select,
   SelectContent,
@@ -21,7 +21,9 @@ import {
 } from "@/components/ui/card";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Amount } from "@/components/amount";
+import { cn } from "@/lib/utils";
 import { custodyRequest } from "@/lib/custody-client";
+import { publicNetworks } from "@/lib/networks";
 import {
   assetIdentity,
   readIntentIds,
@@ -71,21 +73,26 @@ export function LocalTransferComposer({
     catalog.wallets.find(
       (w) => w.active && w.chain_wallet_id === initialWallet,
     )?.chain_wallet_id ??
+      catalog.wallets.find(
+        (w) => w.active && publicNetworks[w.network_id]?.name === "Singularity",
+      )?.chain_wallet_id ??
       catalog.wallets.find((w) => w.active)?.chain_wallet_id ??
       "",
   );
   const wallet = catalog.wallets.find((w) => w.chain_wallet_id === walletId);
-  // Sendable assets on the wallet's network, native coin first; watch-only
+  // Sendable assets on a wallet's network, native coin first; watch-only
   // tokens, and tokens the running signers have not loaded yet, are never
   // offered.
-  const assets = catalog.assets
-    .filter(
-      (a) =>
-        a.network_id === wallet?.network_id &&
-        a.behavior === "standard" &&
-        signerReady(catalog, a.asset_id),
-    )
-    .sort((a, b) => Number(b.asset === "native") - Number(a.asset === "native"));
+  const sendable = (networkId: string | undefined) =>
+    catalog.assets
+      .filter(
+        (a) =>
+          a.network_id === networkId &&
+          a.behavior === "standard" &&
+          signerReady(catalog, a.asset_id),
+      )
+      .sort((a, b) => Number(b.asset === "native") - Number(a.asset === "native"));
+  const assets = sendable(wallet?.network_id);
   const native = assets.find((a) => a.asset === "native");
   const [assetId, setAssetId] = useState(initialAsset ?? "");
   const asset = assets.find((a) => a.asset_id === assetId) ?? assets[0];
@@ -277,8 +284,14 @@ export function LocalTransferComposer({
     catalog.assets.find(
       (a) => a.asset_id === shown.intent.operation.asset_transfer.asset_id,
     );
+  const networkName = (id: string) => publicNetworks[id]?.name ?? id;
+  const fieldClass =
+    "w-full min-w-0 bg-transparent text-base outline-none placeholder:text-muted-foreground disabled:opacity-50";
+  const panel =
+    "block bg-muted p-4 outline-ring focus-within:outline-2";
   return (
-    <div className="space-y-6">
+    <div className="mx-auto w-full max-w-[30rem] space-y-4">
+      {!shown && <h2 className="text-3xl font-medium">Send</h2>}
       {error && (
         <Alert variant="destructive" role="alert">
           <AlertTitle>Request paused</AlertTitle>
@@ -286,20 +299,23 @@ export function LocalTransferComposer({
         </Alert>
       )}
       {pending ? (
-        <Card>
+        <Card className="border [--card-inset:--spacing(5)]">
           <CardHeader>
             <CardTitle>
               <h2>
                 {accepted || saved
-                  ? "Intent recorded"
+                  ? "Transfer created"
                   : "Request identity retained; outcome not confirmed"}
               </h2>
             </CardTitle>
             <CardDescription>
               {legacy &&
                 "Kept by the previous console version under the installation's shared proposer; new requests from this browser wait until it is reconciled. "}
-              No automatic retry or replacement is offered. Reload custody state
-              to find this exact intent, including after a process restart.
+              {accepted || saved
+                ? pending.intent.constraints.approval_mode === "bounded_direct_transfer"
+                  ? "It can be approved for 24 hours, and sends itself once it has every approval."
+                  : "It needs an approval next, within a couple of minutes. Open it to continue."
+                : "No automatic retry or replacement is offered. Reload custody state to find this exact intent, including after a process restart."}
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-5">
@@ -315,12 +331,13 @@ export function LocalTransferComposer({
                 asset={shownAsset}
               />
             )}
-            <div className="flex flex-wrap gap-3">
+            <div className="flex flex-wrap gap-3 pt-2">
               <Button asChild>
                 <Link
                   href={`/transfers/${encodeURIComponent(pending.intent.intent_id)}`}
                 >
-                  Inspect retained intent
+                  {accepted || saved ? "Open transfer" : "Inspect retained intent"}
+                  <ArrowRight aria-hidden="true" />
                 </Link>
               </Button>
               <Button
@@ -340,234 +357,228 @@ export function LocalTransferComposer({
           </CardContent>
         </Card>
       ) : !shown ? (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              <h2>New local transfer</h2>
-            </CardTitle>
-            <CardDescription>
-              Use test funds only. The backend builds the candidate; a separate
-              approver verifies it before submission.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              className="space-y-6"
-              onSubmit={(event) => {
-                event.preventDefault();
-                setError("");
-                try {
-                  setReview(
-                    prepareIntent(
-                      catalog,
-                      holdings,
-                      {
-                        walletId,
-                        destination: destination
-                          ? `${destination.destination_id}:${destination.version}`
-                          : "",
-                        amount,
-                        fee,
-                        reference,
-                        assetId: asset?.asset_id,
-                      },
-                      records.map((r) => r.intent.external_reference),
-                      `console-${crypto.randomUUID()}`,
-                      Math.floor(Date.now() / 1000),
-                      proposer,
-                    ),
-                  );
-                  requestAnimationFrame(() => heading.current?.focus());
-                } catch (e) {
-                  setError((e as Error).message);
-                }
+        <form
+          className="space-y-1"
+          onSubmit={(event) => {
+            event.preventDefault();
+            setError("");
+            try {
+              setReview(
+                prepareIntent(
+                  catalog,
+                  holdings,
+                  {
+                    walletId,
+                    destination: destination
+                      ? `${destination.destination_id}:${destination.version}`
+                      : "",
+                    amount,
+                    fee,
+                    reference,
+                    assetId: asset?.asset_id,
+                  },
+                  records.map((r) => r.intent.external_reference),
+                  `console-${crypto.randomUUID()}`,
+                  Math.floor(Date.now() / 1000),
+                  proposer,
+                ),
+              );
+              requestAnimationFrame(() => heading.current?.focus());
+            } catch (e) {
+              setError((e as Error).message);
+            }
+          }}
+        >
+          <div className="border outline-ring focus-within:outline-2">
+            <label htmlFor="local-amount" className="block px-5 pt-5 text-muted-foreground">
+              You&apos;re sending
+            </label>
+            <input
+              id="local-amount"
+              className={cn(
+                "block w-full bg-transparent px-5 pt-8 pb-2 text-center leading-tight font-medium outline-none placeholder:text-muted-foreground/60",
+                amount.length > 16 ? "text-2xl" : amount.length > 9 ? "text-4xl" : "text-6xl",
+              )}
+              inputMode="decimal"
+              autoComplete="off"
+              placeholder="0"
+              aria-describedby="local-available"
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              disabled={disabled}
+              maxLength={100}
+              required
+            />
+            <p id="local-available" className="px-5 pb-8 text-center text-sm text-muted-foreground">
+              {asset && availableOf(asset.asset_id) !== undefined ? (
+                <>
+                  <Amount units={availableOf(asset.asset_id)!} asset={asset} /> available
+                </>
+              ) : (
+                "No reconciled holding yet"
+              )}
+              <span className="block">At most {asset?.decimals} decimals. Never rounded.</span>
+            </p>
+            <Select
+              value={asset && wallet ? `${wallet.chain_wallet_id}|${asset.asset_id}` : ""}
+              disabled={disabled}
+              onValueChange={(value) => {
+                const [nextWallet, nextAsset] = value.split("|");
+                if (nextWallet !== walletId) setFee("");
+                setWalletId(nextWallet);
+                setAssetId(nextAsset);
+                setDestinationId("");
+                setAmount("");
               }}
             >
-              <div className="grid gap-6 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="local-wallet">Source wallet</Label>
-                  <Select
-                    value={walletId}
-                    disabled={disabled}
-                    onValueChange={(value) => {
-                      setWalletId(value);
-                      setAssetId("");
-                      setDestinationId("");
-                      setAmount("");
-                      setFee("");
-                    }}
-                  >
-                    <SelectTrigger id="local-wallet" className="w-full">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {catalog.wallets
-                        .filter((w) => w.active)
-                        .map((w) => (
-                          <SelectItem
-                            key={w.chain_wallet_id}
-                            value={w.chain_wallet_id}
-                          >
-                            {w.chain_wallet_id} · {w.network_id}
-                          </SelectItem>
-                        ))}
-                    </SelectContent>
-                  </Select>
-                  <code className="block text-xs break-all">
-                    {wallet?.address_display}
-                  </code>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="local-destination">
-                    Versioned beneficiary
-                  </Label>
-                  <Select
-                    value={
-                      destination
-                        ? `${destination.destination_id}:${destination.version}`
-                        : ""
-                    }
-                    disabled={disabled}
-                    onValueChange={setDestinationId}
-                  >
-                    <SelectTrigger id="local-destination" className="w-full">
-                      <SelectValue placeholder="No enrolled destination" />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {destinations.map((d) => (
-                        <SelectItem
-                          key={`${d.destination_id}:${d.version}`}
-                          value={`${d.destination_id}:${d.version}`}
-                        >
-                          {d.display_name} · v{d.version}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  <code className="block text-xs break-all">
-                    {destination?.address_display}
-                  </code>
-                </div>
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="local-asset">Token</Label>
-                <Select
-                  value={asset?.asset_id ?? ""}
-                  disabled={disabled}
-                  onValueChange={(value) => {
-                    setAssetId(value);
-                    setDestinationId("");
-                    setAmount("");
-                  }}
-                >
-                  <SelectTrigger id="local-asset" className="w-full sm:w-1/2">
-                    <SelectValue placeholder="No enrolled asset" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {assets.map((a) => (
-                      <SelectItem key={a.asset_id} value={a.asset_id}>
-                        {a.symbol} · {assetIdentity(a.asset).standard} ·{" "}
-                        {a.decimals} decimals
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {asset && (
-                  <p className="text-xs text-muted-foreground">
-                    {availableOf(asset.asset_id) !== undefined ? (
-                      <>
-                        <Amount
-                          units={availableOf(asset.asset_id)!}
-                          asset={asset}
-                        />{" "}
-                        available.
-                      </>
-                    ) : (
-                      "No reconciled holding yet."
-                    )}
-                    {asset.asset !== "native" &&
-                      ` Fees are paid in ${native?.symbol ?? "the native coin"}.`}
-                  </p>
-                )}
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="local-reference">Business reference</Label>
-                <Input
-                  id="local-reference"
-                  className="h-11"
-                  value={reference}
-                  onChange={(e) => setReference(e.target.value)}
-                  maxLength={80}
-                  required
-                  placeholder="LOCAL-TRIAL-001"
-                />
-              </div>
-              <div className="grid gap-6 sm:grid-cols-2">
-                <div className="space-y-2">
-                  <Label htmlFor="local-amount">Amount ({asset?.symbol})</Label>
-                  <Input
-                    id="local-amount"
-                    className="h-11"
-                    inputMode="decimal"
-                    value={amount}
-                    onChange={(e) => setAmount(e.target.value)}
-                    maxLength={100}
-                    required
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    At most {asset?.decimals} decimals. Never rounded.
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <Label htmlFor="local-fee">
-                    Maximum network fee ({native?.symbol})
-                  </Label>
-                  <Input
-                    id="local-fee"
-                    className="h-11"
-                    inputMode="decimal"
-                    value={fee}
-                    onChange={(e) => setFee(e.target.value)}
-                    maxLength={100}
-                    required
-                  />
-                  <p className="text-xs text-muted-foreground">
-                    A ceiling, not an estimate, in {native?.symbol} with at most{" "}
-                    {native?.decimals} decimals. Fees come from the native
-                    balance.
-                  </p>
-                </div>
-              </div>
-              <p className="text-sm text-muted-foreground">
-                Purpose: settlement · exact-candidate approval · at most one
-                successful payment. Catalog policy {catalog.policy.policy_id},
-                epoch {catalog.policy.policy_epoch}. Policy allowance and
-                evidence freshness are evaluated by the backend.
-              </p>
-              <Button
-                type="submit"
-                disabled={disabled || !loaded || storageFailed || !destination}
+              <SelectTrigger
+                id="local-asset"
+                aria-label="Token and network"
+                className="h-auto! w-full border-0 border-t border-t-border bg-transparent px-4 py-3.5 text-left text-base hover:bg-muted"
               >
-                Review local request
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
+                <SelectValue placeholder="No enrolled asset" />
+              </SelectTrigger>
+              <SelectContent position="popper" className="max-h-96 p-1">
+                {catalog.wallets
+                  .filter((w) => w.active)
+                  .flatMap((w) =>
+                    sendable(w.network_id).map((a) => (
+                      <SelectItem
+                        key={`${w.chain_wallet_id}|${a.asset_id}`}
+                        value={`${w.chain_wallet_id}|${a.asset_id}`}
+                        className="py-2"
+                      >
+                        <span className="flex items-center gap-3">
+                          <TokenIcon asset={a} />
+                          <span>
+                            <span className="block text-base font-medium">{a.symbol}</span>
+                            <span className="block text-xs text-muted-foreground">
+                              {networkName(w.network_id)} · {assetIdentity(a.asset).standard} · {w.chain_wallet_id}
+                            </span>
+                          </span>
+                        </span>
+                      </SelectItem>
+                    )),
+                  )}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className={panel}>
+            <span id="local-destination-label" className="text-sm text-muted-foreground">
+              To
+            </span>
+            <Select
+              value={destination ? `${destination.destination_id}:${destination.version}` : ""}
+              disabled={disabled}
+              onValueChange={setDestinationId}
+            >
+              <SelectTrigger
+                id="local-destination"
+                aria-labelledby="local-destination-label local-destination"
+                className="mt-1 h-auto! w-full rounded-lg border-0 bg-transparent p-0 text-left text-lg leading-snug font-medium whitespace-normal *:data-[slot=select-value]:line-clamp-none"
+              >
+                <SelectValue placeholder="No allowed address on this network" />
+              </SelectTrigger>
+              <SelectContent position="popper" className="p-1">
+                {destinations.map((d) => (
+                  <SelectItem
+                    key={`${d.destination_id}:${d.version}`}
+                    value={`${d.destination_id}:${d.version}`}
+                    className="py-2"
+                  >
+                    {d.display_name} · v{d.version}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <code className="mt-1 block font-mono text-xs break-all text-muted-foreground">
+              {destination?.address_display}
+            </code>
+          </div>
+          <label className={panel}>
+            <span className="text-sm text-muted-foreground">Reference</span>
+            <input
+              className={cn(fieldClass, "mt-1")}
+              value={reference}
+              onChange={(e) => setReference(e.target.value)}
+              disabled={disabled}
+              maxLength={80}
+              required
+              placeholder="Invoice or reason, used once"
+            />
+          </label>
+          <label className={panel}>
+            <span className="text-sm text-muted-foreground">Most you will pay in network fees</span>
+            <span className="mt-1 flex items-center gap-3">
+              <input
+                className={fieldClass}
+                inputMode="decimal"
+                autoComplete="off"
+                placeholder="0"
+                aria-describedby="local-fee-help"
+                value={fee}
+                onChange={(e) => setFee(e.target.value)}
+                disabled={disabled}
+                maxLength={100}
+                required
+              />
+              <span className="font-medium">{native?.symbol}</span>
+            </span>
+            <span id="local-fee-help" className="mt-1 block text-xs text-muted-foreground">
+              A ceiling, not an estimate, with at most {native?.decimals} decimals. Paid from the {native?.symbol} balance.
+            </span>
+          </label>
+          <Button
+            type="submit"
+            size="lg"
+            className="w-full"
+            disabled={disabled || !loaded || storageFailed || !destination}
+          >
+            Review
+            <ArrowRight aria-hidden="true" />
+          </Button>
+          <details className="px-2 pt-3 text-sm text-muted-foreground">
+            <summary className="cursor-pointer hover:text-foreground">What the wallet checks</summary>
+            <p className="mt-2">
+              The wallet builds the transaction, and a separate Approver checks
+              it before it can be submitted. Purpose: settlement ·
+              exact-candidate approval · at most one successful payment. Catalog
+              policy {catalog.policy.policy_id}, epoch{" "}
+              {catalog.policy.policy_epoch}. Policy allowance and evidence
+              freshness are evaluated by the backend.
+            </p>
+            <p className="mt-2 break-all">
+              Sending from {wallet?.chain_wallet_id}: {wallet?.address_display}
+            </p>
+          </details>
+        </form>
       ) : (
-        <Card>
-          <CardHeader>
-            <CardTitle>
-              <h2 ref={heading} tabIndex={-1} className="outline-none">
-                Review immutable request
-              </h2>
-            </CardTitle>
-            <CardDescription>
-              Creating a request does not sign, approve or submit the payment.
-              Review the backend package independently afterwards.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-6">
-            <dl className="grid gap-6 text-sm sm:grid-cols-2">
+        <div className="space-y-1">
+          <h2 ref={heading} tabIndex={-1} className="pb-3 text-3xl font-medium outline-none">
+            Review transfer
+          </h2>
+          <div className="space-y-6 border p-5">
+            {shownAsset && (
+              <div className="flex items-center justify-between gap-4">
+                <span className="min-w-0">
+                  <span className="block text-sm text-muted-foreground">You&apos;re sending</span>
+                  <Amount
+                    units={shown.intent.operation.asset_transfer.amount_base_units}
+                    asset={shownAsset}
+                    className="text-3xl font-medium"
+                  />
+                </span>
+                <TokenIcon asset={shownAsset} className="size-11" />
+              </div>
+            )}
+            <ArrowDown className="size-5 text-muted-foreground" aria-hidden="true" />
+            <div>
+              <p className="text-sm text-muted-foreground">To</p>
+              <p className="text-xl font-medium">{destination?.display_name}</p>
+              <p className="mt-1 font-mono text-xs break-all">{destination?.address_display}</p>
+            </div>
+          </div>
+          <dl className="space-y-3 bg-muted p-5 text-sm">
               {[
                 [
                   "Institution / environment",
@@ -608,35 +619,29 @@ export function LocalTransferComposer({
                   shown.intent.intent_id,
                 ],
               ].map(([label, value]) => (
-                <div key={label} className="min-w-0">
+                <div key={label} className="grid gap-x-4 gap-y-0.5 sm:grid-cols-[11rem_1fr]">
                   <dt className="text-muted-foreground">{label}</dt>
-                  <dd className="mt-2 break-all">{value}</dd>
+                  <dd className="break-all">{value}</dd>
                 </div>
               ))}
-            </dl>
-            {shownAsset && (
-              <Amount
-                units={shown.intent.operation.asset_transfer.amount_base_units}
-                asset={shownAsset}
-              />
-            )}
-            <div className="flex flex-wrap gap-3">
-              <Button
-                variant="outline"
-                disabled={busy}
-                onClick={() => setReview(null)}
-              >
-                Edit before creation
-              </Button>
-              <Button
-                disabled={disabled || busy || storageFailed}
-                onClick={() => void create()}
-              >
-                Create local intent
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+          </dl>
+          <Button
+            size="lg"
+            className="w-full"
+            disabled={disabled || busy || storageFailed}
+            onClick={() => void create()}
+          >
+            Create transfer
+            <ArrowRight aria-hidden="true" />
+          </Button>
+          <Button variant="outline" className="h-12 w-full" disabled={busy} onClick={() => setReview(null)}>
+            Edit before creation
+          </Button>
+          <p className="px-2 pt-3 text-sm text-muted-foreground">
+            Creating a request does not sign, approve or submit the payment.
+            Review the backend package independently afterwards.
+          </p>
+        </div>
       )}
     </div>
   );

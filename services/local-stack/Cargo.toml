@@ -35,6 +35,13 @@ oic-service-coordinator.workspace = true
 oic-service-broadcaster.workspace = true
 oic-service-reconciler.workspace = true
 oic-service-api.workspace = true
+oic-audit.workspace = true
+oic-membership.workspace = true
+oic-node.workspace = true
+oic-peer-wire.workspace = true
+oic-service-signer-core.workspace = true
+oic-service-signer-net.workspace = true
+commonware-runtime = "=2026.9.0"
 parking_lot.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
@@ -52,6 +59,7 @@ fs2 = "=0.4.3"
 rusqlite = { version = "=0.38.0", features = ["bundled"] }
 tempfile.workspace = true
 oic-webauthn.workspace = true
+oic-approval-web = { path = "../../apps/approval-web" }
 p256 = { version = "0.13.2", default-features = false, features = ["ecdsa", "std"] }
 base64 = "0.22"
 sha2.workspace = true

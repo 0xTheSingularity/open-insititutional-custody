@@ -94,7 +94,7 @@ export function TreasuryView({ treasury }: { treasury: SampleTreasury }) {
             </CardDescription>
           </CardHeader>
           <CardContent className="px-0">
-            <ul className="divide-y overflow-hidden rounded-xl border">
+            <ul className="divide-y overflow-hidden border">
               {tasks.map((transfer) => (
                 <li key={transfer.id}>
                   <Link
@@ -189,7 +189,7 @@ export function TreasuryView({ treasury }: { treasury: SampleTreasury }) {
           <p className="mb-3 text-xs text-muted-foreground lg:hidden">
             Scroll the table horizontally to inspect every amount.
           </p>
-          <div className="overflow-hidden rounded-xl border">
+          <div className="overflow-hidden border">
             <Table>
               <TableCaption className="px-4 pb-4 text-left">
                 Illustrative native assets only. Available amounts are not

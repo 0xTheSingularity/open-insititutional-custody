@@ -42,6 +42,10 @@ enum Command {
         /// unless the compiled, reviewed gate enables it.
         #[arg(long, default_value = "simulator", value_parser = ["simulator", "testnet", "mainnet"])]
         network: String,
+        /// Different people who must approve each transfer (`testnet` and
+        /// `mainnet`). With 2, add two people's approval keys before sending.
+        #[arg(long, default_value_t = 1)]
+        required_approvals: u8,
     },
     /// Run (once) the testnet 2-of-3 key ceremonies and print the funding
     /// addresses as JSON. Later runs print the same addresses.
@@ -111,6 +115,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             handoff,
             approver_public_key,
             network,
+            required_approvals,
         } => {
             use oic_service_local_stack::{bootstrap_live, profile_label, NetworkKind};
             let key: [u8; 32] = hex::decode(approver_public_key)?
@@ -123,9 +128,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             tokio::task::spawn_blocking(move || {
                 if kind == NetworkKind::Simulator {
+                    if required_approvals != 1 {
+                        return Err(oic_domain_types::OicError::invalid_request("--required-approvals needs --network testnet"));
+                    }
                     bootstrap(&state, &handoff, key)
                 } else {
-                    bootstrap_live(&state, &handoff, key, kind)
+                    bootstrap_live(&state, &handoff, key, kind, required_approvals)
                 }
             })
             .await??;

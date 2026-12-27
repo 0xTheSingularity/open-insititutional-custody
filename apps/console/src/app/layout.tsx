@@ -2,14 +2,13 @@ import type { Metadata } from "next";
 import { headers } from "next/headers";
 import { ThemeProvider } from "next-themes";
 import type { ReactNode } from "react";
-import { IBM_Plex_Sans, Montserrat } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import { cn } from "@/lib/utils";
 
-// Fonts of shadcn preset b6nq9FmNO4. next/font downloads them at build time
-// and serves them from this origin; the browser makes no Google request.
-const heading = Montserrat({ subsets: ["latin"], variable: "--font-heading" });
-const sans = IBM_Plex_Sans({ subsets: ["latin"], variable: "--font-sans" });
+// Geist, the Singularity Markets face, self-hosted (SIL OFL, see ./fonts).
+const sans = localFont({ src: "./fonts/geist-latin-wght-normal.woff2", variable: "--font-sans", weight: "100 900" });
+const mono = localFont({ src: "./fonts/geist-mono-latin-wght-normal.woff2", variable: "--font-mono-face", weight: "100 900" });
 
 // The request CSP nonce must cover Next's inline hydration scripts.
 export const dynamic = "force-dynamic";
@@ -32,7 +31,7 @@ export default async function RootLayout({
   return (
     <html
       lang="en"
-      className={cn("font-sans", sans.variable, heading.variable)}
+      className={cn("font-sans", sans.variable, mono.variable)}
       suppressHydrationWarning
     >
       <body className="antialiased">

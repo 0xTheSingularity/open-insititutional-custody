@@ -13,7 +13,7 @@
 
 use oic_adapter_solana::address::{to_base58, Pubkey, SYSTEM_PROGRAM_ID};
 use oic_adapter_solana::evidence::{
-    get_hash, get_tx_observation, get_u64, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
+    get_hash, get_tx_observation, get_u64, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_COMPUTE_UNIT, KEY_LAMPORTS_PER_SIGNATURE,
     KEY_RECENT_BLOCKHASH, KEY_RENT_TOKEN_ACCOUNT,
 };
 use oic_adapter_solana::message::{CompiledInstruction, Message, MessageHeader, MessageVersion, Transaction};
@@ -398,6 +398,64 @@ fn real_validator_frost_2_of_3_native_transfer() {
         fee_paid,
         balance
     );
+}
+
+/// A FROST 2-of-3 wallet receives SING from the faucet of a Singularity
+/// practice chain and sends half of it on. Point `OIC_SINGULARITY_RPC` at a
+/// practice node (EVM chain id 17743); release-0 is refused as a mainnet.
+///
+/// Verify: `OIC_SINGULARITY_RPC=http://127.0.0.1:18899 cargo test -p oic-service-chain-rpc --test solana_validator singularity -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a Singularity practice node with a faucet"]
+fn singularity_frost_2_of_3_native_transfer() {
+    let url = std::env::var("OIC_SINGULARITY_RPC").expect("OIC_SINGULARITY_RPC");
+    let client = SolanaRpcClient::connect(SolanaRpcConfig::development(&url)).unwrap();
+    let providers: Vec<FrostEd25519Provider> = (0..3)
+        .map(|i| FrostEd25519Provider::new(ParticipantId::unchecked(format!("signer-{i}")), rand::random(), Box::new(StdRng::from_entropy())).unwrap())
+        .collect();
+    let dkg = run_dkg(&providers.iter().collect::<Vec<_>>(), &ceremony(&providers)).unwrap();
+    let custody: Pubkey = dkg.descriptor.public_key.bytes.as_slice().try_into().unwrap();
+    let beneficiary: Pubkey = rand::random();
+
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "requestAirdrop", "params": [to_base58(&custody), TRANSFER_LAMPORTS] });
+    let reply: serde_json::Value = reqwest::blocking::Client::new().post(&url).json(&body).send().unwrap().json().unwrap();
+    assert!(reply["result"].is_string(), "the faucet refused: {reply}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while settled_balance(&client, &custody) != TRANSFER_LAMPORTS as u128 {
+        assert!(Instant::now() < deadline, "the faucet payment never arrived");
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    let amount = TRANSFER_LAMPORTS / 2;
+    let build = client.build_evidence(&[], &[], Commitment::Latest).unwrap();
+    let message = transfer_message(custody, beneficiary, amount, get_hash(&build, KEY_RECENT_BLOCKHASH).unwrap()).encode();
+    let signature = frost_sign([&providers[0], &providers[2]], &message);
+    let mut wire = vec![1u8];
+    wire.extend_from_slice(&signature);
+    wire.extend_from_slice(&message);
+    let signed = SignedTransaction {
+        candidate_id: CandidateId::unchecked("singularity-1"),
+        candidate_revision: 1,
+        signed_bytes: Bytes(wire),
+        chain_tx_id: oic_chain_simulator::solana::tx_id(&signature),
+    };
+    let tx_id = client.submit(&signed).unwrap();
+    let obs = get_tx_observation(&wait_observed(&client, &tx_id, &signature), &signature).unwrap();
+    assert!(obs.success, "{:?}", obs.err);
+    // A plain transfer uses 450 compute units; the wallet budgets for 200,000.
+    let expected = get_u64(&build, KEY_LAMPORTS_PER_SIGNATURE).unwrap() + 450 * get_u64(&build, KEY_LAMPORTS_PER_COMPUTE_UNIT).unwrap();
+    assert_eq!(obs.fee, expected);
+
+    let block = BlockSource::block(&client, obs.slot).unwrap();
+    let leg = |address: &Pubkey, kind: EffectKind| {
+        block.effects.iter().find(|e| e.tx_id == tx_id && e.kind == kind && e.address.as_slice() == address.as_slice()).map(|e| e.amount.0)
+    };
+    assert_eq!(leg(&custody, EffectKind::Transfer), Some(amount as u128));
+    assert_eq!(leg(&beneficiary, EffectKind::Transfer), Some(amount as u128));
+    assert_eq!(leg(&custody, EffectKind::Fee), Some(obs.fee as u128));
+    assert_eq!(settled_balance(&client, &beneficiary), amount as u128);
+    assert_eq!(settled_balance(&client, &custody), (TRANSFER_LAMPORTS - amount - obs.fee) as u128);
+    println!("singularity loop: custody={} tx={tx_id} slot={} fee={}", to_base58(&custody), obs.slot, obs.fee);
 }
 
 /// The observation appears once the transaction reaches `confirmed`.

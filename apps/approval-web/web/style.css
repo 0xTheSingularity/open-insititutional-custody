@@ -1,53 +1,80 @@
-/* Preset b6nq9FmNO4 dark tokens (apps/console globals.css). No web fonts:
-   the approver origin's CSP loads nothing from other origins. */
+/* The console's look (DESIGN.md), copied by hand: this page shares no files with
+   the console. Fonts are its own copies, served from this origin. */
+@font-face { font-family: Geist; src: url("/fonts/geist.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Geist Mono"; src: url("/fonts/geist-mono.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
 :root {
   color-scheme: dark;
-  --background: oklch(0.153 0.006 107.1);
-  --foreground: oklch(0.988 0.003 106.5);
-  --card: oklch(0.228 0.013 107.4);
-  --primary: oklch(0.432 0.095 166.913);
-  --primary-foreground: oklch(0.979 0.021 166.113);
-  --muted-foreground: oklch(0.737 0.021 106.9);
-  --destructive: oklch(0.704 0.191 22.216);
-  --success: #8bcead;
-  --warning: #edbb87;
-  --warning-surface: #29241d;
-  --warning-border: #796249;
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.58 0.031 107.3);
-  font-family: "IBM Plex Sans", ui-sans-serif, system-ui, sans-serif;
+  --background: #111615;
+  --foreground: #f4f8f7;
+  --card: #161d1c;
+  --muted: #222827;
+  --primary: #f4f8f7;
+  --primary-foreground: #111615;
+  --muted-foreground: #aab4b2;
+  --brand: #6dc3a9;
+  --deep: #1c4436;
+  --destructive: #ff8f85;
+  --success: #85e5b5;
+  --warning: #e8c382;
+  --border: #343c3a;
+  --input: #66726e;
+  --ring: #6dc3a9;
+  font-family: Geist, ui-sans-serif, system-ui, sans-serif;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--background); color: var(--foreground); line-height: 1.5; }
-.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 56px; padding: 6px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
-.notice { margin: 0; padding: 8px 24px; background: var(--warning-surface); border-bottom: 1px solid var(--warning-border); color: var(--warning); font-size: 14px; }
-main { max-width: 720px; margin: 0 auto; padding: 32px 24px 64px; }
-h1 { font-family: Montserrat, ui-sans-serif, system-ui, sans-serif; font-weight: 500; font-size: 32px; margin: 0 0 8px; }
-h2 { font-size: 16px; font-weight: 600; margin: 0; }
-.lead, .hint { color: var(--muted-foreground); }
-.hint { font-size: 13px; margin: 8px 0 0; }
-.card { background: var(--card); border-radius: 20px; padding: 20px; margin-top: 24px; box-shadow: 0 0 0 1px var(--border); }
+body { margin: 0; background: var(--background); color: var(--foreground); font-weight: 450; letter-spacing: -0.01em; line-height: 1.5; }
+.bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 64px; padding: 6px 20px; border-bottom: 1px solid var(--border); background: var(--card); }
+.brand { display: flex; align-items: center; gap: 12px; font-weight: 500; font-size: 16px; white-space: nowrap; }
+.brand svg { width: 26px; height: 26px; color: var(--brand); }
+main { max-width: 528px; margin: 0 auto; padding: 40px 24px 64px; }
+h1 { font-weight: 500; font-size: 30px; letter-spacing: -0.02em; line-height: 1.2; margin: 0; text-wrap: balance; }
+h2 { font-size: 16px; font-weight: 500; margin: 0; }
+p { margin: 0; }
+.muted, .hint { color: var(--muted-foreground); }
+.hint { font-size: 14px; margin-top: 12px; }
+#approve-reason { color: var(--destructive); }
+.lead { margin-top: 32px; }
+#status { margin: 12px 0 16px; min-height: 1.5em; color: var(--muted-foreground); }
+#status.ok { color: var(--success); }
+.panel { background: var(--muted); padding: 20px; margin-top: 4px; }
+.panel.outline { background: none; border: 1px solid var(--border); }
+.panel.deep { background: var(--deep); }
+.panel.deep p { margin-top: 8px; overflow-wrap: anywhere; }
 .row { display: flex; gap: 8px; align-items: center; }
 .spread { justify-content: space-between; flex-wrap: wrap; }
-label { display: block; font-size: 14px; font-weight: 500; margin: 12px 0 6px; }
-label.check { display: flex; gap: 8px; align-items: flex-start; font-weight: 400; }
-input:not([type=checkbox]) { flex: 1; width: 100%; height: 40px; padding: 0 12px; border-radius: 12px; border: 1px solid var(--input); background: transparent; color: inherit; font: inherit; }
-input:focus-visible, button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-button { height: 40px; padding: 0 18px; border: 0; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font: inherit; font-weight: 500; cursor: pointer; }
-form button { margin-top: 16px; width: 100%; }
-button:disabled { opacity: 0.5; cursor: not-allowed; }
-dl { display: grid; grid-template-columns: minmax(8rem, 12rem) 1fr; gap: 8px 16px; margin: 16px 0 0; }
-dt { color: var(--muted-foreground); font-size: 14px; }
+.amount { margin: 12px 0 4px; font-size: 48px; font-weight: 500; line-height: 1.1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.amount .muted { font-size: 28px; }
+.arrow { position: relative; display: grid; place-items: center; width: 48px; height: 48px; margin: -20px auto -24px; border: 4px solid var(--background); background: var(--muted); }
+.arrow svg { width: 20px; height: 20px; }
+.to { margin: 4px 0; font-size: 20px; font-weight: 500; overflow-wrap: anywhere; }
+.mono { font-family: "Geist Mono", ui-monospace, monospace; font-size: 14px; letter-spacing: 0; overflow-wrap: anywhere; }
+dl { display: grid; grid-template-columns: 10.5rem minmax(0, 1fr); gap: 10px 16px; margin: 16px 0 0; font-size: 14px; font-variant-numeric: tabular-nums; }
+dt { color: var(--muted-foreground); }
 dd { margin: 0; overflow-wrap: anywhere; }
-.mono { font-family: ui-monospace, monospace; font-size: 13px; }
-.badge { display: inline-flex; align-items: center; min-height: 28px; padding: 4px 12px; border-radius: 14px; box-shadow: 0 0 0 1px var(--border); font-size: 13px; line-height: 1.4; text-align: right; }
+dd.mono { font-size: 13px; }
+label { display: block; color: var(--muted-foreground); font-size: 14px; }
+label.check { display: flex; gap: 10px; align-items: flex-start; padding: 16px 0; color: inherit; font-size: 16px; }
+.field:focus-within { outline: 2px solid var(--ring); outline-offset: -2px; }
+.field input { width: 100%; height: 32px; margin-top: 4px; padding: 0; border: 0; border-radius: 0; outline: 0; background: none; color: inherit; font: inherit; font-size: 18px; }
+.field input::placeholder { color: var(--muted-foreground); opacity: 1; }
+input[type=checkbox] { accent-color: var(--brand); width: 18px; height: 18px; margin: 3px 0 0; flex: none; }
+button:focus-visible, input[type=checkbox]:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+button { width: 100%; height: 56px; margin-top: 4px; border: 0; border-radius: 0; background: var(--primary); color: var(--primary-foreground); font: inherit; font-size: 18px; font-weight: 500; cursor: pointer; }
+button:hover:not(:disabled) { background: color-mix(in srgb, var(--primary) 85%, var(--background)); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+.badge { display: inline-flex; align-items: center; min-height: 28px; padding: 4px 10px; border: 1px solid var(--border); font-size: 13px; line-height: 1.4; text-align: right; font-variant-numeric: tabular-nums; }
 .badge.warn { color: var(--warning); }
 .badge.bad, #status.bad { color: var(--destructive); }
-#status.ok { color: var(--success); }
-#status { margin: 16px 0 0; min-height: 1.5em; }
+#keys .hint { margin: 20px 0 12px; }
+/* The first key is the usual one; the others are backups. */
+#key-buttons button + button { background: var(--muted); color: var(--foreground); }
+#key-buttons button + button:hover:not(:disabled) { background: color-mix(in srgb, var(--muted) 85%, var(--foreground)); }
+/* While a transfer is open, picking another one comes after it. */
+#review:not([hidden]) ~ #pick, #done:not([hidden]) ~ #pick { margin-top: 40px; }
+#review:not([hidden]) ~ #pick button, #done:not([hidden]) ~ #pick button { background: var(--muted); color: var(--foreground); }
+::selection { background: var(--brand); color: var(--background); }
 @media (max-width: 560px) {
+  main { padding: 24px 16px 48px; }
   dl { grid-template-columns: 1fr; gap: 2px; }
-  dd { margin-bottom: 8px; }
-  .bar, .notice { padding-left: 16px; padding-right: 16px; }
+  dd { margin-bottom: 10px; }
 }

@@ -29,7 +29,7 @@ It installs the pinned Rust toolchain, wasm-bindgen and the console's
 packages when missing, builds everything, and on the first run asks once,
 at a hidden prompt, for a new approver passphrase. It then runs the key
 ceremony and bootstrap, starts the custody API (127.0.0.1:8787), the browser
-approver on its own origin (127.0.0.1:8788) and the console
+approver on its own origin (`localhost:8788`) and the console
 (127.0.0.1:4174), prints the console's one-time administrator code, and
 opens `http://localhost:4174/setup` (use `localhost`, not `127.0.0.1`:
 console passkeys belong to `localhost`). Later runs skip what is done and take
@@ -40,7 +40,13 @@ report and stop it.
   signet and the XRPL testnet; `OIC_NETWORK=simulator` uses local chains, for CI and offline work.
 - Without a terminal (CI, Amp orbs, Codespaces), set the
   `OIC_APPROVAL_PASSPHRASE` secret for the first run. The passphrase is
-  never stored; you type it again only in the approver page.
+  never stored; you type it again only in the approver page, and only until
+  the first approval key is enrolled.
+- People approve with a passkey, YubiKey or Ledger that they add under
+  **Approvals** in the console. Two Admins sign off each key. Solana,
+  Singularity and EVM transfers can be approved for 24 hours, and the console
+  sends them once they have every approval. Bitcoin and XRPL transfers still
+  need approval within a couple of minutes, then **Submit transfer**.
 - In an Amp orb, `amp orb services ensure` runs the same thing from
   `.amp/services.yaml` and prints portal URLs for the console and the
   approver.
@@ -104,7 +110,7 @@ Bootstrap creates private mode-0600 handoff files in `$INSTALL/handoff`:
 
 | File | Authority |
 | --- | --- |
-| `console.json`, `console.env` | Read, Propose, Submit for the local vault; no approval |
+| `console.json`, `console.env` | Read, Propose (also for the signed-in member), Submit and Manage users for the local vault; no approval |
 | `reader.json` | Read only |
 | `approval.json` | Read and ingest signed approval grants; not a signing key |
 | `administrator.json` | Read, Administer, Recover for the local vault: configuration proposals, vaults, wallet enrollment, freeze/halt routes; not an admin signature |
@@ -195,7 +201,8 @@ are separately labelled native faucets, not external deposits or approved
 treasury funding workflows. Each control requires a unique stable command ID;
 repeating that ID with the same contents is idempotent, different contents fail.
 
-**Timing matters.** A candidate embeds chain evidence with a short freshness
+**Timing matters** for the exact-candidate intents this command makes (the
+console's 24-hour transfers rebuild their candidate instead). A candidate embeds chain evidence with a short freshness
 window (60 seconds for the approver here; the policy allows 120). The window is
 measured from the evidence's `observed_at` timestamp, captured when the
 candidate is built at intent creation, and the evidence cannot be refreshed. If
@@ -364,7 +371,7 @@ simulators. No real RPC, tokens, arbitrary enrollment, production threshold ECDS
 distributed signer administration (the signer halt above is one process's
 stand-in for independent domains), supported FROST recovery ceremony (a
 recorded drill demonstrates signing without one halted FROST signer, not
-share recovery), SSO,
+share recovery),
 release packaging or complete RFC004 setup/migration UI is claimed. Simulator
 journal limits are 20,000 commands and approximately 60 MiB; each new mutation
 replays prior commands, so this is a bounded trial, not a scalable chain store.

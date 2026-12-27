@@ -117,6 +117,11 @@ impl Drop for Server {
 }
 impl Server {
     async fn start(install: &Installation, release_fault: bool) -> Self {
+        // A start is mostly durable writes (F_FULLFSYNC on macOS), about 80%
+        // of it after trust changes: 26 s there on a busy machine.
+        Self::start_on(install, release_fault, "in-process", Duration::from_secs(90)).await
+    }
+    async fn start_on(install: &Installation, release_fault: bool, signer_network: &str, budget: Duration) -> Self {
         let ready = install
             ._dir
             .path()
@@ -125,6 +130,7 @@ impl Server {
         let log = fs::File::create(&log_path).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_oic-local-stack"));
         command
+            .env("OIC_SIGNER_NETWORK", signer_network)
             .arg("start")
             .arg("--state")
             .arg(&install.state)
@@ -144,7 +150,7 @@ impl Server {
                 .build()
                 .unwrap(),
         };
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + budget;
         loop {
             if let Ok(bytes) = fs::read(&ready) {
                 if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
@@ -218,7 +224,7 @@ impl Server {
         if let Some(n) = amount {
             v["amount"] = json!(n.to_string());
         }
-        if action == "advance" {
+        if action.starts_with("advance") {
             v["blocks"] = json!(4);
         }
         self.ok(
@@ -255,12 +261,12 @@ fn chain_index(chain: &str) -> usize {
 }
 
 async fn prepare(install: &Installation, s: &Server, chain: &str, id: &str) -> IntentRecord {
-    prepare_with(install, s, chain, id, true).await
+    prepare_with(install, s, chain, id, true, None).await
 }
 
 /// As [`prepare`]; `fund_fees` false leaves the wallet with only the
 /// received amount, too little for the network fee ceiling.
-async fn prepare_with(install: &Installation, s: &Server, chain: &str, id: &str, fund_fees: bool) -> IntentRecord {
+async fn prepare_with(install: &Installation, s: &Server, chain: &str, id: &str, fund_fees: bool, payee: Option<&CounterpartyDestination>) -> IntentRecord {
     let token = install.token("console");
     let c = s.ok("GET", "/local/v1/catalog", &token, None).await;
     for forbidden in ["secrets", "sealed", "sealing", "token", "signing_key"] {
@@ -335,11 +341,17 @@ async fn prepare_with(install: &Installation, s: &Server, chain: &str, id: &str,
         s.control(install, chain, "funding-finality-next", "advance", None)
             .await;
     }
+    approved_intent(install, s, chain, id, payee).await
+}
+
+/// Propose and approve a payment of 1_234_567 from the wallet as it is now.
+async fn approved_intent(install: &Installation, s: &Server, chain: &str, id: &str, payee: Option<&CounterpartyDestination>) -> IntentRecord {
+    let token = install.token("console");
+    let c = s.ok("GET", "/local/v1/catalog", &token, None).await;
     let i = chain_index(chain);
     let wallet: ChainWallet = serde_json::from_value(c["wallets"][i].clone()).unwrap();
     let asset: Asset = serde_json::from_value(c["assets"][i].clone()).unwrap();
-    let dest: CounterpartyDestination =
-        serde_json::from_value(c["destinations"][i].clone()).unwrap();
+    let dest: CounterpartyDestination = payee.cloned().unwrap_or_else(|| serde_json::from_value(c["destinations"][i].clone()).unwrap());
     let intent = Intent {
         schema_version: 1,
         intent_id: IntentId::unchecked(id),
@@ -980,6 +992,158 @@ async fn development_governance_flows_finish_end_to_end() {
     assert_eq!(halted["scope"], json!("global"), "{halted}");
     s.ok("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await;
     assert_eq!(s.call("POST", "/local/v1/halt/lift", &admin, lift_of(&halted["commit_sequence"])).await.0, StatusCode::NOT_FOUND);
+}
+
+/// An activated destination is payable only once the signers enroll it, by a
+/// second administrator-signed proposal. Covers a payee that went active
+/// before that proposal existed (activation alone, then a restart, as an
+/// upgrade leaves it), a replaced version, payment to finality and a restart.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop activated_destinations`
+#[tokio::test]
+async fn activated_destinations_are_listed_and_can_be_paid() {
+    let install = Installation::new();
+    let (admin, reader, console) = (install.token("administrator"), install.token("reader"), install.token("console"));
+    async fn approve(s: &Server, admin: &str, proposal: &Value) -> Value {
+        let path = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        let one = s.ok("POST", &path, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        assert!(one["state"]["active"].is_null(), "one administrator is not a quorum: {one}");
+        s.ok("POST", &path, admin, Some(json!({"credential_id": "local-admin-2"}))).await
+    }
+    let listed = |c: &Value| -> Vec<(String, u64)> { c["destinations"].as_array().unwrap().iter().map(|d| (d["destination_id"].as_str().unwrap().into(), d["version"].as_u64().unwrap())).collect() };
+
+    let s = Server::start(&install, false).await;
+    let before = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    let provisioned: Vec<CounterpartyDestination> = serde_json::from_value(before["destinations"].clone()).unwrap();
+    // A new version of the EVM destination, and a new Solana payee.
+    let mut replaced = provisioned[0].clone();
+    replaced.version = 2;
+    replaced.administrative_signatures.clear();
+    let mut payee = provisioned[1].clone();
+    payee.destination_id = DestinationId::unchecked("return-payee");
+    payee.display_name = "Return payee".into();
+    payee.administrative_signatures.clear();
+    for destination in [&replaced, &payee] {
+        let proposal = s.ok("POST", "/v1/destinations/proposals", &admin, Some(serde_json::to_value(destination).unwrap())).await;
+        let done = approve(&s, &admin, &proposal).await;
+        assert!(done["state"]["active"].is_object(), "{done}");
+    }
+    // The state an install is left in without the enrollment: active, not
+    // signable. The signers refuse, and nothing stays reserved.
+    drop(s);
+    let s = Server::start(&install, false).await;
+    assert_eq!(listed(&s.ok("GET", "/local/v1/catalog", &reader, None).await), listed(&before)[1..].to_vec());
+    let _ = prepare_with(&install, &s, "solana", "too-early", true, Some(&payee)).await;
+    let (status, body) = s.call("POST", "/v1/intents/too-early/submit", &console, None).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::FORBIDDEN, Some("SCOPE_MISMATCH")), "{body}");
+    assert_eq!(amount(&s.status(&install).await["balances"][1]["holdings"]["reserved"]), 0, "the refusal released the reservation");
+
+    let proposal = s.ok("POST", "/v1/material-enrollment/proposals", &admin, Some(json!({"min_signatures": 2}))).await;
+    assert_eq!(proposal["diff"]["direction"], "widening", "{proposal}");
+    let done = approve(&s, &admin, &proposal).await;
+    assert!(done["state"]["active"].is_object(), "{done}");
+    let mut expected = listed(&before);
+    expected[0].1 = 2;
+    expected.push(("return-payee".into(), 1));
+    assert_eq!(listed(&s.ok("GET", "/local/v1/catalog", &reader, None).await), expected);
+    let held: MaterialEnrollment = serde_json::from_slice(&fs::read(install.state.join("signer-enrollment.json")).unwrap()).unwrap();
+    let hash = |d: &CounterpartyDestination| oic_policy_kernel::destination_hash(d).unwrap();
+    assert!(!held.destinations.contains(&hash(&provisioned[0])), "the replaced version stops being payable");
+    assert!(held.destinations.contains(&hash(&payee)));
+
+    // Pay it to finality, restart, and pay it again.
+    let mut s = s;
+    for (n, id) in ["return-1", "return-2"].into_iter().enumerate() {
+        if n == 1 {
+            drop(s);
+            s = Server::start(&install, false).await;
+            assert_eq!(listed(&s.ok("GET", "/local/v1/catalog", &reader, None).await), expected);
+        }
+        let _ = prepare_with(&install, &s, "solana", id, true, Some(&payee)).await;
+        s.ok("POST", &format!("/v1/intents/{id}/submit"), &console, None).await;
+        s.control(&install, "solana", &format!("{id}-mined"), "advance", None).await;
+        let done = s.control(&install, "solana", &format!("{id}-final"), "advance", None).await;
+        let balance = &done["status"]["balances"][1];
+        assert_eq!(amount(&balance["beneficiary_balance"]), 1_234_567 * (n as u128 + 1), "{balance}");
+        assert_eq!(amount(&balance["holdings"]["reserved"]), 0, "{balance}");
+    }
+}
+
+/// Two people each add an approval passkey, the administrators sign them in,
+/// and a policy asking for two approvals pays once both have tapped: the
+/// authority and every signer accept the grants the approver page builds.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop two_people`
+#[tokio::test]
+async fn two_people_approve_with_passkeys_and_the_payment_finalizes() {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Signer as _;
+    use sha2::Digest as _;
+    let install = Installation::new();
+    let (admin, console, approval) = (install.token("administrator"), install.token("console"), install.token("approval"));
+    let s = Server::start(&install, false).await;
+    async fn sign_in(s: &Server, admin: &str, proposal: &Value) {
+        let path = format!("/local/v1/configuration-proposals/{}/approve", proposal["proposal_id"].as_str().unwrap());
+        s.ok("POST", &path, admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        let done = s.ok("POST", &path, admin, Some(json!({"credential_id": "local-admin-2"}))).await;
+        assert!(done["state"]["active"].is_object(), "{done}");
+    }
+    let key = |seed: u8| p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    for (person, seed) in [("naman", 7), ("lena", 8)] {
+        let request = json!({
+            "credential": {
+                "credential_id": format!("key-{person}"), "person_id": person, "role": "treasury_approver",
+                "verifying_key": oic_policy_kernel::ApproverKey::WebAuthn {
+                    public_key_sec1: Bytes(key(seed).verifying_key().to_encoded_point(true).as_bytes().to_vec()),
+                    rp_id: PASSKEY_RP.into(), allowed_origins: vec![PASSKEY_ORIGIN.into()], backup_eligible: false, aaguid: None,
+                },
+            },
+            "raw_credential_id": hex::encode([seed; 16]), "label": "Ledger",
+        });
+        let proposals = s.ok("POST", "/v1/approval-credentials/enrollments", &admin, Some(request)).await;
+        for proposal in proposals.as_array().unwrap() {
+            sign_in(&s, &admin, proposal).await;
+        }
+    }
+    assert_eq!(s.ok("GET", "/v1/approval-credentials", &approval, None).await.as_array().unwrap().len(), 2);
+    let mut policy = s.ok("GET", "/local/v1/catalog", &console, None).await["policy"].clone();
+    policy["policy_epoch"] = json!(policy["policy_epoch"].as_u64().unwrap() + 1);
+    policy["administrative_signatures"] = json!([]);
+    // Funding first: `prepare` pays under the provisioned one-approval policy.
+    let mut intent = prepare(&install, &s, "solana", "funding-only").await.intent;
+    for rule in policy["rules"].as_array_mut().unwrap() {
+        rule["required_approvals"] = json!(2);
+    }
+    let proposal = s.ok("POST", "/v1/policies/proposals", &admin, Some(policy)).await;
+    sign_in(&s, &admin, &proposal).await;
+
+    intent.intent_id = IntentId::unchecked("two-taps");
+    intent.constraints.approval_mode = ApprovalMode::BoundedDirectTransfer;
+    // As the console does: its bearer names the signed-in member.
+    intent.proposer_credential_id = CredentialId::unchecked("priya");
+    intent.created_at = SystemClock.now();
+    s.ok("POST", "/v1/intents", &console, Some(serde_json::to_value(&intent).unwrap())).await;
+    let trust = fs::read(install.handoff.join("trust.json")).unwrap();
+    for (person, seed) in [("naman", 7), ("lena", 8)] {
+        let (status, refused) = s.call("POST", "/v1/intents/two-taps/submit", &console, None).await;
+        assert_eq!((status, &refused["code"]), (StatusCode::CONFLICT, &json!("APPROVAL_REQUIRED")), "before {person}: {refused}");
+        let package = s.ok("GET", "/v1/intents/two-taps/preview", &approval, None).await.to_string();
+        let request = oic_approval_web::passkey_request(&trust, package.as_bytes(), SystemClock.now().0, &format!("grant-{person}"), &format!("key-{person}"), "treasury_approver").unwrap();
+        let request: Value = serde_json::from_str(&request).unwrap();
+        let challenge = Hash32::from_hex(request["challenge"].as_str().unwrap()).unwrap();
+        let client = json!({"type": "webauthn.get", "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge.0), "origin": PASSKEY_ORIGIN, "crossOrigin": false}).to_string();
+        let mut auth = sha2::Sha256::digest(PASSKEY_RP.as_bytes()).to_vec();
+        auth.extend_from_slice(&[0x05, 0, 0, 0, 1]);
+        let signature: p256::ecdsa::Signature = key(seed).sign(&[auth.as_slice(), sha2::Sha256::digest(client.as_bytes()).as_slice()].concat());
+        let answer = json!({"authenticator_data": hex::encode(&auth), "client_data_json": hex::encode(&client), "signature": hex::encode(signature.to_der().as_bytes())});
+        let grant: Value = serde_json::from_str(&oic_approval_web::passkey_grant(&request["body"].to_string(), &answer.to_string()).unwrap()).unwrap();
+        let mut moved = grant.clone();
+        moved["body"]["grant_id"] = json!("another-grant");
+        assert_eq!(s.call("POST", "/v1/intents/two-taps/approvals", &approval, Some(moved)).await.0, StatusCode::FORBIDDEN, "a tap covers one grant only");
+        s.ok("POST", "/v1/intents/two-taps/approvals", &approval, Some(grant)).await;
+    }
+    s.ok("POST", "/v1/intents/two-taps/submit", &console, None).await;
+    s.control(&install, "solana", "two-taps-mined", "advance", None).await;
+    let done = s.control(&install, "solana", "two-taps-final", "advance", None).await;
+    assert_eq!(amount(&done["status"]["balances"][1]["beneficiary_balance"]), 1_234_567, "{done}");
 }
 
 /// Signer trust and governance proposals reach the running signers
@@ -1673,7 +1837,7 @@ async fn super_wallet_user_enrolls_and_pays_over_http_and_survives_a_restart() {
     // Every user step below runs with the console's bearer only.
     let console = install.token("console");
     let handoff: Value = serde_json::from_slice(&fs::read(install.handoff.join("console.json")).unwrap()).unwrap();
-    assert_eq!(handoff["scopes"], json!(["read", "propose", "submit", "manage_users"]));
+    assert_eq!(handoff["scopes"], json!(["read", "propose", "propose_for_members", "submit", "manage_users"]));
     let catalog = s.ok("GET", "/local/v1/catalog", &console, None).await;
     let network: KeyDescriptor = serde_json::from_value(catalog["keys"][1].clone()).unwrap();
     let profile: ChainProfile = serde_json::from_value(catalog["profiles"][1].clone()).unwrap();
@@ -1892,7 +2056,7 @@ async fn super_wallet_scheduled_by_the_signers_reports_when_and_a_repeat_finishe
 async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case() {
     let install = Installation::new();
     let s = Server::start(&install, false).await;
-    prepare_with(&install, &s, "evm", "no-gas", false).await;
+    prepare_with(&install, &s, "evm", "no-gas", false, None).await;
     let console = install.token("console");
     let gas_cases = |export: &Value| -> Vec<Value> {
         export["operations"]["cases"].as_object().unwrap().values().filter(|c| c["kind"] == "insufficient_gas").cloned().collect()
@@ -1930,7 +2094,7 @@ async fn unfunded_wallet_is_refused_before_signing_with_an_insufficient_gas_case
 async fn fee_replacement_needs_funds_for_one_candidate_not_both() {
     let install = Installation::new();
     let s = Server::start(&install, false).await;
-    let record = prepare_with(&install, &s, "evm", "bump-funds", false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-funds", false, None).await;
     let console = install.token("console");
     let fee = record.built.verified.claims.native_fees.iter().map(|f| f.amount_base_units.0).sum::<u128>();
     // 10_000_000 wei arrived with the payment; bring the wallet to the
@@ -1957,7 +2121,7 @@ async fn fee_replacement_needs_funds_for_one_candidate_not_both() {
 async fn a_refused_fee_bump_opens_its_own_case_after_the_original_was_funded() {
     let install = Installation::new();
     let s = Server::start(&install, false).await;
-    let record = prepare_with(&install, &s, "evm", "bump-short", false).await;
+    let record = prepare_with(&install, &s, "evm", "bump-short", false, None).await;
     let console = install.token("console");
     let gas = |export: &Value, id: &str| export["operations"]["cases"][id].clone();
     assert_eq!(s.call("POST", "/v1/intents/bump-short/submit", &console, None).await.0, StatusCode::CONFLICT);
@@ -2081,6 +2245,59 @@ async fn halting_one_frost_signer_still_signs_and_records_a_drill() {
     verify_native(&signed, "solana");
 }
 
+/// The Solana key's signers can move to Commonware nodes and back between
+/// starts: the wallet keeps its address, two of three signers still pay when
+/// one is halted, and one signer alone signs nothing.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop commonware`
+#[tokio::test]
+async fn commonware_signers_pay_from_the_same_wallet_and_respect_halts() {
+    let budget = Duration::from_secs(300);
+    let install = Installation::new();
+    let (reader, operator, console) = (install.token("reader"), install.token("operator"), install.token("console"));
+    let s = Server::start(&install, false).await;
+    let before = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    drop(s);
+
+    let s = Server::start_on(&install, false, "commonware", budget).await;
+    let catalog = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    assert_eq!(catalog["wallets"], before["wallets"], "the transport never changes a key or address");
+    let roster = s.ok("GET", "/v1/signers", &reader, None).await;
+    assert!(roster.to_string().contains("Commonware nodes"), "{roster}");
+    let frost: Vec<String> = roster["signers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["key_id"] == catalog["wallets"][1]["key_id"])
+        .map(|s| s["participant_id"].as_str().unwrap().to_string())
+        .collect();
+    let halt = |p: &str| format!("/local/v1/signers/{p}/halt");
+    let reason = Some(json!({"reason":"test: lose a signer"}));
+    s.ok("POST", &halt(&frost[0]), &operator, reason.clone()).await;
+    prepare(&install, &s, "solana", "networked").await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/networked/submit", &console, None).await).unwrap();
+    verify_native(&signed, "solana");
+    assert!(!signed.issuance.as_ref().unwrap().envelope.body.participant_set.iter().any(|p| p.as_str() == frost[0]));
+
+    // The next payment needs the nonce the first one holds until it is final.
+    s.control(&install, "solana", "networked-final", "advance", None).await;
+    s.control(&install, "solana", "networked-final-next", "advance", None).await;
+    s.ok("POST", &halt(&frost[1]), &operator, reason).await;
+    prepare(&install, &s, "solana", "one-signer").await;
+    let (status, error) = s.call("POST", "/v1/intents/one-signer/submit", &console, None).await;
+    assert_eq!((status, error["code"].as_str()), (StatusCode::CONFLICT, Some("NODE_HALTED")), "{error}");
+    drop(s);
+
+    // A killed process leaves its sockets behind; the next start replaces them.
+    let s = Server::start_on(&install, false, "commonware", budget).await;
+    s.ok("POST", &format!("/local/v1/signers/{}/resume", frost[1]), &operator, Some(json!({"reason":"test: signer back"}))).await;
+    let signed: IntentRecord = serde_json::from_value(s.ok("POST", "/v1/intents/one-signer/submit", &console, None).await).unwrap();
+    verify_native(&signed, "solana");
+    drop(s);
+
+    let s = Server::start(&install, false).await;
+    assert_eq!(s.ok("GET", "/local/v1/catalog", &reader, None).await["wallets"], before["wallets"]);
+}
+
 /// Codex finding on PR #113: a stop after saving a higher-quorum admin
 /// roster but before saving the re-signed enrollment it needs leaves
 /// `signer-enrollment.json` with an enrollment that lacks the new quorum.
@@ -2160,4 +2377,103 @@ async fn roster_checkpoint_behind_the_signers_reopens_with_the_roster_they_hold(
     let s = Server::start(&install, false).await;
     let reopened = held(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
     assert_eq!(oic_signer::admin_roster_hash(&reopened).unwrap(), oic_signer::admin_roster_hash(&now).unwrap(), "the signers reopen with the roster they hold");
+}
+
+/// A deposit the scan never saw: the administrators re-anchor past it, the
+/// gap opens a difference case, and only the signed correction makes it
+/// spendable. Refused below quorum, with mistyped amounts, while a payment is
+/// in flight, and once a balance changed after signing.
+#[tokio::test]
+async fn a_re_anchor_leaves_the_gap_to_a_signed_correction() {
+    const COUNTED: u128 = 500_000;
+    const MISSED: u128 = 1_000_000;
+    let install = Installation::new();
+    let (admin, console, reader) = (install.token("administrator"), install.token("console"), install.token("reader"));
+    let s = Server::start(&install, false).await;
+    s.control(&install, "solana", "counted", "receive", Some(COUNTED)).await;
+    s.control(&install, "solana", "counted-final", "advance", None).await;
+    let done = s.control(&install, "solana", "counted-final-2", "advance", None).await;
+    let holdings = |status: &Value| amount(&status["balances"][1]["holdings"]["settled"]);
+    assert_eq!(holdings(&done["status"]), COUNTED);
+    s.control(&install, "solana", "missed", "receive_unscanned", Some(MISSED)).await;
+
+    let profile = s.ok("GET", "/local/v1/catalog", &reader, None).await["wallets"][1]["chain_profile_id"].clone();
+    let request = json!({"chain_profile_id": profile, "reason": "history lost"});
+    assert_eq!(s.call("POST", "/v1/reconciliation/reanchor", &console, Some(request.clone())).await.0, StatusCode::FORBIDDEN);
+    // The scan read to the head; the new anchor is a finalized block past it.
+    finalize_unscanned(&install, &s, "missed-final").await;
+    let proposal = s.ok("POST", "/v1/reconciliation/reanchor", &admin, Some(request.clone())).await;
+    let id = proposal["proposal_id"].as_str().unwrap().to_string();
+    let activate = format!("/v1/configuration-proposals/{id}/activate");
+    assert_eq!(s.call("POST", &activate, &admin, None).await.1["code"], "APPROVAL_REQUIRED");
+    // One of the two signatures the quorum needs leaves it pending.
+    let keys: Value = serde_json::from_slice(&fs::read(install.state.join("development-admin-keys.json")).unwrap()).unwrap();
+    let key = SigningKey::from_bytes(&serde_json::from_value(keys["admins"][0][1].clone()).unwrap());
+    let hash: Hash32 = serde_json::from_value(proposal["signed_hash"].clone()).unwrap();
+    let one = CredentialSignature {
+        credential_id: serde_json::from_value(keys["admins"][0][0].clone()).unwrap(),
+        signature: SignatureBytes { scheme: SchemeId::Ed25519Pure, bytes: Bytes(ed25519_dalek::Signer::sign(&key, &hash.0).to_bytes().to_vec()) },
+    };
+    let pending = s.ok("POST", &format!("/v1/configuration-proposals/{id}/approvals"), &admin, Some(serde_json::to_value(one).unwrap())).await;
+    assert_eq!(pending["state"], "pending_approvals", "{pending}");
+    let generic = format!("/local/v1/configuration-proposals/{id}/approve");
+    assert_eq!(s.call("POST", &generic, &admin, Some(json!({"credential_id": "local-admin-1"}))).await.0, StatusCode::BAD_REQUEST);
+    let approve = format!("/local/v1/reanchors/{id}/approve");
+    let wallet = proposal["change"]["reanchor"]["reanchor"]["balances"][0]["chain_wallet_id"].clone();
+    let asset = proposal["change"]["reanchor"]["reanchor"]["balances"][0]["asset_id"].clone();
+    let typed = |amount: u128, chain_has: &str| json!({"reason": "history lost", "differences": [{"chain_wallet_id": wallet, "asset_id": asset, "chain_has": chain_has, "amount": amount.to_string()}]});
+    assert_eq!(s.call("POST", &approve, &admin, Some(typed(MISSED - 1, "more"))).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(s.call("POST", &approve, &admin, Some(typed(MISSED, "less"))).await.0, StatusCode::BAD_REQUEST);
+    let applied = s.ok("POST", &approve, &admin, Some(typed(MISSED, "more"))).await;
+    assert!(applied["state"]["active"].is_object(), "{applied}");
+
+    // Restart, then sync: the gap is a case, not money.
+    drop(s);
+    let s = Server::start(&install, false).await;
+    let status = s.status(&install).await;
+    assert_eq!(holdings(&status), COUNTED, "{status}");
+    let _ = approved_intent(&install, &s, "solana", "too-much", None).await;
+    let (refused, body) = s.call("POST", "/v1/intents/too-much/submit", &console, None).await;
+    assert!(refused != StatusCode::OK && body["detail"].as_str().is_some_and(|d| d.contains("native available 500000")), "only the journal balance is spendable: {body}");
+    assert_eq!(holdings(&s.status(&install).await), COUNTED);
+
+    let export = s.ok("GET", "/v1/export", &reader, None).await["operations"].clone();
+    let latest = export["checkpoints"].as_array().unwrap().iter().rev().find(|c| c["body"]["chain_profile_id"] == profile).unwrap()["body"]["checkpoint_id"].clone();
+    let case = export["cases"].as_object().unwrap().values().find(|c| c["checkpoint_id"] == latest && c["state"] == "open").unwrap()["case_id"].as_str().unwrap().to_string();
+    let journal_before = export["journal"].as_array().unwrap().len();
+    let correct = format!("/local/v1/cases/{case}/correct");
+    let signed = |amount: u128, chain_has: &str| json!({"reason": "missed deposit", "chain_has": chain_has, "amount": amount.to_string()});
+    for wrong in [signed(1, "more"), signed(MISSED, "less")] {
+        assert_eq!(s.call("POST", &correct, &admin, Some(wrong)).await.0, StatusCode::BAD_REQUEST);
+    }
+    // Read without a scan: one would publish a newer checkpoint than the case's.
+    let journal = |v: &Value| v["operations"]["journal"].as_array().unwrap().len();
+    assert_eq!(journal(&s.ok("GET", "/v1/export", &reader, None).await), journal_before, "a refused correction books nothing");
+    s.ok("POST", &correct, &admin, Some(signed(MISSED, "more"))).await;
+    assert_eq!(holdings(&s.status(&install).await), COUNTED + MISSED);
+
+    // Pay nearly all of it, and refuse a re-anchor while that is in flight.
+    let _ = approved_intent(&install, &s, "solana", "spend", None).await;
+    s.ok("POST", "/v1/intents/spend/submit", &console, None).await;
+    let (status, body) = s.call("POST", "/v1/reconciliation/reanchor", &admin, Some(request.clone())).await;
+    assert_eq!((status, body["code"].as_str()), (StatusCode::CONFLICT, Some("RESOURCE_CONFLICT")), "{body}");
+    s.control(&install, "solana", "spend-mined", "advance", None).await;
+    let done = s.control(&install, "solana", "spend-final", "advance", None).await;
+    assert_eq!(amount(&done["status"]["balances"][1]["holdings"]["reserved"]), 0, "{done}");
+
+    // A balance that changes after the proposal makes the signature stale.
+    finalize_unscanned(&install, &s, "later").await;
+    let stale = s.ok("POST", "/v1/reconciliation/reanchor", &admin, Some(request)).await;
+    s.control(&install, "solana", "after-proposal", "receive_unscanned", Some(7_000_000)).await;
+    finalize_unscanned(&install, &s, "after-proposal-final").await;
+    let approve = format!("/local/v1/reanchors/{}/approve", stale["proposal_id"].as_str().unwrap());
+    let rejected = s.ok("POST", &approve, &admin, Some(json!({"reason": "history lost", "differences": []}))).await;
+    assert!(rejected["state"]["rejected"]["reason"].as_str().is_some_and(|r| r.contains("balance changed")), "{rejected}");
+}
+
+/// Advance the Solana simulator past finality without a scan.
+async fn finalize_unscanned(install: &Installation, s: &Server, id: &str) {
+    for n in 0..3 {
+        s.control(install, "solana", &format!("{id}-{n}"), "advance_unscanned", None).await;
+    }
 }

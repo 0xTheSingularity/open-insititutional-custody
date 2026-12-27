@@ -50,7 +50,7 @@ async fn loopback_hosts_are_served_with_the_strict_policy() {
 #[tokio::test]
 async fn a_rebound_host_gets_nothing() {
     let (r, _dir) = approver(None);
-    for path in ["/", "/install/key.json", "/api/intents/i-1/preview"] {
+    for path in ["/", "/install/key.json", "/api/approval-credentials", "/api/intents/i-1/preview"] {
         let (status, csp) = send(&r, "GET", path, "attacker.example:8788", None).await;
         assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{path}");
         assert_eq!(csp.as_deref(), Some(CSP), "refusals carry the policy too");

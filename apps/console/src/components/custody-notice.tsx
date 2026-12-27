@@ -6,11 +6,10 @@
  * card that shows balances, addresses or a transfer, passing the network of
  * the data shown (`catalog.network` from the custody API). Put
  * `<AuditNotice />` once on every screen that proposes, approves or submits
- * a transfer. A `mainnet` badge is deliberately loud; never render one for a
- * testnet or simulator install.
+ * a mainnet transfer. A `mainnet` badge is deliberately loud; a testnet
+ * install shows neither badge nor notice.
  *
- * Verify: open `/overview` against a testnet stack; the header shows
- * "Testnet" and the footer shows "Not audited; never use with real funds."
+ * Verify: open `/overview` against a testnet stack; neither one shows.
  */
 import { Alert02Icon } from "@hugeicons/core-free-icons";
 import { HugeiconsIcon } from "@hugeicons/react";
@@ -41,6 +40,7 @@ export function NetworkBadge({
   detail?: string;
   className?: string;
 }) {
+  if (network === "testnet") return null;
   const mainnet = network === "mainnet";
   return (
     <Badge
@@ -51,7 +51,7 @@ export function NetworkBadge({
     >
       <span
         className={cn(
-          "size-1.5 rounded-full",
+          "size-1.5",
           mainnet ? "bg-current" : "border border-current",
         )}
         aria-hidden="true"

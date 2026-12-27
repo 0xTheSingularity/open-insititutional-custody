@@ -16,6 +16,6 @@ fi
 export OIC_LOCAL_APPROVAL_PASSPHRASE
 bash "$root/scripts/local-stack/request.sh" "$base" approval GET "/v1/intents/$id/preview" > "$package" \
   || { rm -f "$package"; echo "Preview fetch failed; removed the empty $package so this command can be rerun." >&2; exit 1; }
-"$root/target/debug/oic-approve" approve --trust "$base/handoff/trust.json" --package "$package" --key "$base/independent/approver.json" --passphrase-env OIC_LOCAL_APPROVAL_PASSPHRASE --grant-id "grant-$id" --ttl-seconds 300 --out "$grant"
+"$root/target/debug/oic-approve" approve --trust "$base/handoff/trust.json" --package "$package" --key "$base/independent/approver.json" --passphrase-env OIC_LOCAL_APPROVAL_PASSPHRASE --grant-id "grant-$id" --ttl-seconds 86400 --out "$grant"
 unset OIC_LOCAL_APPROVAL_PASSPHRASE
 bash "$root/scripts/local-stack/request.sh" "$base" approval POST "/v1/intents/$id/approvals" "$grant"

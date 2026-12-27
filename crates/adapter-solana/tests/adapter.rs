@@ -126,6 +126,18 @@ fn sol_build_verify_sign_round_trip() {
     assert_eq!(vc.replacement_rule, REPLACEMENT_RULE);
 }
 
+/// Singularity charges 1 lamport per compute unit on top of the signature
+/// fee, so the approved maximum covers the whole compute limit.
+#[test]
+fn sol_max_fee_covers_a_per_compute_unit_base_fee() {
+    let mut fx = native_fixture();
+    fx.evidence.items.insert(KEY_LAMPORTS_PER_COMPUTE_UNIT.into(), le64(1));
+    let v = fx.verify(&fx.build()).unwrap();
+    assert_eq!(v.decoded.max_native_fee(), Amount(LAMPORTS_PER_SIGNATURE as u128 + 200_000));
+    fx.evidence.items.insert(KEY_LAMPORTS_PER_COMPUTE_UNIT.into(), Bytes(vec![1]));
+    assert_eq!(code(SolanaAdapter.build_candidate(&fx.build_ctx())), ErrorCode::StaleEvidence);
+}
+
 #[test]
 fn spl_build_with_ata_creation() {
     let fx = spl_fixture();

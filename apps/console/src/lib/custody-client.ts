@@ -22,6 +22,17 @@ export class CustodyRequestError extends Error {
   }
 }
 
+/** True only when the service clearly refused. No reply, a 5xx or an
+ * unreadable success may still have acted, so its outcome is unknown. */
+export function wasRefused(error: unknown): boolean {
+  return (
+    error instanceof CustodyRequestError &&
+    error.status !== null &&
+    error.status >= 400 &&
+    error.status < 500
+  );
+}
+
 /** Send one request through the custody bridge with the console CSRF
  * header; returns the parsed JSON, or throws {@link CustodyRequestError}
  * for a non-2xx, unparsable, or missing reply (35 s timeout). */

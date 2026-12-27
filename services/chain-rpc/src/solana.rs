@@ -23,12 +23,13 @@
 //! - Address lookup tables are not resolved yet; evidence for a candidate that
 //!   needs one reports `UnsupportedCapability`.
 
-use crate::jsonrpc::Endpoint;
+use crate::jsonrpc::{quantity_u64, Endpoint};
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_solana::address::{from_base58, to_base58, Pubkey, TOKEN_PROGRAM_ID};
 use oic_adapter_solana::evidence::{
     last_valid_height_key, mint_key, signed_tx_key, token_account_key, tx_key, MintEvidence, TokenAccountEvidence, TxObservation, COMMITMENT_CONFIRMED,
-    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_BLOCK_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_SIGNATURE,
+    COMMITMENT_FINALIZED, COMMITMENT_PROCESSED, KEY_BLOCKHASH_LAST_VALID_HEIGHT, KEY_BLOCK_HEIGHT, KEY_GENESIS_HASH, KEY_LAMPORTS_PER_COMPUTE_UNIT,
+    KEY_LAMPORTS_PER_SIGNATURE,
     KEY_RECENT_BLOCKHASH, KEY_RENT_TOKEN_ACCOUNT,
 };
 use oic_adapter_solana::message::Transaction;
@@ -52,6 +53,11 @@ pub const CHAIN_PROFILE_ID: &str = "solana-rpc-v1";
 const MAX_TX_VERSION: u64 = 1;
 /// Version string recorded in produced evidence bundles.
 pub const VERIFIER_VERSION: &str = concat!("oic-chain-rpc/", env!("CARGO_PKG_VERSION"));
+
+/// What Singularity charges per compute unit used, on top of the signature
+/// fee; its `getFeeForMessage` leaves this out.
+/// shortcut: fixed at the release-0 rate, read it from the node if the chain ever changes it.
+const SINGULARITY_LAMPORTS_PER_COMPUTE_UNIT: u64 = 1;
 
 /// Configuration for [`SolanaRpcClient::connect`].
 ///
@@ -80,7 +86,8 @@ pub struct SolanaRpcConfig {
     pub finality_depth: u64,
     /// Base fee reported as build evidence; verified against observations later.
     pub lamports_per_signature: u64,
-    /// Must be `true` to connect to Solana mainnet-beta. Off by default.
+    /// Must be `true` to connect to Solana mainnet-beta or Singularity
+    /// release-0. Off by default.
     pub mainnet_enabled: bool,
 }
 
@@ -108,6 +115,8 @@ pub struct SolanaRpcClient {
     cfg: SolanaRpcConfig,
     genesis_hash: [u8; 32],
     network_id: NetworkId,
+    /// The node also reports an EVM chain id, which only Singularity does.
+    singularity: bool,
 }
 
 impl SolanaRpcClient {
@@ -115,14 +124,18 @@ impl SolanaRpcClient {
     /// adapter re-checks on every verification. The network id is
     /// `solana-<first 8 base58 chars of the genesis hash>`. Fails with
     /// `StaleEvidence` when the node does not answer, and with
-    /// `InvalidRequest` for mainnet-beta while `mainnet_enabled` is off.
+    /// `InvalidRequest` for mainnet-beta, or a Singularity node on any chain
+    /// id not listed as a test network, while `mainnet_enabled` is off.
     pub fn connect(cfg: SolanaRpcConfig) -> OicResult<Self> {
         let rpc = Endpoint::new(cfg.url.clone(), cfg.timeout)?;
         let genesis: String = rpc.call("getGenesisHash", json!([]))?;
-        crate::network::require_enabled(crate::network::solana_network_class(&genesis), cfg.mainnet_enabled, "Solana mainnet-beta")?;
+        // Only a Singularity node answers this; a Solana cluster has no such method.
+        let evm_chain_id = rpc.call_if_served("eth_chainId", json!([]))?.map(|v| quantity_u64(&v, "eth_chainId")).transpose()?;
+        let what = evm_chain_id.map_or("Solana mainnet-beta".to_string(), |id| format!("Singularity chain id {id}"));
+        crate::network::require_enabled(crate::network::solana_network_class(&genesis, evm_chain_id), cfg.mainnet_enabled, &what)?;
         let genesis_hash = from_base58(&genesis)?;
         let network_id = NetworkId::unchecked(format!("solana-{}", &to_base58(&genesis_hash)[..8]));
-        Ok(SolanaRpcClient { rpc, cfg, genesis_hash, network_id })
+        Ok(SolanaRpcClient { rpc, cfg, genesis_hash, network_id, singularity: evm_chain_id.is_some() })
     }
 
     /// The node's genesis hash, as bound into [`Self::profile`].
@@ -244,6 +257,9 @@ impl SolanaRpcClient {
         items.insert(KEY_BLOCK_HEIGHT.to_string(), le(view.block_height));
         items.insert(last_valid_height_key(&view.blockhash), le(view.last_valid));
         items.insert(KEY_LAMPORTS_PER_SIGNATURE.to_string(), le(self.cfg.lamports_per_signature));
+        if self.singularity {
+            items.insert(KEY_LAMPORTS_PER_COMPUTE_UNIT.to_string(), le(SINGULARITY_LAMPORTS_PER_COMPUTE_UNIT));
+        }
         let rent: u64 = self.rpc.call("getMinimumBalanceForRentExemption", json!([TOKEN_ACCOUNT_LEN]))?;
         items.insert(KEY_RENT_TOKEN_ACCOUNT.to_string(), le(rent));
         Ok(items)
@@ -725,6 +741,13 @@ impl SolanaRpcClient {
     ///
     /// Verify: `cargo test -p oic-service-local-stack --lib solana`.
     pub fn block_scoped(&self, height: u64, token_accounts: Option<&std::collections::BTreeSet<Pubkey>>) -> OicResult<IndexedBlock> {
+        self.block_listing(height, token_accounts, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::block_scoped`], refusing a block that lacks one of the
+    /// `listed` transaction signatures: the endpoint answered with another
+    /// block than the one it listed them in.
+    pub fn block_listing(&self, height: u64, token_accounts: Option<&std::collections::BTreeSet<Pubkey>>, listed: &std::collections::BTreeSet<String>) -> OicResult<IndexedBlock> {
         let block = self.rpc.call_value(
             "getBlock",
             json!([height, { "encoding": "json", "transactionDetails": "full", "rewards": false, "commitment": COMMITMENT_CONFIRMED, "maxSupportedTransactionVersion": MAX_TX_VERSION }]),
@@ -745,6 +768,9 @@ impl SolanaRpcClient {
         let txs = block["transactions"]
             .as_array()
             .ok_or_else(|| OicError::stale_evidence("block transactions is not a list"))?;
+        if let Some(missing) = listed.iter().find(|sig| !txs.iter().any(|t| t["transaction"]["signatures"][0] == sig.as_str())) {
+            return Err(OicError::stale_evidence(format!("the block served for slot {height} lacks listed transaction {missing}")));
+        }
         for entry in txs {
             let meta = &entry["meta"];
             let message = &entry["transaction"]["message"];
@@ -847,5 +873,58 @@ impl SolanaRpcClient {
             }
         }
         Ok(IndexedBlock { state, parent_hash: Bytes(parent.to_vec()), effects, approvals: Vec::new() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// Connect to a fake node with a practice-chain genesis hash that answers
+    /// `eth_chainId` with this HTTP status and body.
+    fn connect(status: &'static str, chain_id_reply: Value) -> OicResult<SolanaRpcClient> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let (status, reply) = match request["method"].as_str().unwrap() {
+                    "getGenesisHash" => ("200 OK", json!({ "result": "48e8a6FHB3CANQetLYE83frAu5zUy12uBiE75bdq5tYo" })),
+                    _ => (status, chain_id_reply.clone()),
+                };
+                let reply = reply.to_string();
+                write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        SolanaRpcClient::connect(SolanaRpcConfig::development(url))
+    }
+
+    /// Singularity release-0 is refused while mainnet is off, and a node that
+    /// does not clearly say it has no EVM chain id is refused too.
+    #[test]
+    fn network_singularity_release_0_is_refused_while_mainnet_is_off() {
+        let missing = json!({ "error": { "code": -32601, "message": "method is not available" } });
+        assert!(connect("200 OK", json!({ "result": "0x454f" })).is_ok(), "the practice chain connects");
+        assert!(connect("200 OK", missing.clone()).is_ok(), "a Solana cluster connects");
+        assert!(connect("400 Bad Request", missing).is_ok(), "some gateways send the same answer as HTTP 400");
+
+        let release_0 = connect("200 OK", json!({ "result": "0x181e" })).err().unwrap();
+        assert_eq!(release_0.code, ErrorCode::InvalidRequest, "{}", release_0.detail);
+        assert!(release_0.detail.contains("Singularity chain id 6174"), "{}", release_0.detail);
+        for (status, reply) in [("503 Service Unavailable", json!({})), ("200 OK", json!({ "error": { "code": -32000, "message": "busy" } })), ("200 OK", json!({ "result": null }))] {
+            assert_eq!(connect(status, reply).err().unwrap().code, ErrorCode::StaleEvidence, "{status}");
+        }
     }
 }

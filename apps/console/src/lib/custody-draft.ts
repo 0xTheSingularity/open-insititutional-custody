@@ -206,7 +206,12 @@ export function prepareIntent(
     },
     constraints: {
       max_network_fee_base_units: fee,
-      approval_mode: "exact_candidate",
+      // Bitcoin and XRPL adapters only accept approval of one exact transaction.
+      approval_mode: ["evm", "solana"].includes(
+        catalog.profiles.find((p) => p.chain_profile_id === wallet.chain_profile_id)?.adapter_id ?? "",
+      )
+        ? "bounded_direct_transfer"
+        : "exact_candidate",
       maximum_successful_payments: 1,
     },
     purpose: "settlement",

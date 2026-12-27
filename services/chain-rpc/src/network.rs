@@ -12,7 +12,9 @@
 //! [`EVM_TEST_CHAIN_IDS`] count as test networks, so an EVM chain this list
 //! does not know is treated as mainnet. Solana local validators get a fresh
 //! random genesis on every start, so Solana is classified by the known
-//! mainnet-beta genesis hash instead. XRPL servers report a NetworkID; only
+//! mainnet-beta genesis hash instead. A Singularity node serves the Solana
+//! API and also reports an EVM chain id, so it is classified by that id:
+//! release-0 (6174) is a mainnet, whatever its genesis hash. XRPL servers report a NetworkID; only
 //! the public testnet (1) and devnet (2) count as test networks, and a
 //! server that reports none is treated as mainnet.
 //!
@@ -34,7 +36,8 @@ pub enum NetworkClass {
 
 /// EVM chain ids treated as test networks: local nodes (anvil, hardhat),
 /// Ethereum Sepolia, Holesky and Hoodi, and the public testnets of Base,
-/// Arbitrum, Optimism, Polygon, HyperEVM and Monad.
+/// Arbitrum, Optimism, Polygon, HyperEVM, Monad and BNB Smart Chain, and
+/// Singularity's practice chain. Singularity release-0 is 6174 and stays out.
 pub const EVM_TEST_CHAIN_IDS: &[(u64, &str)] = &[
     (31_337, "anvil / hardhat"),
     (1_337, "local development"),
@@ -47,6 +50,8 @@ pub const EVM_TEST_CHAIN_IDS: &[(u64, &str)] = &[
     (80_002, "Polygon Amoy"),
     (998, "HyperEVM testnet"),
     (10_143, "Monad testnet"),
+    (97, "BNB Smart Chain testnet"),
+    (17_743, "Singularity practice chain"),
 ];
 
 /// Base58 genesis hash of Solana mainnet-beta.
@@ -62,13 +67,16 @@ pub fn evm_network_class(chain_id: u64) -> NetworkClass {
     }
 }
 
-/// Class of the Solana cluster whose base58 genesis hash is `genesis`.
-pub fn solana_network_class(genesis: &str) -> NetworkClass {
+/// Class of the Solana-API network whose base58 genesis hash is `genesis`.
+///
+/// `evm_chain_id` is what the same endpoint reports for `eth_chainId`: `None`
+/// on a Solana cluster, which has no such method, and an id on a Singularity
+/// node, which is then classed by [`evm_network_class`].
+pub fn solana_network_class(genesis: &str, evm_chain_id: Option<u64>) -> NetworkClass {
     if genesis == SOLANA_MAINNET_GENESIS {
-        NetworkClass::Mainnet
-    } else {
-        NetworkClass::Testnet
+        return NetworkClass::Mainnet;
     }
+    evm_chain_id.map_or(NetworkClass::Testnet, evm_network_class)
 }
 
 /// Class of the XRPL network whose server reports `network_id`
@@ -133,18 +141,29 @@ mod tests {
 
     #[test]
     fn network_evm_mainnet_ids_and_unknown_ids_are_mainnet() {
-        for id in [1, 8_453, 42_161, 10, 137, 999, 143, 56, 424_242] {
+        for id in [1, 8_453, 42_161, 10, 137, 999, 143, 56, 6_174, 424_242] {
             assert_eq!(evm_network_class(id), NetworkClass::Mainnet, "chain id {id}");
         }
-        for id in [31_337, 11_155_111, 84_532, 421_614, 11_155_420, 80_002, 998, 10_143] {
+        for id in [31_337, 11_155_111, 84_532, 421_614, 11_155_420, 80_002, 998, 10_143, 97, 17_743] {
             assert_eq!(evm_network_class(id), NetworkClass::Testnet, "chain id {id}");
         }
     }
 
     #[test]
     fn network_solana_mainnet_beta_genesis_is_mainnet() {
-        assert_eq!(solana_network_class(SOLANA_MAINNET_GENESIS), NetworkClass::Mainnet);
-        assert_eq!(solana_network_class("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"), NetworkClass::Testnet);
+        assert_eq!(solana_network_class(SOLANA_MAINNET_GENESIS, None), NetworkClass::Mainnet);
+        assert_eq!(solana_network_class(SOLANA_MAINNET_GENESIS, Some(17_743)), NetworkClass::Mainnet);
+        assert_eq!(solana_network_class("EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG", None), NetworkClass::Testnet);
+    }
+
+    /// A Singularity genesis hash is not known in advance, so the EVM chain
+    /// id decides: release-0 and any unlisted id are mainnets.
+    #[test]
+    fn network_singularity_is_classed_by_its_evm_chain_id() {
+        let genesis = "48e8a6FHB3CANQetLYE83frAu5zUy12uBiE75bdq5tYo";
+        assert_eq!(solana_network_class(genesis, Some(6_174)), NetworkClass::Mainnet);
+        assert_eq!(solana_network_class(genesis, Some(424_242)), NetworkClass::Mainnet);
+        assert_eq!(solana_network_class(genesis, Some(17_743)), NetworkClass::Testnet);
     }
 
     #[test]

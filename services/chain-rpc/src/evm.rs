@@ -88,7 +88,7 @@ const fn h32(s: &str) -> [u8; 32] {
 /// Named EVM networks, testnets and mainnets. Mainnets still need
 /// `mainnet_enabled`, which nothing in this repository sets.
 ///
-/// Hashes were read on 2026-12-07 and agree across the providers listed
+/// Hashes were read on 2026-12-07 unless an entry says otherwise, and agree across the providers listed
 /// in the comment on each entry. Pruned public nodes refuse old blocks
 /// (Ethereum mainnet and Base Sepolia public nodes start at blocks
 /// 15,500,000 and 55,000,000; HyperEVM's own RPC refuses block 0), so each
@@ -170,6 +170,16 @@ pub const EVM_CHAINS: &[EvmChain] = &[
     EvmChain { chain_id: 143, name: "Monad", fee_model: EvmFeeModel::L1, anchors: &[
         (0, h32("0c47353304f22b1c15706367d739b850cda80b5c87bbc335014fef3d88deaac9")),
         (10_000_000, h32("be3b433feba298f1654a37a6403abb181e6dd46746ede69bb9b9228c002dafa9")),
+    ] },
+    // Read 2026-12-23: bnbchain.org, zan.top, nodereal.io.
+    EvmChain { chain_id: 97, name: "BNB Smart Chain testnet", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("6d3c66c5357ec91d5c43af47e234a939b22557cbb552dc45bebbceeed90fbe34")),
+        (75_000_000, h32("898397c169783a3b22c4cd900a1423f0e929e3bbdd9bc371c6c5b87404d8d189")),
+    ] },
+    // Read 2026-12-23: bnbchain.org, drpc and 1rpc for block 0; bnbchain.org, drpc and publicnode for the checkpoint.
+    EvmChain { chain_id: 56, name: "BNB Smart Chain", fee_model: EvmFeeModel::L1, anchors: &[
+        (0, h32("0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b")),
+        (60_000_000, h32("8f4154902cb1ccdbc9f98c02090415b310111a118cdd03341c7d11b1fdf6518a")),
     ] },
 ];
 

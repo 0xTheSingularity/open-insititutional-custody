@@ -98,8 +98,22 @@ invitation?** and registers a passkey within 24 hours. After that they sign
 in with **Sign in with passkey**. Open the console at
 `http://localhost:4174`: browsers refuse passkeys on `127.0.0.1`. Sessions
 are 8-hour HttpOnly, SameSite=Strict cookies, and five failed sign-ins
-(password or passkey) lock an account for 15 minutes. OIDC single sign-on is
-not implemented.
+(password or passkey) lock an account for 15 minutes.
+
+**Company sign-in** replaces all of that when `OIC_CONSOLE_SSO_ISSUER`,
+`OIC_CONSOLE_SSO_AUDIENCE`, `OIC_CONSOLE_SSO_DOMAIN` and
+`OIC_CONSOLE_SSO_ADMIN` are set (all or none). Cloudflare Access signs people
+in, and the server checks its signed token on every sign-in
+(`src/lib/sso.ts`).
+
+**Approval keys** are separate from sign-in. Each person adds a passkey,
+YubiKey or Ledger under **Approvals**, and two Admins sign off each key. Keys
+belong to the console's host name, so a public approver page must be on that
+host or a subdomain of it.
+
+**Alerts** go to Slack with `OIC_NOTIFY_SLACK_WEBHOOK`, and by email with
+`OIC_NOTIFY_EMAIL_ACCOUNT`, `OIC_NOTIFY_EMAIL_TOKEN` and
+`OIC_NOTIFY_EMAIL_FROM` (Cloudflare Email Sending; needs company sign-in).
 
 Team roles map onto the RFC 004 §3 presets in `src/lib/roles.ts`: Admin
 (`security_admin`), Proposer (`treasury_operator`), Approver
@@ -119,8 +133,8 @@ Rules the console enforces (tests in `tests/team.test.ts`):
   with a fresh passkey prompt. The person being changed cannot vote; changes
   expire after 48 hours. Turning mainnet off applies at once.
 - Offboarding ends sessions, blocks sign-in and revokes every console passkey.
-  Retire the member's custody approval passkey separately with an
-  admin-quorum credential change; until then the authority still accepts it.
+  It also opens a retirement proposal for each of the member's approval keys;
+  the authority accepts a key until that proposal is approved.
 - An intent the console forwards must name the signed-in member as
   `proposer_credential_id`. The custody authority refuses an approval from
   that member, so nobody approves their own proposal. The console's custody

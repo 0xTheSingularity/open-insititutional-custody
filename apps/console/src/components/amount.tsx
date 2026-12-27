@@ -1,13 +1,17 @@
 import type { SampleAsset } from "@/lib/sample-treasury";
+import { cn } from "@/lib/utils";
 
 /** Render a base-unit string as a decimal amount with its symbol, without
  * converting through `Number`; the title shows the raw base units. */
 export function Amount({
   units,
   asset,
+  className,
 }: {
   units: string;
   asset: Pick<SampleAsset, "decimals" | "symbol">;
+  /** Overrides the size where an amount is the headline of a screen. */
+  className?: string;
 }) {
   // Base units never pass through Number, including values beyond 2^53.
   const digits = BigInt(units)
@@ -20,12 +24,12 @@ export function Amount({
     : "";
   return (
     <span
-      className="font-mono text-sm break-all tabular-nums"
+      className={cn("break-all tabular-nums", className)}
       title={`${units} base units`}
     >
       {whole}
       {fraction ? `.${fraction}` : ""}{" "}
-      <span className="text-xs text-muted-foreground">{asset.symbol}</span>
+      <span className="text-[0.85em] text-muted-foreground">{asset.symbol}</span>
     </span>
   );
 }

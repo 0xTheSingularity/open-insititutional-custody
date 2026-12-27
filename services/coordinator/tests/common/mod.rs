@@ -163,7 +163,7 @@ impl World {
         assert_eq!(reg.operation_family_id, family_id_for(&intent.intent_id).unwrap());
     }
 
-    fn grant(&self, built: &BuiltCandidate, approver: usize, scope: GrantScope, expires_at: u64) -> ApprovalGrant {
+    pub fn grant(&self, built: &BuiltCandidate, approver: usize, scope: GrantScope, expires_at: u64) -> ApprovalGrant {
         let (cred, sk, role) = &self.approvers[approver];
         let p = &built.package;
         sign_grant(

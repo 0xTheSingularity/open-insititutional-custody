@@ -25,7 +25,7 @@ use oic_authorization_state::{
     CredentialChange, destination_diff, policy_diff, ChangeDirection, ConfigDiff, DiffEntry, FreezeProposal, FreezeScope, PolicyChangeOutcome, UnfreezeProposal,
 };
 use oic_canonical_encoding::domain_hash;
-use oic_policy_kernel::{count_quorum_signatures, destination_hash, policy_hash};
+use oic_policy_kernel::{count_quorum_signatures, destination_hash, policy_hash, ApproverKey};
 use oic_peer_wire::{CeremonyOpen, CeremonyProcedure};
 use oic_service_reconciler::JournalCorrection;
 
@@ -214,6 +214,49 @@ pub struct ApproverRetirement {
     pub reason: String,
 }
 
+/// A request to let one more passkey approve transfers.
+///
+/// How to use: the approver's browser creates an approval-only passkey, a
+/// caller that knows who is signed in checks the registration, and posts this
+/// to `POST /v1/approval-credentials/enrollments`. The reply lists the
+/// configuration proposals still to be signed, in order: the signers' trust
+/// configuration that lists the key, then the authority's enrollment of it.
+/// Posting again returns what is left, so a proposal another change displaced
+/// is made again. Keys are never edited: retire one and enroll another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverEnrollment {
+    /// The credential to enroll; its key must be `web_authn`.
+    pub credential: ApproverCredential,
+    /// The passkey's raw credential id, which a browser needs to ask for it.
+    pub raw_credential_id: Bytes,
+    /// What its owner calls it, such as `Ledger`.
+    pub label: String,
+}
+
+/// One passkey enrolled for approvals, as `GET /v1/approval-credentials`
+/// lists it for the approver page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproverPasskey {
+    /// The credential grants name.
+    pub credential_id: CredentialId,
+    /// The person it belongs to.
+    pub person_id: CredentialId,
+    /// What its owner calls it.
+    pub label: String,
+    /// The raw credential id for `allowCredentials`.
+    pub raw_credential_id: Bytes,
+    /// The site the passkey works on.
+    pub rp_id: String,
+    /// The approval role its grants must claim.
+    pub role: ApprovalRole,
+}
+
+const APPROVER_PASSKEY: &str = "approver-passkey";
+/// Longest raw credential id WebAuthn allows.
+const MAX_RAW_CREDENTIAL_ID: usize = 1023;
+const MAX_KEY_LABEL: usize = 64;
+
 /// Body of `POST /v1/destinations/resign`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -253,8 +296,8 @@ pub enum ConfigurationChange {
     Wallet { wallet: ChainWallet, key: Box<KeyDescriptor> },
     /// Authorization to run a key ceremony.
     RecoveryCeremony { ceremony: RecoveryCeremony },
-    /// Retirement of one custody approval credential; the authority applies
-    /// it with the collected admin signatures.
+    /// Enrollment or retirement of one custody approval credential; the
+    /// authority applies it with the collected admin signatures.
     ApprovalCredential { change: CredentialChange },
     /// A token to enroll and the next material enrollment that lists it;
     /// administrators sign the enrollment's hash (see `assets.rs`).
@@ -287,6 +330,10 @@ pub enum ConfigurationChange {
     /// signers; administrators sign `admin_roster_hash` (see
     /// `admin_roster.rs`).
     AdminRoster { roster: Box<oic_signer::AdminRoster> },
+    /// Restart a chain scan at a recent finalized block, skipping history the
+    /// endpoint no longer serves (see `reanchor.rs`); administrators sign
+    /// [`crate::ScanReanchor::hash`].
+    Reanchor { reanchor: Box<crate::ScanReanchor> },
 }
 
 /// Where a configuration proposal is in its lifecycle.
@@ -514,6 +561,18 @@ impl<S: AuthorityStore> Api<S> {
             }
         }
         Ok(out.into_values().collect())
+    }
+
+    /// The newest version of every destination, provisioned or activated by
+    /// proposal: the ones a new transfer can name.
+    pub fn destinations(&self) -> OicResult<Vec<CounterpartyDestination>> {
+        let mut ids: std::collections::BTreeSet<DestinationId> = self.catalog.destinations.keys().map(|(id, _)| id.clone()).collect();
+        ids.extend(self.store.records::<CounterpartyDestination>("destination")?.into_iter().map(|d| d.destination_id));
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(self.destination_versions(&id)?.pop());
+        }
+        Ok(out)
     }
 
     /// The signing participants for a key: the catalog's enrolled set (while
@@ -922,6 +981,90 @@ impl<S: AuthorityStore> Api<S> {
         Ok(proposals)
     }
 
+    /// Propose enrolling an approval passkey
+    /// (`POST /v1/approval-credentials/enrollments`), requiring `administer`
+    /// on every vault. Returns the proposals still to be signed, in order (see
+    /// [`ApproverEnrollment`]). `InvalidRequest` for a key that is not a
+    /// passkey or a bad label or raw id; `Conflict` when the credential id is
+    /// already enrolled, retired, or requested with other content.
+    ///
+    /// Verify: `cargo test -p oic-service-api --test governance approval_passkey`
+    pub fn propose_approver_enrollment(&self, principal: &ApiCredential, request: ApproverEnrollment) -> OicResult<Vec<ConfigurationProposal>> {
+        self.authorize_institution(principal, Scope::Administer)?;
+        request.credential.validate()?;
+        if !matches!(request.credential.verifying_key, ApproverKey::WebAuthn { .. }) {
+            return Err(OicError::invalid_request("only a passkey can be enrolled here"));
+        }
+        if request.raw_credential_id.is_empty() || request.raw_credential_id.len() > MAX_RAW_CREDENTIAL_ID {
+            return Err(OicError::invalid_request("raw credential id must be 1 to 1023 bytes"));
+        }
+        let label = request.label.trim();
+        if label.is_empty() || label != request.label || label.len() > MAX_KEY_LABEL || label.chars().any(char::is_control) {
+            return Err(OicError::invalid_request("name the key in 1 to 64 plain characters"));
+        }
+        let credential = &request.credential;
+        let id = &credential.credential_id;
+        let authority = self.coordinator.authority();
+        if authority.approval_enrollments()?.contains_key(id) {
+            return Err(OicError::new(ErrorCode::Conflict, "this approval key is already enrolled or was retired"));
+        }
+        let trust = self.current_signer_trust()?;
+        let listed = trust.governance.approvers.iter().find(|a| &a.credential_id == id);
+        if listed.is_some_and(|a| a != credential) || self.store.insert_record(APPROVER_PASSKEY, id.as_str(), &request)? != request {
+            return Err(OicError::new(ErrorCode::Conflict, "this approval key was requested with other content"));
+        }
+        let mut proposals = Vec::new();
+        if listed.is_none() {
+            let mut next = trust.successor()?;
+            next.governance.approvers.push(credential.clone());
+            proposals.push(self.propose_signer_trust(principal, next)?);
+        }
+        let config = authority.config();
+        let change = CredentialChange {
+            institution_id: config.institution_id.clone(),
+            environment_id: config.environment_id.clone(),
+            credential_id: id.clone(),
+            previous_change: 0,
+            credential: Some(credential.clone()),
+        };
+        let diff = ConfigDiff {
+            entries: vec![DiffEntry {
+                path: format!("approval_credentials[{id}]"),
+                before: None,
+                after: Some(format!("{label}, a passkey of {}", credential.person_id)),
+                widens: true,
+            }],
+            direction: ChangeDirection::Widening,
+        };
+        let hash = change.hash()?;
+        proposals.push(self.new_proposal(principal, ConfigurationChange::ApprovalCredential { change }, hash, diff)?);
+        Ok(proposals)
+    }
+
+    /// The passkeys that can approve now (`GET /v1/approval-credentials`),
+    /// requiring `read`: enrolled in the authority and listed in the signers'
+    /// trust configuration.
+    pub fn approver_passkeys(&self, _principal: &ApiCredential) -> OicResult<Vec<ApproverPasskey>> {
+        let trusted = self.current_signer_trust()?.governance.approvers;
+        let requests: Vec<ApproverEnrollment> = self.store.records(APPROVER_PASSKEY)?;
+        let active = self.coordinator.authority().approval_credentials()?.unwrap_or_default();
+        Ok(requests
+            .into_iter()
+            .filter(|r| active.contains(&r.credential) && trusted.contains(&r.credential))
+            .filter_map(|r| match r.credential.verifying_key {
+                ApproverKey::WebAuthn { rp_id, .. } => Some(ApproverPasskey {
+                    credential_id: r.credential.credential_id,
+                    person_id: r.credential.person_id,
+                    label: r.label,
+                    raw_credential_id: r.raw_credential_id,
+                    rp_id,
+                    role: r.credential.role,
+                }),
+                ApproverKey::Ed25519(_) => None,
+            })
+            .collect())
+    }
+
     pub(crate) fn key(&self, key_id: &KeyId) -> OicResult<KeyDescriptor> {
         let key = match self.catalog.keys.get(key_id) {
             Some(k) => k.clone(),
@@ -956,7 +1099,8 @@ impl<S: AuthorityStore> Api<S> {
             | ConfigurationChange::Enrollment { .. }
             | ConfigurationChange::SignerTrust { .. }
             | ConfigurationChange::ApiCredential { .. }
-            | ConfigurationChange::AdminRoster { .. } => None,
+            | ConfigurationChange::AdminRoster { .. }
+            | ConfigurationChange::Reanchor { .. } => None,
             ConfigurationChange::Wallet { wallet, .. } => Some(vec![wallet.vault_id.clone()]),
             ConfigurationChange::RecoveryCeremony { ceremony } => Some(self.key_vaults(&ceremony.key_id)?),
             ConfigurationChange::KeyEnrollment { key, .. } => Some(self.key_vaults(&key.key_id)?),
@@ -1232,6 +1376,9 @@ impl<S: AuthorityStore> Api<S> {
                     let signer_side = !matches!(proposal.change, ConfigurationChange::Destination { .. }) || self.signer_quorums_met(&proposal.signed_hash, &proposal.signatures)?;
                     if count_quorum_signatures(&proposal.signed_hash.0, &proposal.signatures, &roster.admin_keys) < usize::from(roster.admin_quorum) || !signer_side {
                         ProposalState::Rejected { reason: format!("the admin roster in force (epoch {}) no longer carries a quorum of this change's signatures", roster.roster_epoch.0) }
+                    } else if let ConfigurationChange::Enrollment { enrollment, .. } = &proposal.change {
+                        // Persists the proposal itself, with the enrollment.
+                        return self.activate_enrollment(proposal.clone(), enrollment, now);
                     } else {
                         self.apply(&proposal, now)?
                     }
@@ -1257,6 +1404,7 @@ impl<S: AuthorityStore> Api<S> {
     /// Put a non-policy change in force; the caller persists the state.
     fn apply(&self, proposal: &ConfigurationProposal, now: UnixSeconds) -> OicResult<ProposalState> {
         match &proposal.change {
+            ConfigurationChange::Reanchor { reanchor } => return self.activate_reanchor(reanchor, now),
             ConfigurationChange::Destination { destination, min_signatures: Some(_) } => {
                 let _serial = crate::admin_roster::ROSTER_WRITES.lock();
                 // A re-signing: the same version, now with more signatures.
@@ -1330,11 +1478,18 @@ impl<S: AuthorityStore> Api<S> {
             ConfigurationChange::ApprovalCredential { change } => {
                 let authority = self.coordinator.authority();
                 // A retry after a lost acknowledgement: the authority already
-                // retired the credential, so record that instead of replaying
-                // a change whose `previous_change` is now stale.
+                // made the change, so record that instead of replaying one
+                // whose `previous_change` is now stale.
                 if let Some(done) = authority.approval_enrollments()?.get(&change.credential_id) {
-                    if done.credential.is_none() && done.commit_sequence > change.previous_change {
+                    if done.credential == change.credential && done.commit_sequence > change.previous_change {
                         return Ok(ProposalState::Active { at: now, commit_sequence: Some(done.commit_sequence) });
+                    }
+                }
+                // Signers refuse a grant from a key they do not list, after
+                // the transfer was approved, so they learn of the key first.
+                if let Some(credential) = &change.credential {
+                    if !self.current_signer_trust()?.governance.approvers.contains(credential) {
+                        return Err(OicError::new(ErrorCode::Conflict, "put the signer trust change for this approval key in force first"));
                     }
                 }
                 return match authority.change_credential(change.clone(), proposal.signatures.clone()) {

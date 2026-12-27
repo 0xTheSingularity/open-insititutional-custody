@@ -130,7 +130,7 @@ const STATES: Record<Unavailable | "sample" | "empty", { icon: typeof Plug; titl
   forbidden: {
     icon: LockKeyhole,
     title: "No access to super wallets",
-    body: "The console refused this request for your account. Ask a security administrator for the role it names.",
+    body: "The console refused this request for your account. Ask an Admin for the role it names.",
   },
   disconnected: {
     icon: Unplug,

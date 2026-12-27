@@ -112,7 +112,7 @@ export function CustodyProposalDetails({
   const receipt = activeReceipt(proposal.state);
   const rejected = rejectedReason(proposal.state);
   return (
-    <div className="space-y-3 rounded-md bg-muted/40 p-3 text-sm">
+    <div className="space-y-3 bg-muted/40 p-3 text-sm">
       {asset && identity && (
         <dl className="grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1">
           <dt className="text-muted-foreground">Token</dt>

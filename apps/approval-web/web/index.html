@@ -10,44 +10,62 @@
 </head>
 <body>
   <header class="bar">
-    <strong>OIC approver</strong>
+    <strong class="brand"><svg viewBox="0 0 1500 1500" aria-hidden="true"><path d="M 750 185.5 L 750 1314.5" fill="none" stroke="currentColor" stroke-width="109" stroke-linecap="butt" stroke-linejoin="miter"/><path d="M 185.5 750 L 1314.5 750" fill="none" stroke="currentColor" stroke-width="109" stroke-linecap="butt" stroke-linejoin="miter"/><path d="M 1314.5 750 C 979.47 750 750 562.47 750 185.5" fill="none" stroke="currentColor" stroke-width="109" stroke-linecap="butt" stroke-linejoin="miter"/><path d="M 185.5 750 C 520.53 750 750 937.53 750 1314.5" fill="none" stroke="currentColor" stroke-width="109" stroke-linecap="butt" stroke-linejoin="miter"/></svg>OIC approver</strong>
     <span id="network" class="badge">Network unknown</span>
   </header>
-  <p class="notice" role="note">Not audited; never use with real funds.</p>
   <main>
     <h1>Approve a transfer</h1>
-    <p class="lead">This page is separate from the console. It recomputes the transfer from the signed package bytes and signs with your approver key, which it decrypts only in this tab's memory.</p>
-
-    <section id="pick" class="card">
-      <label for="intent">Intent ID</label>
-      <div class="row">
-        <input id="intent" autocomplete="off" spellcheck="false" maxlength="100" placeholder="intent-…">
-        <button id="load" type="button">Review</button>
-      </div>
-    </section>
-
     <p id="status" role="status" aria-live="polite"></p>
 
-    <section id="review" class="card" hidden>
-      <div class="row spread">
-        <h2>Recomputed from the package</h2>
-        <span id="window" class="badge" aria-live="off"></span>
+    <section id="review" hidden>
+      <div class="panel outline">
+        <div class="row spread">
+          <span class="muted">You&rsquo;re approving</span>
+          <span id="window" class="badge" aria-live="off"></span>
+        </div>
+        <p class="amount"><span id="amount"></span> <span id="symbol" class="muted"></span></p>
+        <p class="muted">on <span id="on"></span></p>
       </div>
-      <dl id="card"></dl>
-      <form id="sign">
-        <label for="passphrase">Approver key passphrase</label>
-        <input id="passphrase" type="password" autocomplete="off" minlength="12" required>
+      <span class="arrow" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12l7 7 7-7"/></svg></span>
+      <div class="panel">
+        <span class="muted">To</span>
+        <p id="to" class="to"></p>
+        <p id="recipient" class="mono"></p>
+      </div>
+      <div class="panel">
+        <h2>Recomputed from the package</h2>
+        <dl id="card"></dl>
+      </div>
+      <div id="keys" hidden>
+        <p class="hint">Check the amount, recipient and network above, then approve.</p>
+        <div id="key-buttons"></div>
+      </div>
+      <form id="sign" hidden>
+        <div class="panel field">
+          <label for="passphrase">Approver key passphrase</label>
+          <input id="passphrase" type="password" autocomplete="off" minlength="12" required>
+        </div>
         <label class="check"><input id="confirm" type="checkbox" required> I checked the amount, recipient and network above.</label>
         <button id="approve" type="submit">Sign and send approval</button>
-        <p class="hint" id="approve-reason"></p>
       </form>
+      <p class="hint" id="approve-reason" role="alert"></p>
     </section>
 
-    <section id="done" class="card" hidden>
+    <section id="done" class="panel deep" hidden>
       <h2>Approval recorded</h2>
       <p id="done-text"></p>
-      <p class="hint">Return to the console tab and request submission. The grant expires in 5 minutes.</p>
+      <p id="done-next"></p>
     </section>
+
+    <section id="pick">
+      <div class="panel field">
+        <label for="intent">Intent ID</label>
+        <input id="intent" autocomplete="off" spellcheck="false" maxlength="100" placeholder="intent-…">
+      </div>
+      <button id="load" type="button">Review</button>
+    </section>
+
+    <p class="hint lead">This page is separate from the console. It recomputes the transfer from the signed package bytes before your key signs it.</p>
   </main>
 </body>
 </html>

@@ -147,6 +147,8 @@ pub(crate) struct ChainSetup {
     pub destinations: Vec<CounterpartyDestination>,
     pub profiles: Vec<oic_adapter_api::ChainProfile>,
     pub anchors: Vec<(ChainProfileId, u64, Bytes)>,
+    /// Different people who must approve each transfer.
+    pub required_approvals: u8,
 }
 
 /// Whether `v` is a signer trust configuration in a shape before the admin
@@ -473,6 +475,7 @@ pub fn bootstrap(state: &Path, handoff: &Path, approval_public_key: [u8; 32]) ->
             destinations,
             profiles,
             anchors: Vec::new(),
+            required_approvals: 1,
         },
     )
 }
@@ -548,7 +551,7 @@ pub(crate) fn finish(
     approval_public_key: [u8; 32],
     chain: ChainSetup,
 ) -> OicResult<()> {
-    let ChainSetup { environment_id, network, genesis, simulator_seeds, ledger_seeds, keys, sealed, wallets, assets, destinations, profiles, anchors } = chain;
+    let ChainSetup { environment_id, network, genesis, simulator_seeds, ledger_seeds, keys, sealed, wallets, assets, destinations, profiles, anchors, required_approvals } = chain;
     let adapter_of = |network_id: &NetworkId| {
         profiles.iter().find(|p| &p.network_id == network_id).map(|p| p.adapter_id.clone())
     };
@@ -582,7 +585,7 @@ pub(crate) fn finish(
                 window_seconds: 86_400,
                 max_outflow_base_units: rolling,
             }],
-            required_approvals: 1,
+            required_approvals,
             approval_roles: vec![ApprovalRole::TreasuryApprover],
             exclude_proposer: true,
             operating_window: None,
@@ -673,7 +676,7 @@ pub(crate) fn finish(
     stack.enroll()?;
     write_new(
         &handoff.join("console.json"),
-        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","submit","manage_users"]}),
+        &json!({"token":secrets.console,"credential_id":proposer(),"scopes":["read","propose","propose_for_members","submit","manage_users"]}),
     )?;
     write_new_bytes(
         &handoff.join("console.env"),
@@ -758,14 +761,18 @@ pub struct TokenSpec {
 }
 
 /// Tokens from `OIC_TESTNET_TOKENS` (a JSON array of [`TokenSpec`]), or
-/// test USDC on Sepolia and Solana devnet when unset.
+/// test USDC on Sepolia and Solana devnet when unset (Sepolia only when
+/// Singularity takes devnet's place: Circle's mint is not on it).
 pub fn tokens_from_env() -> OicResult<Vec<TokenSpec>> {
     match std::env::var("OIC_TESTNET_TOKENS").ok().filter(|v| !v.trim().is_empty()) {
         Some(v) => serde_json::from_str(&v).map_err(|e| OicError::invalid_request(format!("OIC_TESTNET_TOKENS: {e}"))),
-        None => Ok(vec![
-            TokenSpec { chain: "evm".into(), symbol: "USDC".into(), decimals: 6, address: SEPOLIA_USDC.into() },
-            TokenSpec { chain: "solana".into(), symbol: "USDC".into(), decimals: 6, address: DEVNET_USDC_MINT.into() },
-        ]),
+        None => {
+            let mut tokens = vec![TokenSpec { chain: "evm".into(), symbol: "USDC".into(), decimals: 6, address: SEPOLIA_USDC.into() }];
+            if crate::testnet::singularity_genesis()?.is_none() {
+                tokens.push(TokenSpec { chain: "solana".into(), symbol: "USDC".into(), decimals: 6, address: DEVNET_USDC_MINT.into() });
+            }
+            Ok(tokens)
+        }
     }
 }
 
@@ -920,8 +927,13 @@ fn move_file(rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>, from: &Path, 
     }
 }
 
-pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32], kind: NetworkKind) -> OicResult<()> {
+/// Provision a live-network install whose transfers each need
+/// `required_approvals` different people, none of them the proposer.
+pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32], kind: NetworkKind, required_approvals: u8) -> OicResult<()> {
     use crate::testnet;
+    if required_approvals == 0 {
+        return Err(OicError::invalid_request("a transfer needs at least one approval"));
+    }
     VerifyingKey::from_bytes(&approval_public_key).map_err(io)?;
     if kind == NetworkKind::Simulator {
         return Err(OicError::invalid_request("use bootstrap for the simulator profile"));
@@ -986,13 +998,14 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
         return Err(io("scan-anchors.json must hold one anchor per key in key-ceremony.json: EVM, Solana, Bitcoin, then XRPL"));
     }
     for ((a, source), p) in anchors.iter_mut().zip(chains.block_sources()).zip(&profiles) {
-        if source.block(a.height)?.state.hash != a.hash {
+        if retry_stale(ANCHOR_READ_DELAY, || source.block(a.height))?.state.hash != a.hash {
             return Err(OicError::scope(format!("the {} block at the recorded scan anchor height has a different hash; these keys were anchored on another network", p.display_name)));
         }
         a.chain_profile_id = p.chain_profile_id.clone();
     }
     let environment_id = ceremony.environment_id.clone();
     let names = testnet::CHAINS;
+    let solana_symbol = crate::live::Expected::for_kind(kind)?.solana_symbol;
     let destination_spec: DestinationSpec = match std::env::var("OIC_TESTNET_DESTINATIONS").ok().filter(|v| !v.trim().is_empty()) {
         Some(v) => serde_json::from_str(&v).map_err(|e| OicError::invalid_request(format!("OIC_TESTNET_DESTINATIONS: {e}")))?,
         None => DestinationSpec::default(),
@@ -1023,7 +1036,7 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
             address_display: display,
             active: true,
         });
-        let (symbol, decimals) = [("ETH", 18), ("SOL", 9), ("BTC", 8), ("XRP", 6)][i];
+        let (symbol, decimals) = [("ETH", 18), (solana_symbol, 9), ("BTC", 8), ("XRP", 6)][i];
         let native = AssetId::unchecked(format!("native-{}", names[i]));
         assets.push(Asset {
             asset_id: native.clone(),
@@ -1083,9 +1096,26 @@ pub fn bootstrap_live(state: &Path, handoff: &Path, approval_public_key: [u8; 32
             destinations,
             profiles,
             anchors: anchors.into_iter().map(|a| (a.chain_profile_id, a.height, a.hash)).collect(),
+            required_approvals,
         },
     )?;
     std::fs::remove_file(state.join(PENDING_FILE)).map_err(io)
+}
+
+/// Tries of one anchor read, and the wait between them.
+const ANCHOR_READ_TRIES: usize = 5;
+const ANCHOR_READ_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Repeat `read` while it reports `StaleEvidence`: public endpoints are load
+/// balanced, and a replica can lag the block another one just reported.
+fn retry_stale<T>(delay: std::time::Duration, mut read: impl FnMut() -> OicResult<T>) -> OicResult<T> {
+    for _ in 1..ANCHOR_READ_TRIES {
+        match read() {
+            Err(e) if e.code == ErrorCode::StaleEvidence => std::thread::sleep(delay),
+            done => return done,
+        }
+    }
+    read()
 }
 
 /// The pinned adapters, in wallet order, for an install of `kind`.
@@ -1169,6 +1199,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(aside.join("handoff/console.env")).unwrap(), "console.env");
     }
 
+    #[test]
+    fn a_lagging_endpoint_is_retried_and_other_errors_are_not() {
+        let mut calls = 0;
+        let mut run = |errors: usize, e: fn() -> OicError| {
+            calls = 0;
+            let r = retry_stale(std::time::Duration::ZERO, || {
+                calls += 1;
+                if calls <= errors { Err(e()) } else { Ok(calls) }
+            });
+            (r.map_err(|e| e.code), calls)
+        };
+        assert_eq!(run(2, || OicError::stale_evidence("lag")), (Ok(3), 3));
+        assert_eq!(run(99, || OicError::stale_evidence("lag")), (Err(ErrorCode::StaleEvidence), ANCHOR_READ_TRIES));
+        assert_eq!(run(99, || OicError::scope("wrong chain")), (Err(ErrorCode::ScopeMismatch), 1));
+    }
+
     fn approver_key() -> [u8; 32] {
         ed25519_dalek::SigningKey::from_bytes(&[3; 32]).verifying_key().to_bytes()
     }
@@ -1181,7 +1227,7 @@ mod tests {
         let (_dir, state, handoff) = unfinished();
         std::fs::remove_file(handoff.join("approval.json")).unwrap();
         std::fs::remove_file(handoff.join("console.env")).unwrap();
-        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet).unwrap_err();
+        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet, 1).unwrap_err();
         assert!(err.detail.contains("may have served"), "{}", err.detail);
         assert!(state.join("authority.json").exists() && state.join("provisioned.json").exists(), "no store was moved");
     }
@@ -1195,7 +1241,7 @@ mod tests {
         private_directory(&other).unwrap();
         std::fs::write(other.join("approval.json"), "another installation").unwrap();
         write_new(&state.join(PENDING_FILE), &PendingBootstrap { handoff: handoff.canonicalize().unwrap() }).unwrap();
-        let err = bootstrap_live(&state, &other, approver_key(), NetworkKind::Testnet).unwrap_err();
+        let err = bootstrap_live(&state, &other, approver_key(), NetworkKind::Testnet, 1).unwrap_err();
         assert!(err.detail.contains("rerun with that --handoff"), "{}", err.detail);
         assert_eq!(std::fs::read_to_string(other.join("approval.json")).unwrap(), "another installation");
         assert!(state.join("authority.json").exists() && handoff.join("console.env").exists(), "nothing was moved");
@@ -1210,7 +1256,7 @@ mod tests {
         private_directory(&state).unwrap();
         std::fs::write(state.join("provisioned.json"), "{}").unwrap();
         let running = bootstrap_lock(&state).unwrap();
-        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet).unwrap_err();
+        let err = bootstrap_live(&state, &handoff, approver_key(), NetworkKind::Testnet, 1).unwrap_err();
         assert!(err.detail.contains("another bootstrap"), "{}", err.detail);
         assert!(state.join("provisioned.json").exists(), "nothing was moved aside");
         drop(running);
