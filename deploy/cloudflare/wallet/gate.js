@@ -33,11 +33,12 @@ export function onlyReads(method, body) {
 /**
  * Handles one request from the container. `route` is the chain it is for;
  * `save()` resolves once the state is durable; `blocks` answers old getBlock
- * calls when the route is marked `recorded`.
+ * calls when the route is marked `recorded`. A `readOnly` route takes only GET.
  */
 export async function leave(request, { route, save, blocks, send = fetch }) {
   const url = new URL(request.url);
   if (!route) return new Response("This address is not allowed.", { status: 403 });
+  if (route.readOnly && request.method !== "GET") return new Response("This address can only be read.", { status: 403 });
   const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.text();
 
   if (route.recorded && body !== undefined) {

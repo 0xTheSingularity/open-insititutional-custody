@@ -18,6 +18,7 @@ import { Vault } from "./vault.js";
 const IDLE_MINUTES = 30;
 const RETRY_SECONDS = 5;
 const CONSOLE_PORT = 8174, APPROVER_PORT = 8188;
+const SIGN_IN = "sign-in";
 const WALLET = "/opt/oic/deploy/cloudflare/wallet/wallet.sh";
 
 const page = (title, text) => `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
@@ -34,7 +35,9 @@ function notReady(request, title, text) {
 export class Wallet extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.routes = JSON.parse(env.ROUTES);
+    this.settings = JSON.parse(env.WALLET_ENV);
+    // The console checks every sign-in against Access's public keys.
+    this.routes = { ...JSON.parse(env.ROUTES), [SIGN_IN]: { url: this.settings.OIC_CONSOLE_SSO_ISSUER, readOnly: true } };
     this.vault = new Vault({ storage: ctx.storage, bucket: env.STATE, kms: kms({ provider: env.GCP_PROVIDER, name: env.KMS_KEY }) });
     this.blocks = new BlockRecord(ctx.storage.sql, (method, params) => this.#node(method, params));
     this.waking = null;
@@ -83,10 +86,11 @@ export class Wallet extends DurableObject {
     const state = await this.vault.open(signIn);
     container.start({ image: container.images.wallet, instance: this.env.INSTANCE, enableInternet: false });
     container.monitor().catch((error) => console.error(`wallet: the container stopped: ${error.message}`));
-    const names = Object.keys(this.routes);
+    const names = Object.keys(this.routes).filter((name) => name !== SIGN_IN);
     for (const name of names) await container.interceptOutboundHttp(`${name}.gate`, this.ctx.exports.WayOut({ props: { name } }));
+    await container.interceptOutboundHttps(new URL(this.routes[SIGN_IN].url).hostname, this.ctx.exports.WayOut({ props: { name: SIGN_IN } }));
     if (state) await this.#run(["unpack"], new Blob([state]).stream());
-    const env = { ...JSON.parse(this.env.WALLET_ENV), OIC_GATE_HOSTS: names.map((name) => `${name}.gate`).join(" ") };
+    const env = { ...this.settings, OIC_GATE_HOSTS: names.map((name) => `${name}.gate`).join(" ") };
     if (this.env.OIC_APPROVAL_PASSPHRASE) env.OIC_APPROVAL_PASSPHRASE = this.env.OIC_APPROVAL_PASSPHRASE;
     const wallet = await container.exec([WALLET, "run"], { env, stderr: "combined" });
     this.ctx.waitUntil(this.#watch(wallet));

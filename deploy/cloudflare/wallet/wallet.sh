@@ -8,6 +8,9 @@ export OIC_HOME=/var/lib/oic
 case ${1:-} in
   unpack) tar -xzf - -C "$OIC_HOME" ;;
   pack)
+    # A wallet that is still being created has nothing to keep: if it stops
+    # now, the next start creates it afresh.
+    [[ -f $OIC_HOME/state/ready.json ]] || { echo 'the wallet is still being created' >&2; exit 3; }
     # Stopped, the files stand still: a copy is then what a power cut would
     # leave, which every store here already recovers from.
     writers='oic-local-stack|node|next-server.*'
@@ -16,6 +19,8 @@ case ${1:-} in
     tar -czf - -C "$OIC_HOME" --exclude=./run --exclude=./approval-web . ;;
   run)
     export OIC_RELEASE=1 OIC_PREBUILT=1
+    # HTTPS out of the container is answered with this authority (wallet.js).
+    export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt
     # Each chain gets a loopback port that leads to the front door (gate.js).
     port=9900
     for host in ${OIC_GATE_HOSTS:?}; do

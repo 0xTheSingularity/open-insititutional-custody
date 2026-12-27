@@ -14,7 +14,7 @@
   // Records the chain's blocks, awake or not (blocks.js).
   "triggers": { "crons": ["* * * * *"] },
   "containers": [
-    { "class_name": "Wallet", "scheduling_policy": "durable_object", "images": { "wallet": { "image": "registry.cloudflare.com/ACCOUNT/oic-wallet:TAG" } } }
+    { "class_name": "Wallet", "scheduling_policy": "durable_object", "images": { "wallet": { "image": "registry.cloudflare.com/ACCOUNT/oic-wallet@sha256:DIGEST" } } }
   ],
   "durable_objects": { "bindings": [{ "name": "WALLET", "class_name": "Wallet" }] },
   "exports": { "Wallet": { "type": "durable-object", "storage": "sqlite" } },
@@ -29,6 +29,6 @@
     // inside the container, the next 9902, and so on.
     "ROUTES": "{\"singularity\":{\"url\":\"https://rpc.example.com\",\"recorded\":true}}",
     // Settings of scripts/oic-up.sh, as JSON.
-    "WALLET_ENV": "{\"OIC_NETWORK\":\"testnet\",\"OIC_REQUIRED_APPROVALS\":\"2\",\"OIC_SINGULARITY_RPC_URL\":\"http://127.0.0.1:9901\"}"
+    "WALLET_ENV": "{\"OIC_NETWORK\":\"testnet\",\"OIC_REQUIRED_APPROVALS\":\"2\",\"OIC_CONSOLE_SSO_ISSUER\":\"https://TEAM.cloudflareaccess.com\",\"OIC_SINGULARITY_RPC_URL\":\"http://127.0.0.1:9901\"}"
   }
 }

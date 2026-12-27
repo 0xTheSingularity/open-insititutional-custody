@@ -50,3 +50,16 @@ test("gate: old blocks come from the record, and an unrecorded one is refused", 
   assert.deepEqual(refused.order, []);
   assert.deepEqual((await run(t, "http://sing.gate/", rpc("getBlock", [3]), { blocks })).order, ["sent https://rpc.sing.test/"]);
 });
+
+test("a read-only address refuses anything but GET", async () => {
+  const sent = [];
+  const go = (method) => leave(new Request("https://team.example/cdn-cgi/access/certs", { method, body: method === "GET" ? undefined : "{}" }), {
+    route: { url: "https://team.example", readOnly: true },
+    save: () => assert.fail("nothing to save"),
+    blocks: {},
+    send: async (url) => { sent.push(url); return new Response("keys"); },
+  });
+  assert.equal((await go("GET")).status, 200);
+  assert.equal((await go("POST")).status, 403);
+  assert.deepEqual(sent, ["https://team.example/cdn-cgi/access/certs"]);
+});
