@@ -6,6 +6,9 @@
  *
  * Verify: node --test deploy/cloudflare/wallet/gate.test.mjs
  */
+/** The wallet visits its chains in turn, so one slow endpoint would hold up the rest. */
+const READ_MS = 10_000;
+
 /** Calls that only read. Anything not listed is treated as a payment. */
 const READS = new Set([
   // Singularity and Solana
@@ -35,7 +38,7 @@ export function onlyReads(method, body) {
  * `save()` resolves once the state is durable; `blocks` answers old getBlock
  * calls when the route is marked `recorded`. A `readOnly` route takes only GET.
  */
-export async function leave(request, { route, save, blocks, send = fetch }) {
+export async function leave(request, { route, save, blocks, send = fetch, readMs = READ_MS }) {
   const url = new URL(request.url);
   if (!route) return new Response("This address is not allowed.", { status: 403 });
   if (route.readOnly && request.method !== "GET") return new Response("This address can only be read.", { status: 403 });
@@ -55,7 +58,8 @@ export async function leave(request, { route, save, blocks, send = fetch }) {
     }
   }
 
-  if (!onlyReads(request.method, body)) {
+  const reads = onlyReads(request.method, body);
+  if (!reads) {
     try {
       await save();
     } catch (error) {
@@ -69,5 +73,12 @@ export async function leave(request, { route, save, blocks, send = fetch }) {
   const headers = new Headers({ Accept: "application/json" });
   const type = request.headers.get("Content-Type");
   if (type) headers.set("Content-Type", type);
-  return send(target.href, { method: request.method, headers, body, redirect: "manual" });
+  const call = { method: request.method, headers, body, redirect: "manual" };
+  // Never cut a payment short: the wallet would not learn whether it was sent.
+  if (!reads) return send(target.href, call);
+  try {
+    return await send(target.href, { ...call, signal: AbortSignal.timeout(readMs) });
+  } catch (error) {
+    return new Response(`The chain endpoint did not answer: ${error.name}`, { status: 504 });
+  }
 }

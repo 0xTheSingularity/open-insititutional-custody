@@ -63,3 +63,15 @@ test("a read-only address refuses anything but GET", async () => {
   assert.equal((await go("POST")).status, 403);
   assert.deepEqual(sent, ["https://team.example/cdn-cgi/access/certs"]);
 });
+
+test("a slow read is given up, a slow payment is not", async () => {
+  const go = (method) => leave(new Request("http://sepolia.gate/", { method: "POST", body: JSON.stringify({ method }) }), {
+    route: { url: "https://node.example" }, save: async () => {}, blocks: {}, readMs: 20,
+    send: (_url, { signal }) => new Promise((done, fail) => {
+      signal?.addEventListener("abort", () => fail(signal.reason));
+      setTimeout(() => done(new Response("late")), 60);
+    }),
+  });
+  assert.equal((await go("eth_call")).status, 504);
+  assert.equal(await (await go("eth_sendRawTransaction")).text(), "late");
+});

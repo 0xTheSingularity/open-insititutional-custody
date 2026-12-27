@@ -25,8 +25,13 @@ case ${1:-} in
     # HTTPS out of the container is answered with this authority (wallet.js).
     export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt
     # Each chain gets a loopback port, from 9901 up, that leads to the front door.
-    # Word splitting is wanted: one argument for each name.
-    node "$(dirname "$0")/forward.mjs" 9901 ${OIC_GATE_HOSTS:?} &
+    read -ra hosts <<<"${OIC_GATE_HOSTS:?}"
+    node "$(dirname "$0")/forward.mjs" 9901 "${hosts[@]}" &
+    # The wallet stops when a chain refuses its first call, so wait for the last port.
+    for _ in $(seq 100); do
+      (exec 3<>"/dev/tcp/127.0.0.1/$((9900 + ${#hosts[@]}))") 2>/dev/null && break
+      sleep 0.1
+    done
     # The services listen on loopback; these two let the front door in.
     socat TCP-LISTEN:8174,fork,reuseaddr TCP:127.0.0.1:4174 &
     socat TCP-LISTEN:8188,fork,reuseaddr TCP:127.0.0.1:8788 &

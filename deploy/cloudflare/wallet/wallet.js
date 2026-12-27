@@ -70,8 +70,9 @@ export class Wallet extends DurableObject {
         console.error(`wallet: no answer yet: ${error.message}`);
       }
       if (reply) {
-        // What a person was told happened must survive a crash.
-        if (request.method !== "GET" && request.method !== "HEAD") await this.#save();
+        // What a person was told must survive a crash: what they did, and a new
+        // wallet's address, whose keys would be gone with the container.
+        if (this.unsaved || (request.method !== "GET" && request.method !== "HEAD")) await this.#save();
         this.failed = false;
         return reply;
       }
@@ -84,6 +85,7 @@ export class Wallet extends DurableObject {
   async #wake(signIn) {
     const { container } = this.ctx;
     const state = await this.vault.open(signIn);
+    this.unsaved = !state;
     container.start({ image: container.images.wallet, instance: this.env.INSTANCE, enableInternet: false });
     container.monitor().catch((error) => console.error(`wallet: the container stopped: ${error.message}`));
     const names = Object.keys(this.routes).filter((name) => name !== SIGN_IN);
@@ -116,8 +118,9 @@ export class Wallet extends DurableObject {
     return new Uint8Array(stdout);
   }
 
-  #save() {
-    return this.vault.save(() => this.#run(["pack"]));
+  async #save() {
+    await this.vault.save(() => this.#run(["pack"]));
+    this.unsaved = false;
   }
 
   /** One request out of the container; called by WayOut. */
