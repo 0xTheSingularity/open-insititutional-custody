@@ -24,12 +24,9 @@ case ${1:-} in
     export OIC_RELEASE=1 OIC_PREBUILT=1
     # HTTPS out of the container is answered with this authority (wallet.js).
     export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt
-    # Each chain gets a loopback port that leads to the front door (gate.js).
-    port=9900
-    for host in ${OIC_GATE_HOSTS:?}; do
-      port=$((port + 1))
-      socat "TCP-LISTEN:$port,bind=127.0.0.1,fork,reuseaddr" "TCP:$host:80" &
-    done
+    # Each chain gets a loopback port, from 9901 up, that leads to the front door.
+    # Word splitting is wanted: one argument for each name.
+    node "$(dirname "$0")/forward.mjs" 9901 ${OIC_GATE_HOSTS:?} &
     # The services listen on loopback; these two let the front door in.
     socat TCP-LISTEN:8174,fork,reuseaddr TCP:127.0.0.1:4174 &
     socat TCP-LISTEN:8188,fork,reuseaddr TCP:127.0.0.1:8788 &
