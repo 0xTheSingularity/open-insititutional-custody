@@ -93,6 +93,12 @@ impl Chain {
 /// must sign a roster with further committees.
 pub const KEY_EPOCHS: u64 = 8;
 
+/// The peers a running signer's transport currently sees (a valid Hello
+/// within the convergence TTL), as a canonical `BTreeSet<NodeId>` in its
+/// node directory. `oic-node run` keeps it current and removes it on a clean
+/// stop; the key ceremony commands read it (`ceremony::wait_for_signer_links`).
+pub const CONVERGED_PEERS: &str = "converged-peers.bin";
+
 /// `node.json`: the public description of one node directory.
 #[derive(Serialize, Deserialize)]
 ///

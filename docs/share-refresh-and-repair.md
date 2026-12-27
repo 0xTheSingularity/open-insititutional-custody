@@ -279,6 +279,10 @@ under test):
   epochs 1 to 8; `oic-node refresh` and `oic-node repair --target N` run the
   ceremonies for either chain and enroll the new descriptor, together with
   every registered super wallet user's key descriptor at the new epoch.
+  Neither opens the ceremony until every signer's transport sees every
+  other signer (`<node>/converged-peers.bin`, see "Networked key
+  generation" in `docs/signer-network.md`), so the 300-second deadline
+  starts only once every link is up.
   If the budget passes or a core aborts, the error lists every signer's
   last state and last status error. `NotFound` after `running` means the
   core dropped the unfinished ceremony at its 300-second deadline.
