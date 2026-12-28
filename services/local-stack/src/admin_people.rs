@@ -118,6 +118,14 @@ impl Stack {
         })
     }
 
+    /// Whether people have taken over, or are taking over, the administrator
+    /// keys. A host that merely holds too few keys for a quorum is not that
+    /// case: the authority and the signers refuse it themselves.
+    pub(crate) fn people_sign(&self) -> OicResult<bool> {
+        let roster = self.api.coordinator.authority().admin_roster()?;
+        Ok(lock(&self.admin_people.target)?.is_some() || self.dev_admin.as_ref().is_none_or(|keys| keys.on_roster(&roster).is_empty()))
+    }
+
     /// Start moving the administrators to `people`.
     pub(crate) fn set_admin_people(&self, p: &ApiCredential, people: People) -> OicResult<()> {
         self.api.authorize_institution(p, oic_service_api::Scope::Administer)?;

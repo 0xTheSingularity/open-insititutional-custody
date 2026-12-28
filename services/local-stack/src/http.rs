@@ -334,7 +334,7 @@ async fn approve_proposal(
         if matches!(proposal.change, oic_service_api::ConfigurationChange::Reanchor { .. }) {
             return Err(OicError::invalid_request("approve a re-anchor through /local/v1/reanchors/{id}/approve, typing its reason and amounts"));
         }
-        if !s.server_signs()? {
+        if s.people_sign()? {
             return Err(OicError::new(ErrorCode::Conflict, "people hold the administrator keys: sign this change on the approver page"));
         }
         let signature = keys.admin_sign(&who.credential_id, &proposal.signed_hash)?;
