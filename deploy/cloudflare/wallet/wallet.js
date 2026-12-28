@@ -89,7 +89,7 @@ export class Wallet extends DurableObject {
       }
     }
     return this.failed
-      ? notReady(request, "The wallet did not start", "Trying again. If this stays, ask whoever runs the wallet.")
+      ? notReady(request, "Starting the wallet again", "It stopped. Nothing that was saved is lost. If this page stays, ask whoever runs the wallet.")
       : this.unsaved
         ? notReady(request, "Creating the wallet", "Making its keys takes about 10 minutes and happens once. Leave this page open.")
         : notReady(request, "Waking the wallet", "It switches off when nobody uses it. This page opens it as soon as it is ready.");
