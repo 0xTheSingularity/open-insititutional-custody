@@ -779,7 +779,7 @@ impl SolanaWatchedBlocks {
     fn resume(&self, export: &oic_service_reconciler::OperationsExport) -> OicResult<Option<u64>> {
         let profile = self.client.profile().chain_profile_id;
         let Some(recorded) = export.scanned_blocks.get(&profile) else { return Ok(None) };
-        let Some(&tip) = recorded.keys().next_back() else { return Ok(None) };
+        let Some((&tip, _)) = recorded.last_key_value() else { return Ok(None) };
         let booked = export
             .journal
             .iter()
@@ -790,11 +790,7 @@ impl SolanaWatchedBlocks {
             .max();
         let mut s = self.lock()?;
         let anchor = s.anchor.0;
-        s.known = recorded
-            .iter()
-            .filter(|(h, hash)| **h > anchor && recorded.get(&(**h - 1)).is_some_and(|before| before != *hash))
-            .map(|(h, hash)| (*h, hash.clone()))
-            .collect();
+        s.known = recorded.runs().skip(1).filter(|(h, _, _)| *h > anchor).map(|(h, _, hash)| (h, hash.clone())).collect();
         // Already counted, so kept even when the endpoint stops listing them.
         let counted: Vec<u64> = s.known.keys().copied().collect();
         for slot in counted {
@@ -1785,7 +1781,7 @@ mod tests {
             let next = source(self.url.clone(), &[], anchor.0);
             next.lock().unwrap().anchor = anchor;
             self.source = Arc::new(next);
-            let scanned = self.reconciler.export().unwrap().scanned_blocks.values().next().and_then(|b| b.keys().next_back().copied());
+            let scanned = self.reconciler.export().unwrap().scanned_blocks.values().next().and_then(|b| b.last_key_value().map(|(h, _)| *h));
             self.paced = Arc::new(Paced::new(self.source.clone()).with_step(5_000).resume_from(scanned.unwrap()));
         }
 

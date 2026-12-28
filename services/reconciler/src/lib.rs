@@ -18,10 +18,12 @@
 //! Tests: `tests/money_loop.rs` (EVM, Solana SPL, gas funding and sweeps,
 //! reorgs, missed effects, quarantine, store fencing), `tests/bitcoin_xrpl.rs`
 //! and `tests/cosmos_move.rs`.
+mod hashes;
 mod source;
 mod store;
 mod workflow;
 pub use oic_policy_kernel::JournalCorrection;
+pub use hashes::BlockHashes;
 pub use source::*;
 pub use store::{Enrollment, OperationsExport, OperationsStore, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, verify_signature};
 
@@ -377,7 +379,7 @@ impl Reconciler {
                 return Err(OicError::resource_conflict("chain profile was scanned before it was anchored"));
             }
             s.anchors.insert(chain_profile_id.clone(), (height, hash.clone()));
-            s.scanned_blocks.entry(chain_profile_id.clone()).or_default().insert(height, hash);
+            s.scanned_blocks.entry(chain_profile_id.clone()).or_default().insert(height, hash)?;
             Ok(())
         })
     }
@@ -409,7 +411,7 @@ impl Reconciler {
                 return Err(OicError::resource_conflict("a movement is observed but not final; let it settle first"));
             }
             s.anchors.insert(chain_profile_id.clone(), to.clone());
-            s.scanned_blocks.insert(chain_profile_id.clone(), BTreeMap::from([to.clone()]));
+            s.scanned_blocks.insert(chain_profile_id.clone(), BlockHashes::starting_at(to.0, to.1.clone()));
             let cursor = s.cursors.get_mut(chain_profile_id).ok_or_else(|| OicError::internal("scanned profile without a cursor"))?;
             cursor.last_scanned_height = Some(to.0);
             cursor.last_scanned_hash = Some(to.1.clone());
@@ -484,7 +486,7 @@ impl Reconciler {
             if s.scanned_blocks.get(&profile.chain_profile_id).is_some_and(|b| !b.is_empty()) {
                 return Err(OicError::invalid_request("chain profile already has scanned blocks; anchor only a fresh profile"));
             }
-            s.scanned_blocks.entry(profile.chain_profile_id.clone()).or_default().insert(height, block.state.hash.clone());
+            s.scanned_blocks.entry(profile.chain_profile_id.clone()).or_default().insert(height, block.state.hash.clone())?;
             let cursor = IndexCursor {
                 cursor_id: CursorId::unchecked(profile.chain_profile_id.to_string()),
                 chain_profile_id: profile.chain_profile_id.clone(),
@@ -555,10 +557,16 @@ impl Reconciler {
             };
             let mut fork = None;
             if tip_changed {
-                for (height, hash) in &previous {
-                    if *height > head.height || source.block_hash(*height)? != *hash {
-                        fork = Some(*height);
-                        break;
+                'runs: for (first, last, hash) in previous.runs() {
+                    // The first replaced height can be inside a run.
+                    if last <= head.height && source.block_hash(first)? == *hash && source.block_hash(last)? == *hash {
+                        continue;
+                    }
+                    for height in first..=last {
+                        if height > head.height || source.block_hash(height)? != *hash {
+                            fork = Some(height);
+                            break 'runs;
+                        }
                     }
                 }
             }
@@ -579,7 +587,7 @@ impl Reconciler {
                 s.scanned_blocks
                     .entry(profile.chain_profile_id.clone())
                     .or_default()
-                    .retain(|h, _| *h < height);
+                    .truncate(height);
                 s.approvals
                     .entry(profile.chain_profile_id.clone())
                     .or_default()
@@ -645,7 +653,7 @@ impl Reconciler {
                 s.scanned_blocks
                     .entry(profile.chain_profile_id.clone())
                     .or_default()
-                    .insert(height, block.state.hash);
+                    .insert(height, block.state.hash)?;
             }
             // Accept only below a finality checkpoint the recorded blocks
             // contain: a recorded block at that height with another hash is

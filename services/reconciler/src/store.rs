@@ -1,4 +1,4 @@
-use crate::source::EffectKind;
+use crate::{hashes::BlockHashes, source::EffectKind};
 use ed25519_dalek::{Signature, VerifyingKey};
 use fs2::FileExt;
 use oic_canonical_encoding::domain_hash;
@@ -67,7 +67,7 @@ pub struct OperationsExport {
     /// Indexing progress per chain profile.
     pub cursors: BTreeMap<ChainProfileId, IndexCursor>,
     /// Hash of every indexed block per profile and height, for reorg checks.
-    pub scanned_blocks: BTreeMap<ChainProfileId, BTreeMap<u64, Bytes>>,
+    pub scanned_blocks: BTreeMap<ChainProfileId, BlockHashes>,
     /// Block each live profile's scan starts after (see `Reconciler::anchor`):
     /// history at or below it is never scanned, including on rescans.
     /// Absent in snapshots written before anchoring.
