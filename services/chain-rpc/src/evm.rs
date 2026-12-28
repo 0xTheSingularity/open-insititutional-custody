@@ -19,11 +19,11 @@ use crate::jsonrpc::{data_bytes, data_fixed, quantity_u128, quantity_u64, to_hex
 use oic_adapter_api::{ChainProfile, SignedTransaction};
 use oic_adapter_evm::address::{keccak256, Address};
 use oic_adapter_evm::evidence::{
-    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, loupe_key, loupe_probe, call_probe, probe_result, ProbeOutcome, ALLOWANCE_READ_GAS, ALLOWANCE_READ_MAX_OUT, AllowanceEntry, AllowanceInventory, PERMIT2_ADDRESS, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
+    code_key, nonce_key, signed_tx_key, storage_key, tx_key, code_bytes_key, loupe_key, loupe_probe, call_probe, probe_result, ProbeOutcome, ALLOWANCE_READ_GAS, ALLOWANCE_READ_MAX_OUT, AllowanceEntry, AllowanceInventory, PERMIT2_ADDRESS, GasEstimate, L1FeeParams, L2SafetyHeads, parse_approval_log, parse_transfer_log, TxObservation, KEY_L2_SAFETY_HEADS, PROXY_SLOTS, KEY_BASE_FEE, KEY_CHAIN_ID, KEY_GAS_ESTIMATE, KEY_GENESIS_HASH, KEY_L1_FEE_PARAMS, KEY_PRIORITY_FEE,
 };
 use oic_adapter_evm::tx::{tx_hash, EvmTx};
 use oic_adapter_evm::{gas_limit_for_estimate, network_binding, recover_address, EvmFeeModel, ADAPTER_ID, VERSION_TYPE2};
-use oic_chain_simulator::evm::{parse_tx_id, tx_id, transfer_topic0, EvmGasCall, FINALITY_COMMITMENT, LATEST_COMMITMENT};
+use oic_chain_simulator::evm::{parse_tx_id, tx_id, EvmGasCall, FINALITY_COMMITMENT, LATEST_COMMITMENT};
 use oic_chain_simulator::EVIDENCE_MAX_STALENESS_SECONDS;
 use oic_domain_types::*;
 use oic_service_broadcaster::{ChainClient, Commitment, PossiblyIssued};
@@ -936,24 +936,13 @@ impl BlockSource for EvmRpcClient {
                     let topics = log["topics"].as_array().ok_or_else(|| OicError::stale_evidence("log topics is not a list"))?;
                     let words = topics.iter().map(|t| data_fixed::<32>(t, "log topic")).collect::<OicResult<Vec<_>>>()?;
                     let emitter: Address = data_fixed(&log["address"], "log address")?;
-                    if let Some(a) = parse_approval_log(&emitter, &words, &data_bytes(&log["data"], "log data")?)? {
+                    let data = data_bytes(&log["data"], "log data")?;
+                    if let Some(a) = parse_approval_log(&emitter, &words, &data)? {
                         approvals.push(a);
                         continue;
                     }
-                    if topics.len() != 3 || data_fixed::<32>(&topics[0], "log topic0")? != transfer_topic0() {
-                        continue;
-                    }
-                    let data = data_bytes(&log["data"], "log data")?;
-                    let t1: [u8; 32] = data_fixed(&topics[1], "log topic1")?;
-                    let t2: [u8; 32] = data_fixed(&topics[2], "log topic2")?;
-                    if data.len() != 32 || data[..16].iter().any(|b| *b != 0) || t1[..12].iter().chain(&t2[..12]).any(|b| *b != 0) {
-                        return Err(OicError::unverifiable("malformed Transfer log"));
-                    }
-                    let log_from: Address = t1[12..].try_into().expect("20 bytes");
-                    let log_to: Address = t2[12..].try_into().expect("20 bytes");
-                    let amount = u128::from_be_bytes(data[16..].try_into().expect("16 bytes"));
-                    let contract: Address = data_fixed(&log["address"], "log address")?;
-                    let asset = AssetKind::Erc20 { contract: Bytes(contract.to_vec()) };
+                    let Some((log_from, log_to, amount)) = parse_transfer_log(&words, &data) else { continue };
+                    let asset = AssetKind::Erc20 { contract: Bytes(emitter.to_vec()) };
                     let index = u32::try_from(i)
                         .ok()
                         .and_then(|i| i.checked_mul(2))

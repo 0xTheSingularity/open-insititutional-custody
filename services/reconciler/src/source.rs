@@ -232,21 +232,7 @@ impl BlockSource for EvmBlocks {
                         approvals.push(a);
                         continue;
                     }
-                    if log.topics.len() != 3 || log.topics[0] != transfer_topic0() {
-                        continue;
-                    }
-                    if log.data.len() != 32
-                        || log.data[..16].iter().any(|b| *b != 0)
-                        || log.topics[1][..12]
-                            .iter()
-                            .chain(&log.topics[2][..12])
-                            .any(|b| *b != 0)
-                    {
-                        return Err(OicError::unverifiable("malformed Transfer log"));
-                    }
-                    let from = log.topics[1][12..].try_into().expect("20 bytes");
-                    let to = log.topics[2][12..].try_into().expect("20 bytes");
-                    let amount = u128::from_be_bytes(log.data[16..].try_into().expect("16 bytes"));
+                    let Some((from, to, amount)) = oic_adapter_evm::evidence::parse_transfer_log(&log.topics, &log.data) else { continue };
                     let asset = AssetKind::Erc20 {
                         contract: Bytes(log.address.to_vec()),
                     };

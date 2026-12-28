@@ -278,6 +278,10 @@ pub const APPROVAL_TOPIC0: [u8; 32] = [
     0x29, 0x1e, 0x5b, 0x20, 0x0a, 0xc8, 0xc7, 0xc3, 0xb9, 0x25,
 ];
 
+/// `keccak256("Transfer(address,address,uint256)")`, topic 0 of an ERC-20
+/// `Transfer` log.
+pub const TRANSFER_TOPIC0: [u8; 32] = [0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa, 0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef];
+
 /// Uniswap Permit2, deployed at the same address on every network it
 /// supports. Its `AllowanceTransfer` keeps allowances of its own:
 /// `allowance(owner, token, spender)` lets `spender` pull `owner`'s `token`
@@ -316,10 +320,10 @@ pub struct ApprovalLog {
 /// Decode one log as an ERC-20 `Approval`.
 ///
 /// Returns `Ok(None)` for any other log, including ERC-721 `Approval`
-/// (four topics), and `UnverifiableTransaction` for an ERC-20 `Approval`
-/// whose address topics have non-zero high bytes or whose data is not one
-/// 32-byte word. Indexers (the reconciler's block sources) call it for
-/// every receipt log.
+/// (four topics) and any log that reuses the topic with other fields, so a
+/// stranger's contract cannot stop an indexer. A malformed Permit2 log is
+/// `UnverifiableTransaction`. Indexers (the reconciler's block sources)
+/// call it for every receipt log.
 ///
 /// ```
 /// use oic_adapter_evm::evidence::{parse_approval_log, APPROVAL_TOPIC0};
@@ -327,6 +331,7 @@ pub struct ApprovalLog {
 /// let log = parse_approval_log(&[0xc0; 20], &[APPROVAL_TOPIC0, topic(1), topic(2)], &[0xff; 32]).unwrap().unwrap();
 /// assert_eq!((log.owner.as_slice(), log.spender.as_slice()), (&[1u8; 20][..], &[2u8; 20][..]));
 /// assert!(parse_approval_log(&[0xc0; 20], &[[0; 32]], &[]).unwrap().is_none());
+/// assert!(parse_approval_log(&[0xc0; 20], &[APPROVAL_TOPIC0, [0xff; 32], topic(2)], &[0; 64]).unwrap().is_none(), "not an ERC-20 approval");
 /// ```
 pub fn parse_approval_log(address: &Address, topics: &[[u8; 32]], data: &[u8]) -> OicResult<Option<ApprovalLog>> {
     if *address == PERMIT2_ADDRESS {
@@ -335,8 +340,9 @@ pub fn parse_approval_log(address: &Address, topics: &[[u8; 32]], data: &[u8]) -
     if topics.len() != 3 || topics[0] != APPROVAL_TOPIC0 {
         return Ok(None);
     }
+    // Any contract can emit this topic with other fields: not an ERC-20 approval.
     if topics[1][..12].iter().chain(&topics[2][..12]).any(|b| *b != 0) || data.len() != 32 {
-        return Err(OicError::unverifiable("malformed ERC-20 Approval log"));
+        return Ok(None);
     }
     Ok(Some(ApprovalLog {
         token: Bytes(address.to_vec()),
@@ -345,6 +351,33 @@ pub fn parse_approval_log(address: &Address, topics: &[[u8; 32]], data: &[u8]) -
         amount: Bytes(data.to_vec()),
         permit2: false,
     }))
+}
+
+/// Sender, recipient and amount of an ERC-20 `Transfer` log. `None` for any
+/// other log, including ERC-721 (four topics), a contract that reuses the
+/// topic with other fields, and an amount above `u128`. Any contract can emit
+/// those, so an indexer skips them instead of stopping; no enrolled token
+/// does, and reconciliation compares enrolled balances with the chain.
+///
+/// ```
+/// use oic_adapter_evm::{address::keccak256, evidence::{parse_transfer_log, TRANSFER_TOPIC0}};
+/// assert_eq!(TRANSFER_TOPIC0, keccak256(b"Transfer(address,address,uint256)"));
+/// let topic = |b: u8| { let mut t = [0u8; 32]; t[12..].copy_from_slice(&[b; 20]); t };
+/// let topics = [TRANSFER_TOPIC0, topic(1), topic(2)];
+/// let mut data = [0u8; 32];
+/// data[31] = 7;
+/// assert_eq!(parse_transfer_log(&topics, &data), Some(([1; 20], [2; 20], 7)));
+/// assert_eq!(parse_transfer_log(&topics, &[0xff; 32]), None, "amount above u128");
+/// assert_eq!(parse_transfer_log(&topics, &[0; 64]), None, "two data words");
+/// assert_eq!(parse_transfer_log(&[TRANSFER_TOPIC0, [0xff; 32], topic(2)], &data), None, "not an address");
+/// ```
+pub fn parse_transfer_log(topics: &[[u8; 32]], data: &[u8]) -> Option<(Address, Address, u128)> {
+    let [topic0, from, to] = topics else { return None };
+    let amount: [u8; 32] = data.try_into().ok()?;
+    if *topic0 != TRANSFER_TOPIC0 || amount[..16].iter().chain(&from[..12]).chain(&to[..12]).any(|b| *b != 0) {
+        return None;
+    }
+    Some((from[12..].try_into().ok()?, to[12..].try_into().ok()?, u128::from_be_bytes(amount[16..].try_into().ok()?)))
 }
 
 /// Permit2's `Approval` and `Permit` set an allowance (`uint160` amount
