@@ -18,7 +18,14 @@
   ],
   "durable_objects": { "bindings": [{ "name": "WALLET", "class_name": "Wallet" }] },
   "exports": { "Wallet": { "type": "durable-object", "storage": "sqlite" } },
-  "r2_buckets": [{ "binding": "STATE", "bucket_name": "oic-wallet-state" }],
+  // Alerts, both optional. Slack: `wrangler secret put SLACK_WEBHOOK`. Email:
+  // turn on Email Sending for the domain, then add
+  // "send_email": [{ "name": "EMAIL" }] here and "EMAIL_FROM" to vars.
+  // Every save goes to both, so one lost or damaged bucket costs nothing.
+  "r2_buckets": [
+    { "binding": "STATE", "bucket_name": "oic-wallet-state" },
+    { "binding": "STATE_COPY", "bucket_name": "oic-wallet-state-copy" }
+  ],
   "vars": {
     "APPROVER_HOST": "approve.wallet.example.com",
     "INSTANCE": "standard-1",
