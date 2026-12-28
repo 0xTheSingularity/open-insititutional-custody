@@ -602,7 +602,7 @@ fn build_verifier(handoff: &Path) -> Result<IndependentVerifier> {
             let bytes: [u8; 32] = hex::decode(v["public_key_hex"].as_str().context("public_key_hex")?)?
                 .try_into()
                 .map_err(|_| anyhow!("admin key is not 32 bytes"))?;
-            Ok((cred, VerifyingKey::from_bytes(&bytes)?))
+            Ok((cred, VerifyingKey::from_bytes(&bytes)?.into()))
         })
         .collect::<Result<Vec<_>>>()?;
     let adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>> = BTreeMap::from([

@@ -344,7 +344,7 @@ pub struct AdminRosterUnsignedOwned {
     pub environment_id: EnvironmentId,
     pub roster_epoch: Epoch,
     pub previous_roster_hash: Option<Hash32>,
-    pub admin_keys: Vec<(CredentialId, ed25519_dalek::VerifyingKey)>,
+    pub admin_keys: Vec<(CredentialId, oic_policy_kernel::AdminKey)>,
     pub admin_quorum: u8,
 }
 

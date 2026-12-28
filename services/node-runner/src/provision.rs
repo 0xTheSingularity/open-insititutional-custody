@@ -243,7 +243,7 @@ pub fn provision(out: &Path, addresses: &[SocketAddr], now: UnixSeconds, options
     let roots = ProvisionedRoots {
         // The first administrative roster, shared with the D1 authority.
         admin_roster: oic_signer::sign_admin_roster(
-            oic_signer::admin_roster(files::institution(), files::environment(), admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key())).collect(), 2),
+            oic_signer::admin_roster(files::institution(), files::environment(), admin_keys.iter().map(|(id, key)| (id.clone(), key.verifying_key().into())).collect(), 2),
             &admin_keys[..2],
         )?,
         // No chain profile yet and no expansion delay: the development

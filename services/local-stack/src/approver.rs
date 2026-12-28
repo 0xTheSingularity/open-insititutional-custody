@@ -1,7 +1,6 @@
 //! The browser approver's origin: a second loopback listener, separate from
 //! the console's origin, that serves the `oic-approval-web` bundle and
-//! forwards exactly three custody calls with the installation's approval
-//! bearer. Not audited; never use with real funds.
+//! forwards a fixed set of custody calls with the installation's bearers. Not audited; never use with real funds.
 //!
 //! How to use it: build the bundle with
 //! `scripts/local-stack/build-approval-web.sh DIR`, then start the stack with
@@ -14,7 +13,12 @@
 //!   `/api/intents/{id}/approvals`, which this listener forwards to the
 //!   stack's `/v1/intents/{id}/...` with the approval bearer;
 //! - reads `/api/approval-credentials`, the enrolled passkeys, so the
-//!   browser can ask for the right one.
+//!   browser can ask for the right one;
+//! - for `#change=ID`, an administrator's signature: reads
+//!   `/api/admin/roster` and `/api/admin/changes/{id}`, and posts the
+//!   signature to `/api/admin/changes/{id}/signatures`. These use the
+//!   administrator bearer, which cannot sign anything itself, and answer 404
+//!   on an installation without one.
 //!
 //! Every reply carries a strict Content-Security-Policy (own scripts and
 //! wasm only, no frames, no third-party connections) and
@@ -62,6 +66,8 @@ struct Shared {
     /// Origins whose host may appear in `Host` and that may POST.
     origins: Vec<String>,
     bearer: String,
+    /// Bearer of `handoff/administrator.json`, when the install has one.
+    administrator: Option<String>,
     http: reqwest::Client,
 }
 
@@ -81,10 +87,18 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
     let approval: serde_json::Value =
         serde_json::from_slice(&std::fs::read(o.install.join("handoff/approval.json"))?)?;
     let bearer = approval["token"].as_str().ok_or("approval.json has no token")?.to_string();
+    let administrator = match std::fs::read(o.install.join("handoff/administrator.json")) {
+        Ok(file) => {
+            let file: serde_json::Value = serde_json::from_slice(&file)?;
+            Some(file["token"].as_str().ok_or("administrator.json has no token")?.to_string())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
     let port = o.origin.rsplit(':').next().unwrap_or_default().to_string();
     let mut origins = vec![o.origin.clone(), format!("http://localhost:{port}"), format!("http://127.0.0.1:{port}")];
     origins.extend(o.public_origin.iter().map(|p| p.trim_end_matches('/').to_string()));
-    let shared = Arc::new(Shared { o, origins, bearer, http: reqwest::Client::new() });
+    let shared = Arc::new(Shared { o, origins, bearer, administrator, http: reqwest::Client::new() });
     let mut r = Router::new();
     for (route, file, mime) in FILES {
         let (file, mime) = (*file, *mime);
@@ -93,6 +107,9 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
     Ok(r.route("/install/trust.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("handoff/trust.json"), "application/json").await }))
         .route("/install/key.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("independent/approver.json"), "application/json").await }))
         .route("/api/approval-credentials", get(|State(s): State<Arc<Shared>>| async move { forward(&s, s.http.get(format!("{}/v1/approval-credentials", s.o.stack))).await }))
+        .route("/api/admin/roster", get(|State(s): State<Arc<Shared>>| async move { administer(&s, s.http.get(format!("{}/v1/admin-roster", s.o.stack))).await }))
+        .route("/api/admin/changes/{id}", get(change))
+        .route("/api/admin/changes/{id}/signatures", post(sign_change))
         .route("/api/intents/{id}/preview", get(preview))
         .route("/api/intents/{id}/approvals", post(approve))
         .fallback(|| async { plain(StatusCode::NOT_FOUND, "Not found") })
@@ -139,14 +156,25 @@ async fn serve(path: PathBuf, mime: &'static str) -> Response {
     }
 }
 
-/// Refuse an intent ID that is not 1-100 characters of `[A-Za-z0-9._:-]`.
-fn bad_intent_id(id: &str) -> Option<Response> {
+/// Refuse an ID that is not 1-100 characters of `[A-Za-z0-9._:-]`.
+fn bad_id(id: &str) -> Option<Response> {
     let ok = !id.is_empty() && id.len() <= 100 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
-    (!ok).then(|| plain(StatusCode::BAD_REQUEST, "Invalid intent ID"))
+    (!ok).then(|| plain(StatusCode::BAD_REQUEST, "Invalid ID"))
 }
 
 async fn forward(s: &Shared, req: reqwest::RequestBuilder) -> Response {
-    match req.bearer_auth(&s.bearer).send().await {
+    forward_as(&s.bearer, req).await
+}
+
+async fn administer(s: &Shared, req: reqwest::RequestBuilder) -> Response {
+    match &s.administrator {
+        Some(bearer) => forward_as(bearer, req).await,
+        None => plain(StatusCode::NOT_FOUND, "This installation has no administrator credential"),
+    }
+}
+
+async fn forward_as(bearer: &str, req: reqwest::RequestBuilder) -> Response {
+    match req.bearer_auth(bearer).send().await {
         Ok(r) => {
             let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             match r.bytes().await {
@@ -159,21 +187,41 @@ async fn forward(s: &Shared, req: reqwest::RequestBuilder) -> Response {
 }
 
 async fn preview(State(s): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
-    if let Some(r) = bad_intent_id(&id) {
+    if let Some(r) = bad_id(&id) {
         return r;
     }
     forward(&s, s.http.get(format!("{}/v1/intents/{id}/preview", s.o.stack))).await
 }
 
-async fn approve(State(s): State<Arc<Shared>>, Path(id): Path<String>, h: HeaderMap, body: Bytes) -> Response {
-    if let Some(r) = bad_intent_id(&id) {
+async fn change(State(s): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
+    if let Some(r) = bad_id(&id) {
         return r;
     }
-    if !h.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_some_and(|o| s.origins.iter().any(|a| a == o)) {
-        return plain(StatusCode::FORBIDDEN, "Approvals are accepted only from the approver page itself");
+    administer(&s, s.http.get(format!("{}/v1/configuration-proposals/{id}", s.o.stack))).await
+}
+
+/// Refuse a post that did not come from this page or is oversized.
+fn refuse_post(s: &Shared, id: &str, h: &HeaderMap, body: &Bytes) -> Option<Response> {
+    if let Some(r) = bad_id(id) {
+        return Some(r);
     }
-    if body.len() > 64 * 1024 {
-        return plain(StatusCode::PAYLOAD_TOO_LARGE, "Grant too large");
+    if !h.get(header::ORIGIN).and_then(|v| v.to_str().ok()).is_some_and(|o| s.origins.iter().any(|a| a == o)) {
+        return Some(plain(StatusCode::FORBIDDEN, "Approvals are accepted only from the approver page itself"));
+    }
+    (body.len() > 64 * 1024).then(|| plain(StatusCode::PAYLOAD_TOO_LARGE, "Signature too large"))
+}
+
+async fn sign_change(State(s): State<Arc<Shared>>, Path(id): Path<String>, h: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = refuse_post(&s, &id, &h, &body) {
+        return r;
+    }
+    let req = s.http.post(format!("{}/v1/configuration-proposals/{id}/approvals", s.o.stack)).header("content-type", "application/json").body(body);
+    administer(&s, req).await
+}
+
+async fn approve(State(s): State<Arc<Shared>>, Path(id): Path<String>, h: HeaderMap, body: Bytes) -> Response {
+    if let Some(r) = refuse_post(&s, &id, &h, &body) {
+        return r;
     }
     let req = s.http.post(format!("{}/v1/intents/{id}/approvals", s.o.stack)).header("content-type", "application/json").body(body);
     forward(&s, req).await

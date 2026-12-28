@@ -411,7 +411,7 @@ fn governance_changes_are_quorum_signed_by_the_admins_in_force_and_delay_widenin
 
     // A new key under a kept credential id could never collect both the
     // predecessor's and its own quorum: refused, rotate under a new id.
-    let rotate = |r: &mut AdminRoster| r.admin_keys[0].1 = ed25519_dalek::SigningKey::from_bytes(&[78; 32]).verifying_key();
+    let rotate = |r: &mut AdminRoster| r.admin_keys[0].1 = ed25519_dalek::SigningKey::from_bytes(&[78; 32]).verifying_key().into();
     assert_eq!(code(s.propose_trust_change(roster(&s.admin_roster(), &rotate, &w.admins[1..3]), t0)), ErrorCode::InvalidRequest);
 }
 
@@ -444,8 +444,8 @@ fn governance_diff_classifies_widening_and_narrowing() {
         assert!(!d.entries.is_empty());
         d.direction == ChangeDirection::Widening
     };
-    assert!(roster_widens(&|r| r.admin_keys.push((CredentialId::unchecked("admin-new"), other))));
-    assert!(roster_widens(&|r| r.admin_keys[0].1 = other));
+    assert!(roster_widens(&|r| r.admin_keys.push((CredentialId::unchecked("admin-new"), other.into()))));
+    assert!(roster_widens(&|r| r.admin_keys[0].1 = other.into()));
     assert!(!roster_widens(&|r| {
         r.admin_keys.pop();
     }));

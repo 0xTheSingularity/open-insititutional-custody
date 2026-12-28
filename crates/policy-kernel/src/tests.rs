@@ -987,7 +987,7 @@ fn admin_sign(bundle: &PolicyBundle, who: &(CredentialId, SigningKey)) -> Creden
 #[test]
 fn a15_single_admin_cannot_activate_policy() {
     let admins: Vec<_> = (1..=3).map(admin).collect();
-    let keys: Vec<_> = admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect();
+    let keys: Vec<_> = admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect();
     let mut bundle = Fx::new().policy;
     bundle.administrative_signatures = vec![admin_sign(&bundle, &admins[0])];
     let e = verify_policy_admin_signatures(&bundle, &keys, 2).unwrap_err();
@@ -1011,7 +1011,7 @@ fn a15_single_admin_cannot_activate_policy() {
 #[test]
 fn admin_signature_scheme_is_explicit() {
     let a = admin(1);
-    let keys = vec![(a.0.clone(), a.1.verifying_key())];
+    let keys = vec![(a.0.clone(), a.1.verifying_key().into())];
     let mut bundle = Fx::new().policy;
     let mut s = admin_sign(&bundle, &a);
     s.signature.scheme = SchemeId::EcdsaSecp256k1Keccak256Prehashed;

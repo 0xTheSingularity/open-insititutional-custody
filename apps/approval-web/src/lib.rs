@@ -28,6 +28,9 @@
 //! Verify: cargo test -p oic-approval-web passes, and
 //! scripts/local-stack/build-approval-web.sh builds the wasm bundle.
 
+mod admin;
+pub use admin::{admin_request, admin_signature};
+
 use oic_approval_client::commands::{package_inputs, parse_package, review, sign_grant};
 use oic_approval_client::keyfile::{ApproverKeyFile, UnlockedApproverKey};
 use oic_approval_client::trust::TrustRoots;
@@ -81,6 +84,18 @@ struct PasskeyAnswer {
     signature: Bytes,
 }
 
+impl PasskeyAnswer {
+    fn signature(&self) -> Result<SignatureBytes, String> {
+        let bytes = oic_webauthn::encode_assertion(oic_webauthn::Assertion {
+            authenticator_data: &self.authenticator_data.0,
+            client_data_json: &self.client_data_json.0,
+            signature: &self.signature.0,
+        })
+        .map_err(|e| format!("This key's answer cannot be used: {e}"))?;
+        Ok(SignatureBytes { scheme: SchemeId::WebAuthnEs256, bytes: Bytes(bytes) })
+    }
+}
+
 /// Review the package again and build the grant one passkey will sign for
 /// exactly that card, valid for [`GRANT_TTL_SECONDS`]. Returns JSON with the
 /// unsigned `body` and the `challenge` (hex) its signature must cover.
@@ -108,13 +123,7 @@ pub fn passkey_request(trust: &[u8], package: &[u8], now: u64, grant_id: &str, c
 pub fn passkey_grant(body: &str, answer: &str) -> Result<String, String> {
     let body: ApprovalGrantBody = serde_json::from_str(body).map_err(|e| format!("Unreadable input. {e}"))?;
     let a: PasskeyAnswer = serde_json::from_str(answer).map_err(|e| format!("Unreadable input. {e}"))?;
-    let bytes = oic_webauthn::encode_assertion(oic_webauthn::Assertion {
-        authenticator_data: &a.authenticator_data.0,
-        client_data_json: &a.client_data_json.0,
-        signature: &a.signature.0,
-    })
-    .map_err(|e| format!("This key's answer cannot be used: {e}"))?;
-    let grant = ApprovalGrant { body, signature: SignatureBytes { scheme: SchemeId::WebAuthnEs256, bytes: Bytes(bytes) } };
+    let grant = ApprovalGrant { body, signature: a.signature()? };
     serde_json::to_string(&grant).map_err(|e| format!("Unreadable input. {e}"))
 }
 

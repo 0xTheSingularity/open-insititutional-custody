@@ -85,7 +85,7 @@ pub fn admin_signatures(h: Hash32, signers: &[u8]) -> Vec<CredentialSignature> {
 /// Trust roots for admins 1..=3 with quorum 2 and the EVM and Solana test
 /// profiles, pinning this build. [`Files::new`] saves it as `trust.json`.
 pub fn trust_roots() -> TrustRoots {
-    TrustRoots::new((1..=3).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(), 2, vec![evm_profile(), sol_profile()]).unwrap()
+    TrustRoots::new((1..=3).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(), 2, vec![evm_profile(), sol_profile()]).unwrap()
 }
 
 // ---------------------------------------------------------------------------

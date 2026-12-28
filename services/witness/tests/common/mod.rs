@@ -145,7 +145,7 @@ pub fn trust() -> WitnessTrust {
         operations: Some(service(62, 1, "operations-key")),
         policy_admin_keys: vec![(
             CredentialId::unchecked("policy-admin"),
-            key(2).verifying_key(),
+            key(2).verifying_key().into(),
         )],
         policy_admin_quorum: 1,
     }

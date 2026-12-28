@@ -38,6 +38,8 @@ hex.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 
 [dev-dependencies]
+# The browser signing page: governance tests rebuild every proposal in it.
+oic-approval-web = { path = "../../apps/approval-web" }
 rand.workspace = true
 tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true

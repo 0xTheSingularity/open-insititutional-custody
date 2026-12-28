@@ -58,7 +58,7 @@ use oic_approval_verifier::{ApprovalDisplay, DisplayInputs, IndependentVerifier}
 use oic_authorization_state::{AuthorityCommand, AuthorityConfig};
 use oic_domain_types::*;
 use oic_membership::{AdminTrust, SignedRoster};
-use oic_policy_kernel::{ApproverKey, grant_signing_hash, intent_hash, verify_grant};
+use oic_policy_kernel::{AdminKey, ApproverKey, grant_signing_hash, intent_hash, verify_grant};
 use oic_replicated_authority::{
     AuthorityBlock, AuthorityFinalization, Command, Executor, FinalityTrust, Registry,
     ReplicatedState,
@@ -111,7 +111,7 @@ pub struct Provision {
     pub authority_key_id: KeyId,
     /// Administrative roster that signs policies, registry objects, and the
     /// committee roster.
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    pub admin_keys: Vec<(CredentialId, AdminKey)>,
     /// Distinct administrators required; must be at least 1.
     pub admin_quorum: u8,
     /// Credentials allowed to freeze vaults.
@@ -346,16 +346,19 @@ impl Client {
             credentials: provision
                 .admin_keys
                 .iter()
-                .map(|(id, key)| {
-                    (
+                .map(|(id, key)| match key {
+                    AdminKey::Ed25519(key) => Ok((
                         id.clone(),
                         PublicKey {
                             scheme: SchemeId::Ed25519Pure,
                             bytes: key.to_bytes().to_vec().into(),
                         },
-                    )
+                    )),
+                    AdminKey::Passkey(_) => Err(OicError::unsupported(
+                        "the signer network's member roster takes Ed25519 administrators only",
+                    )),
                 })
-                .collect(),
+                .collect::<OicResult<_>>()?,
         };
         let trust = FinalityTrust::from_genesis(
             provision.roster.clone(),

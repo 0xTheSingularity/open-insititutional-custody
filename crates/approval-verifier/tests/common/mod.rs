@@ -153,7 +153,7 @@ pub fn verifier() -> IndependentVerifier {
     IndependentVerifier::new(
         adapters,
         vec![evm::profile(), solana::profile()],
-        (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(),
+        (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(),
         2,
     )
 }

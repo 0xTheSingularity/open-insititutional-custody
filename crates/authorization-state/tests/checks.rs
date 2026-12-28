@@ -18,7 +18,7 @@ fn config() -> AuthorityConfig {
         institution_id: InstitutionId::unchecked("institution-checks"),
         environment_id: EnvironmentId::unchecked("testnet"),
         authority_key_id: KeyId::unchecked("authority-receipts"),
-        admin_keys: [21, 22].into_iter().map(|s| (admin_id(s), key(s).verifying_key())).collect(),
+        admin_keys: [21, 22].into_iter().map(|s| (admin_id(s), key(s).verifying_key().into())).collect(),
         admin_quorum: 2,
         freeze_responders: vec![],
         release_receipt_ttl_seconds: 60,

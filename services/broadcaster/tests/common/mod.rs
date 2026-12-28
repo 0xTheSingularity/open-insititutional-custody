@@ -181,7 +181,7 @@ pub fn authority(clock: &SimClock) -> Arc<Authority<InMemoryAuthorityStore>> {
         institution_id: inst(),
         environment_id: env(),
         authority_key_id: KeyId::unchecked("authority-key"),
-        admin_keys: (1..=2).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(),
+        admin_keys: (1..=2).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(),
         admin_quorum: 2,
         freeze_responders: vec![],
         release_receipt_ttl_seconds: 60,

@@ -35,6 +35,7 @@ use ed25519_dalek::VerifyingKey;
 use oic_adapter_api::{ChainAdapter, ChainProfile};
 use oic_approval_verifier::IndependentVerifier;
 use oic_domain_types::*;
+use oic_policy_kernel::{AdminKey, ApproverKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -51,8 +52,33 @@ pub const TRUST_SCHEMA_VERSION: u16 = 1;
 pub struct AdminKeyEntry {
     /// The administrator's credential id, as it appears on signatures.
     pub credential_id: CredentialId,
-    /// Lowercase hex of the 32-byte Ed25519 public key.
+    /// Lowercase hex of the public key: 32-byte Ed25519, or the 33-byte
+    /// compressed key of `passkey`.
     pub public_key_hex: String,
+    /// The administrator's own passkey or security key, when they hold one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey: Option<ApproverKey>,
+}
+
+impl AdminKeyEntry {
+    fn new(credential_id: CredentialId, key: AdminKey) -> Self {
+        let public_key_hex = key.public_key_hex();
+        let passkey = match key {
+            AdminKey::Ed25519(_) => None,
+            AdminKey::Passkey(key) => Some(key),
+        };
+        AdminKeyEntry { credential_id, public_key_hex, passkey }
+    }
+
+    fn key(&self) -> OicResult<AdminKey> {
+        let Some(passkey) = &self.passkey else { return parse_verifying_key(&self.public_key_hex).map(AdminKey::from) };
+        let key = AdminKey::Passkey(passkey.clone());
+        key.validate()?;
+        if key.public_key_hex() != self.public_key_hex {
+            return Err(OicError::invalid_request("public_key_hex is not the passkey's key"));
+        }
+        Ok(key)
+    }
 }
 
 /// Contents of `trust.json`; see the module docs for the file format.
@@ -134,10 +160,10 @@ impl TrustRoots {
     /// Build trust roots pinning this binary's adapter builds
     /// ([`compiled_verifier_builds`]) and check them with
     /// [`TrustRoots::validate`], whose errors it returns unchanged.
-    pub fn new(admin_keys: Vec<(CredentialId, VerifyingKey)>, admin_quorum: u8, chain_profiles: Vec<ChainProfile>) -> OicResult<TrustRoots> {
+    pub fn new(admin_keys: Vec<(CredentialId, AdminKey)>, admin_quorum: u8, chain_profiles: Vec<ChainProfile>) -> OicResult<TrustRoots> {
         let t = TrustRoots {
             schema_version: TRUST_SCHEMA_VERSION,
-            admin_keys: admin_keys.into_iter().map(|(credential_id, k)| AdminKeyEntry { credential_id, public_key_hex: hex::encode(k.to_bytes()) }).collect(),
+            admin_keys: admin_keys.into_iter().map(|(id, k)| AdminKeyEntry::new(id, k)).collect(),
             admin_quorum,
             chain_profiles,
             accepted_verifier_builds: compiled_verifier_builds(),
@@ -166,7 +192,7 @@ impl TrustRoots {
             return Err(OicError::invalid_request(format!("administrative quorum {} exceeds the {} enrolled admin keys", self.admin_quorum, keys.len())));
         }
         let ids: BTreeSet<&CredentialId> = keys.iter().map(|(c, _)| c).collect();
-        let pks: BTreeSet<[u8; 32]> = keys.iter().map(|(_, k)| k.to_bytes()).collect();
+        let pks: BTreeSet<String> = keys.iter().map(|(_, k)| k.public_key_hex()).collect();
         if ids.len() != keys.len() || pks.len() != keys.len() {
             return Err(OicError::invalid_request("admin credentials and keys must be distinct"));
         }
@@ -188,11 +214,11 @@ impl TrustRoots {
 
     /// Decoded administrative roster, in file order. A malformed key is
     /// refused with `InvalidRequest` naming its credential id.
-    pub fn admin_verifying_keys(&self) -> OicResult<Vec<(CredentialId, VerifyingKey)>> {
+    pub fn admin_verifying_keys(&self) -> OicResult<Vec<(CredentialId, AdminKey)>> {
         self.admin_keys
             .iter()
             .map(|e| {
-                let k = parse_verifying_key(&e.public_key_hex).map_err(|err| OicError::invalid_request(format!("admin key {}: {}", e.credential_id, err.detail)))?;
+                let k = e.key().map_err(|err| OicError::invalid_request(format!("admin key {}: {}", e.credential_id, err.detail)))?;
                 Ok((e.credential_id.clone(), k))
             })
             .collect()

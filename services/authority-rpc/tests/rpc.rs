@@ -125,7 +125,7 @@ impl Env {
                 institution_id: roster.body.institution_id.clone(),
                 environment_id: roster.body.environment_id.clone(),
                 authority_key_id: KeyId::unchecked("authority-key"),
-                admin_keys: vec![(CredentialId::unchecked("admin"), key(1).verifying_key())],
+                admin_keys: vec![(CredentialId::unchecked("admin"), key(1).verifying_key().into())],
                 admin_quorum: 1,
                 freeze_responders: vec![(CredentialId::unchecked("admin"), key(1).verifying_key())],
                 release_receipt_ttl_seconds: 60,
@@ -427,7 +427,7 @@ fn server_rejects_receipt_key_reuse_for_enrolled_node_or_administrative_purposes
                 body.nodes[0].attestation_key = Some(receipt_key.clone());
                 body.nodes[0].approved_build_hashes = vec![Hash32([21; 32])];
             }
-            "admin" => config.admin_keys.push((CredentialId::unchecked("other-admin"), env.authority.verifying_key())),
+            "admin" => config.admin_keys.push((CredentialId::unchecked("other-admin"), env.authority.verifying_key().into())),
             "freeze_responder" => config.freeze_responders.push((CredentialId::unchecked("other-responder"), env.authority.verifying_key())),
             _ => unreachable!(),
         }

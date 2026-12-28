@@ -88,7 +88,7 @@ impl Contract {
                         // D2 disables D1 entrypoints; this unused public field
                         // does not require creating any D1 receipt signing key.
                         authority_key_id: fixture.executor.authority.authority_key_id.clone(),
-                        authority_pubkey: admins[0].1,
+                        authority_pubkey: fixture.executor.authority.freeze_responders[0].1,
                         approvers: vec![],
                     },
                 ),

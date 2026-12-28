@@ -21,7 +21,7 @@ pub struct AuthorityConfig {
     /// Name of the receipt and checkpoint signing key.
     pub authority_key_id: KeyId,
     /// Administrative credentials (policy activation, unfreeze).
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    pub admin_keys: Vec<(CredentialId, oic_policy_kernel::AdminKey)>,
     /// Distinct `admin_keys` signatures a policy, credential change, or unfreeze
     /// needs; at least 1.
     pub admin_quorum: u8,
@@ -677,9 +677,9 @@ impl Transition<'_> {
         for (id, key) in &roster.admin_keys {
             let approver = st.ordered_approvals.as_ref().is_some_and(|a| {
                 a.credentials.contains_key(id)
-                    || a.credentials.values().any(|r| r.credential.as_ref().is_some_and(|c| c.verifying_key == oic_policy_kernel::ApproverKey::Ed25519(*key)))
+                    || a.credentials.values().any(|r| r.credential.as_ref().is_some_and(|c| key.same_key(&c.verifying_key)))
             });
-            if approver || self.config.freeze_responders.iter().any(|(rid, rk)| rid == id || rk == key) {
+            if approver || self.config.freeze_responders.iter().any(|(rid, rk)| rid == id || key.same_key(&(*rk).into())) {
                 return Err(OicError::invalid_request(format!("administrator {id} must be separate from approval credentials and freeze responders")));
             }
         }

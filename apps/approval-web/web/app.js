@@ -10,9 +10,13 @@
 // written to storage. #person=ID, set by the console, narrows the keys shown;
 // it grants nothing.
 //
+// With #change=ID it shows one Admin change instead: the wasm module rebuilds
+// its hash from the full record and an Admin's own key signs that hash.
+// #keys=ID,ID (raw key ids, hex) only tells the browser which keys to offer.
+//
 // Verify: open http://127.0.0.1:8788/#intent=ID from the console's transfer
 // page; the card matches oic-approve show for the same intent.
-import init, { reviewPackage, passkeyRequest, passkeyGrant, ApproverSession } from "/pkg/oic_approval_web.js";
+import init, { reviewPackage, passkeyRequest, passkeyGrant, adminRequest, adminSignature, ApproverSession } from "/pkg/oic_approval_web.js";
 
 const $ = (id) => document.getElementById(id);
 const NETWORKS = {
@@ -222,10 +226,9 @@ async function tapKey(key) {
     if (e.name === "NotAllowedError") throw new Error("The key was not used, so nothing was approved. Try again when you are ready.");
     throw e;
   }
-  const { authenticatorData, clientDataJSON, signature } = answer.response;
   const grant = passkeyGrant(
     JSON.stringify(request.body),
-    JSON.stringify({ authenticator_data: hex(authenticatorData), client_data_json: hex(clientDataJSON), signature: hex(signature) }),
+    JSON.stringify(fold(answer)),
   );
   return { grant, name: key.label };
 }
@@ -269,6 +272,7 @@ async function approveWith(makeGrant, waiting) {
     }
     clearInterval(timer);
     $("review").hidden = true;
+    $("done-heading").textContent = "Approval recorded";
     $("done-text").textContent = `Approved with ${name}.`;
     $("done-next").textContent = bounded
       ? "You can close this page. The transfer sends itself once it has every approval it needs."
@@ -283,6 +287,109 @@ async function approveWith(makeGrant, waiting) {
     if (!$("review").hidden && !late) $("approve-reason").textContent = String(e.message ?? e);
   } finally {
     $("load").disabled = false;
+  }
+}
+
+const fold = (credential) => ({
+  authenticator_data: hex(credential.response.authenticatorData),
+  client_data_json: hex(credential.response.clientDataJSON),
+  signature: hex(credential.response.signature),
+});
+
+/** Show one Admin change, rebuilt from its record, ready to sign. */
+async function reviewChange(id, keys) {
+  const seq = ++reviewSeq;
+  const superseded = () => seq !== reviewSeq;
+  clearInterval(timer);
+  for (const section of ["review", "admin", "done"]) $(section).hidden = true;
+  $("heading").textContent = "Sign an Admin change";
+  status("Fetching the change…");
+  try {
+    const [record, roster] = await Promise.all([bytes(`/api/admin/changes/${encodeURIComponent(id)}`), bytes("/api/admin/roster")]);
+    if (superseded()) return;
+    // The wasm module gets the record as received: parsing it here first
+    // would round large amounts.
+    const text = new TextDecoder().decode(record);
+    const card = JSON.parse(adminRequest(text));
+    const proposal = JSON.parse(text);
+    const { current } = JSON.parse(new TextDecoder().decode(roster));
+    const passkeys = current.admin_keys.filter(([, key]) => key.web_authn);
+    $("admin-title").textContent = card.title;
+    $("admin-rows").replaceChildren(
+      ...card.rows.flatMap(([label, value]) => {
+        const dt = document.createElement("dt");
+        dt.textContent = label;
+        const dd = document.createElement("dd");
+        dd.textContent = value;
+        return [dt, dd];
+      }),
+    );
+    $("admin-details").textContent = card.details;
+    $("admin-count").textContent = `${proposal.signatures.length} of ${current.admin_quorum} signed`;
+    $("admin-reason").textContent = "";
+    const open = proposal.state === "pending_approvals";
+    $("admin-sign").disabled = !open || !passkeys.length;
+    if (open && !passkeys.length) $("admin-reason").textContent = "Nobody has an Admin key here yet. Add one in the console under Team & access.";
+    $("admin-sign").onclick = () => void signChange({ seq, id, card, passkeys, keys });
+    $("admin").hidden = false;
+    status(open ? "Worked out in this page from the full record. Check it before you sign." : "This change no longer needs signatures.");
+  } catch (e) {
+    if (!superseded()) status(String(e.message ?? e), "bad");
+  }
+}
+
+/** Sign the change on screen with whichever Admin key the person taps. */
+async function signChange({ seq, id, card, passkeys, keys }) {
+  $("admin-sign").disabled = true;
+  $("admin-reason").textContent = "";
+  status("Waiting for your key…");
+  try {
+    const credential = await navigator.credentials
+      .get({
+        publicKey: {
+          challenge: unhex(card.signed_hash),
+          rpId: passkeys[0][1].web_authn.rp_id,
+          allowCredentials: keys.map((key) => ({ type: "public-key", id: unhex(key) })),
+          userVerification: "required",
+        },
+      })
+      .catch((e) => {
+        throw e.name === "NotAllowedError" ? new Error("The key was not used, so nothing was signed. Try again when you are ready.") : e;
+      });
+    // An Admin key is named after its own key id, so the tap says whose it is.
+    const name = `admin-${hex(await crypto.subtle.digest("SHA-256", credential.rawId)).slice(0, 32)}`;
+    if (!passkeys.some(([admin]) => admin === name)) throw new Error("That is not an Admin key of this wallet, so nothing was signed.");
+    if (seq !== reviewSeq) throw new Error("Another change was opened while signing; nothing was sent.");
+    const r = await fetch(`/api/admin/changes/${encodeURIComponent(id)}/signatures`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: adminSignature(name, JSON.stringify(fold(credential))),
+      credentials: "omit",
+    });
+    const reply = await r.text();
+    if (!r.ok) {
+      let msg = reply;
+      try { const e = JSON.parse(reply); msg = e.detail ?? e.message ?? reply; } catch {}
+      throw new Error(`The wallet refused this signature: ${msg}.`);
+    }
+    const { state } = JSON.parse(reply);
+    $("admin").hidden = true;
+    $("done-heading").textContent = "Signed";
+    $("done-text").textContent = card.title;
+    $("done-next").textContent =
+      state === "pending_approvals"
+        ? "It still needs another Admin's signature."
+        : state.rejected
+          ? `The wallet did not apply it: ${state.rejected.reason}`
+          : state.scheduled
+            ? "It has every signature it needs, and applies once its waiting time is over."
+            : "It has every signature it needs and is in force.";
+    $("done").hidden = false;
+    status("Signature sent.", "ok");
+  } catch (e) {
+    status(String(e.message ?? e), "bad");
+    $("admin-reason").textContent = String(e.message ?? e);
+    $("admin-sign").disabled = false;
   }
 }
 
@@ -304,6 +411,10 @@ function fromHash() {
   const link = new URLSearchParams(location.hash.slice(1));
   const id = link.get("intent");
   person = link.get("person") ?? "";
+  const change = link.get("change");
+  if (change) return void reviewChange(change, (link.get("keys") ?? "").split(",").filter((key) => /^([0-9a-f]{2}){1,1023}$/.test(key)));
+  $("admin").hidden = true;
+  $("heading").textContent = "Approve a transfer";
   if (id) {
     $("intent").value = id;
     review(id);

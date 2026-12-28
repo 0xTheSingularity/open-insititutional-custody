@@ -135,7 +135,7 @@ impl<S: AuthorityStore> Api<S> {
 
     /// The administrators whose signatures count toward a roster proposal:
     /// those in force and those the proposal names.
-    pub(crate) fn admin_roster_signers(&self, roster: &AdminRoster) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+    pub(crate) fn admin_roster_signers(&self, roster: &AdminRoster) -> OicResult<Vec<(CredentialId, oic_policy_kernel::AdminKey)>> {
         let mut keys = self.coordinator.authority().admin_roster()?.admin_keys;
         keys.extend(roster.admin_keys.iter().filter(|k| !keys.contains(k)).cloned().collect::<Vec<_>>());
         Ok(keys)
@@ -199,7 +199,7 @@ impl<S: AuthorityStore> Api<S> {
 
     /// The administrators whose signatures count toward an enrollment: the
     /// roster in force and every scheduled roster.
-    pub(crate) fn enrollment_signers(&self) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+    pub(crate) fn enrollment_signers(&self) -> OicResult<Vec<(CredentialId, oic_policy_kernel::AdminKey)>> {
         let authority = self.coordinator.authority();
         let mut keys = authority.admin_roster()?.admin_keys;
         let scheduled = authority.scheduled_admin_roster()?.map(|s| s.roster).into_iter();

@@ -14,6 +14,7 @@ fn approver(public_origin: Option<&str>) -> (axum::Router, tempfile::TempDir) {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(install.join("handoff/approval.json"), r#"{"token":"approval-bearer"}"#).unwrap();
+    std::fs::write(install.join("handoff/administrator.json"), r#"{"token":"administrator-bearer"}"#).unwrap();
     std::fs::write(install.join("independent/approver.json"), "{}").unwrap();
     std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
     let r = router(ApproverOrigin {
@@ -68,6 +69,19 @@ async fn approvals_need_the_approver_origin() {
     }
     let (status, _) = send(&r, "POST", "/api/intents/i-1/approvals", "127.0.0.1:8788", Some("http://127.0.0.1:8788")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "the approver's own origin is forwarded");
+}
+
+#[tokio::test]
+async fn administrator_signatures_need_the_approver_origin() {
+    let (r, _dir) = approver(None);
+    let path = "/api/admin/changes/cfg-1/signatures";
+    for origin in [None, Some("http://127.0.0.1:4174"), Some("null")] {
+        assert_eq!(send(&r, "POST", path, "127.0.0.1:8788", origin).await.0, StatusCode::FORBIDDEN, "{origin:?}");
+    }
+    assert_eq!(send(&r, "POST", path, "127.0.0.1:8788", Some("http://127.0.0.1:8788")).await.0, StatusCode::BAD_GATEWAY, "forwarded");
+    assert_eq!(send(&r, "GET", "/api/admin/changes/a%2Fb", "127.0.0.1:8788", None).await.0, StatusCode::BAD_REQUEST);
+    // The bearer reaches nothing beyond the listed calls.
+    assert_eq!(send(&r, "POST", "/api/admin/changes/cfg-1/activate", "127.0.0.1:8788", Some("http://127.0.0.1:8788")).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

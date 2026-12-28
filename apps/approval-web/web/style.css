@@ -32,7 +32,7 @@ h2 { font-size: 16px; font-weight: 500; margin: 0; }
 p { margin: 0; }
 .muted, .hint { color: var(--muted-foreground); }
 .hint { font-size: 14px; margin-top: 12px; }
-#approve-reason { color: var(--destructive); }
+#approve-reason, .reason { color: var(--destructive); }
 .lead { margin-top: 32px; }
 #status { margin: 12px 0 16px; min-height: 1.5em; color: var(--muted-foreground); }
 #status.ok { color: var(--success); }
@@ -72,6 +72,11 @@ button:disabled { opacity: 0.5; cursor: not-allowed; }
 /* While a transfer is open, picking another one comes after it. */
 #review:not([hidden]) ~ #pick, #done:not([hidden]) ~ #pick { margin-top: 40px; }
 #review:not([hidden]) ~ #pick button, #done:not([hidden]) ~ #pick button { background: var(--muted); color: var(--foreground); }
+summary { cursor: pointer; }
+summary:focus-visible, pre:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+pre { max-height: 360px; margin: 16px 0 0; overflow: auto; white-space: pre-wrap; }
+#admin button { margin-top: 16px; }
+#admin:not([hidden]) ~ #pick { display: none; }
 ::selection { background: var(--brand); color: var(--background); }
 @media (max-width: 560px) {
   main { padding: 24px 16px 48px; }

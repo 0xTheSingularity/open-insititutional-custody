@@ -264,7 +264,7 @@ pub struct InitTrustArgs {
 /// `out` is [`ClientError::Io`] (exit 5).
 /// `init_trust_pins_this_build_and_foreign_builds_are_refused` shows it.
 pub fn init_trust(args: &InitTrustArgs, out: &mut dyn Write) -> ClientResult<TrustRoots> {
-    let admins = args.admin_keys.iter().map(|a| parse_admin_key_arg(a)).collect::<ClientResult<Vec<_>>>()?;
+    let admins = args.admin_keys.iter().map(|a| parse_admin_key_arg(a).map(|(id, key)| (id, key.into()))).collect::<ClientResult<Vec<_>>>()?;
     let profiles = args.profiles.iter().map(|p| read_json::<ChainProfile>(p)).collect::<ClientResult<Vec<_>>>()?;
     let trust = TrustRoots::new(admins, args.admin_quorum, profiles).map_err(|e| ClientError::Usage(e.detail))?;
     trust.save(&args.out)?;

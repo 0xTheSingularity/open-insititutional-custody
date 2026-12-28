@@ -97,7 +97,7 @@ impl World {
             authority_key_id: authority_key_id(),
             admin_keys: admins
                 .iter()
-                .map(|(c, k)| (c.clone(), k.verifying_key()))
+                .map(|(c, k)| (c.clone(), k.verifying_key().into()))
                 .collect(),
             admin_quorum: 2,
             freeze_responders: vec![(
@@ -125,10 +125,10 @@ impl World {
         }
     }
 
-    pub fn admin_keys(&self) -> Vec<(CredentialId, VerifyingKey)> {
+    pub fn admin_keys(&self) -> Vec<(CredentialId, oic_policy_kernel::AdminKey)> {
         self.admins
             .iter()
-            .map(|(c, k)| (c.clone(), k.verifying_key()))
+            .map(|(c, k)| (c.clone(), k.verifying_key().into()))
             .collect()
     }
 

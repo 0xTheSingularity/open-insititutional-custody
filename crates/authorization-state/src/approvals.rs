@@ -113,14 +113,13 @@ pub(crate) fn change_credential(
             // The roster in force and a scheduled one: an approver must not
             // become an administrator when a scheduled roster activates.
             let scheduled = state.scheduled_admin_roster.as_ref().map_or(&[][..], |s| &s.roster.admin_keys[..]);
-            let administrative = || roster.admin_keys.iter().chain(scheduled).chain(&config.freeze_responders);
-            if administrative().any(|(id, _)| id == &credential.credential_id) {
+            let admins = || roster.admin_keys.iter().chain(scheduled);
+            let responders = &config.freeze_responders;
+            if admins().map(|(id, _)| id).chain(responders.iter().map(|(id, _)| id)).any(|id| id == &credential.credential_id) {
                 return Err(OicError::invalid_request("approval and administrative credential identities must be separate"));
             }
-            if let ApproverKey::Ed25519(key) = &credential.verifying_key {
-                if administrative().any(|(_, k)| k == key) {
-                    return Err(OicError::invalid_request("approval and administrative credentials must be separate"));
-                }
+            if admins().any(|(_, k)| k.same_key(&credential.verifying_key)) || responders.iter().any(|(_, k)| ApproverKey::Ed25519(*k) == credential.verifying_key) {
+                return Err(OicError::invalid_request("approval and administrative credentials must be separate"));
             }
             if state.ordered_approvals.as_ref().is_some_and(|a| {
                 a.credentials.values().any(|other| other.credential.as_ref().is_some_and(|c| same_key(&c.verifying_key, &credential.verifying_key)))

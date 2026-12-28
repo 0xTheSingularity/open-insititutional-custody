@@ -18,35 +18,6 @@
 
 use crate::*;
 use oic_authorization_state::{ChangeDirection, ConfigDiff, DiffEntry};
-use oic_canonical_encoding::domain_hash;
-
-/// One enrollment or revocation of a governed API credential; what the
-/// administrators sign is its hash.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ApiCredentialChange {
-    /// Stable id, recorded as proposer or actor. Never reused.
-    pub credential_id: CredentialId,
-    /// SHA-256 of the bearer token the caller generated.
-    pub token_hash: Hash32,
-    /// Vaults it covers.
-    pub vaults: Vec<VaultId>,
-    /// Scopes it holds on them.
-    pub scopes: Vec<Scope>,
-    /// It stops authenticating at this time.
-    pub expires_at: UnixSeconds,
-    /// Why, as the proposer gave it.
-    pub reason: String,
-    /// `true` revokes the enrolled credential with these fields.
-    pub revoke: bool,
-}
-
-impl ApiCredentialChange {
-    /// What the administrators sign.
-    pub fn hash(&self) -> OicResult<Hash32> {
-        domain_hash(domains::CONFIG_PROPOSAL, &("api-credential", self))
-    }
-}
 
 /// `POST /v1/api-credentials/proposals`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

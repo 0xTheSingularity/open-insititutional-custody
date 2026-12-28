@@ -629,10 +629,7 @@ impl Stack {
                 signers: &signers[frost_range.clone()],
                 admins: oic_membership::AdminTrust {
                     threshold: 2,
-                    credentials: admins(&p)?
-                        .into_iter()
-                        .map(|(id, k)| (id, PublicKey { scheme: SchemeId::Ed25519Pure, bytes: Bytes(k.to_bytes().to_vec()) }))
-                        .collect(),
+                    credentials: p.admins.iter().map(|(id, k)| (id.clone(), PublicKey { scheme: SchemeId::Ed25519Pure, bytes: k.clone() })).collect(),
                 },
                 sign: &|hash| admin.quorum_sign(hash),
                 clock: clock.clone(),

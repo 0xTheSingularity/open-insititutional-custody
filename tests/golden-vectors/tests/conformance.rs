@@ -303,7 +303,7 @@ fn ed25519_signatures_cover_the_hash() {
 #[test]
 fn admin_signed_inputs_verify_under_the_real_quorum_check() {
     let w = World::new();
-    let admin_keys: Vec<(CredentialId, VerifyingKey)> = w.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect();
+    let admin_keys: Vec<(CredentialId, oic_policy_kernel::AdminKey)> = w.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect();
     let files = read_domain_files();
     for v in &files["policy.json"] {
         let b: PolicyBundle = serde_json::from_value(v.input.clone()).unwrap();

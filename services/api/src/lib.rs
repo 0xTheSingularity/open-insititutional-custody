@@ -44,6 +44,7 @@ mod store;
 mod users;
 mod webhooks;
 pub use admin_roster::*;
+pub use oic_policy_kernel::{ApiCredentialChange, ReanchorBalance, ScanReanchor, Scope};
 pub use reanchor::*;
 pub use assets::*;
 pub use checks::*;
@@ -73,73 +74,6 @@ use oic_service_reconciler::Reconciler;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-/// A capability an API bearer credential holds on its vaults (RFC 0001 §13.3).
-///
-/// How to use: give each credential only the role it serves, as
-/// `ApiCredential { scopes: vec![Scope::Audit], .. }` for an auditor. Roles:
-/// `propose` creates and cancels intents; `approve` records signed grants;
-/// `submit` dispatches approved intents (and may refresh them); `broadcast`
-/// polls chain evidence for operations (`POST /v1/operations/{id}/refresh`);
-/// `administer` creates vaults, proposes and signs configuration changes
-/// (and satisfies `manage_users`);
-/// `audit` reads everything including event replay, export, and webhook
-/// subscriptions; `reconcile` posts signed journal corrections; `recover`
-/// freezes a vault and proposes key ceremonies; `read` is plain read access;
-/// `manage_users` enrolls and runs the lifecycle of super wallet users
-/// (`/v1/users*` writes) without any other administrative power.
-/// A scope gates a route only: transaction approval still needs signed
-/// grants and configuration still needs administrative signatures. See
-/// [`Scope::grants`] for the implied scopes and the
-/// `every_scope_reaches_only_its_routes` test in `tests/governance.rs`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Scope {
-    /// Plain read access.
-    Read,
-    /// Create and cancel intents.
-    Propose,
-    /// Record signed approval grants.
-    Approve,
-    /// Dispatch approved intents; also satisfies `Broadcast`.
-    Submit,
-    /// Poll chain evidence for operations.
-    Broadcast,
-    /// Create vaults; propose and sign configuration changes.
-    Administer,
-    /// Read everything, replay and export events, manage webhooks; also
-    /// satisfies `Read`.
-    Audit,
-    /// Post signed journal corrections.
-    Reconcile,
-    /// Freeze vaults and propose key ceremonies.
-    Recover,
-    /// Name a signed-in team member as an intent's proposer instead of this
-    /// credential. Only a gateway that authenticates its own members, such
-    /// as the console, holds it, and only beside `Propose`. The authority
-    /// then refuses that member's own approval by person id, so a member who
-    /// proposed cannot approve. Grants no route by itself.
-    ///
-    /// Verify: `cargo test -p oic-service-api --test http_flow proposer_is_the_credential_unless_it_proposes_for_members`.
-    ProposeForMembers,
-    /// Enroll super wallet users and run their lifecycle (`/v1/users*`
-    /// writes, `GET /v1/user-networks/{key}`), held on every vault, without
-    /// `administer`'s configuration powers. Give it to a console's server
-    /// bridge. `administer` also satisfies it.
-    ///
-    /// Verify: `cargo test -p oic-service-api --test http_flow manage_users`
-    ManageUsers,
-}
-
-impl Scope {
-    /// Whether holding `self` satisfies a route that requires `required`:
-    /// itself, plus `audit` satisfies `read`, `submit` satisfies
-    /// `broadcast` (a submitter may poll what it submitted), and
-    /// `administer` satisfies `manage_users`.
-    pub fn grants(self, required: Scope) -> bool {
-        self == required
-            || matches!((self, required), (Scope::Audit, Scope::Read) | (Scope::Submit, Scope::Broadcast) | (Scope::Administer, Scope::ManageUsers))
-    }
-}
 
 /// Store only a SHA-256 digest of a randomly generated bearer token. Token
 /// provisioning/offboarding is domain-local, not an unauthenticated route.

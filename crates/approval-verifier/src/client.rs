@@ -11,10 +11,10 @@
 
 use crate::display::*;
 use crate::grants::sign_grant;
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::SigningKey;
 use oic_adapter_api::*;
 use oic_domain_types::*;
-use oic_policy_kernel::{intent_hash, preview_hash, verify_destination_admin_signatures, verify_policy_admin_signatures};
+use oic_policy_kernel::{AdminKey, intent_hash, preview_hash, verify_destination_admin_signatures, verify_policy_admin_signatures};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -63,7 +63,7 @@ pub struct IndependentVerifier {
     pub chain_profiles: Vec<ChainProfile>,
     /// Administrator credentials whose signatures activate policies and
     /// register destinations.
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    pub admin_keys: Vec<(CredentialId, AdminKey)>,
     /// How many distinct `admin_keys` must have signed a policy or destination.
     pub admin_quorum: u8,
 }
@@ -99,7 +99,7 @@ impl IndependentVerifier {
     pub fn new(
         adapters: BTreeMap<AdapterId, Arc<dyn ChainAdapter>>,
         chain_profiles: Vec<ChainProfile>,
-        admin_keys: Vec<(CredentialId, VerifyingKey)>,
+        admin_keys: Vec<(CredentialId, AdminKey)>,
         admin_quorum: u8,
     ) -> Self {
         IndependentVerifier { adapters, chain_profiles, admin_keys, admin_quorum }

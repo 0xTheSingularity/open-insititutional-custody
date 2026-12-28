@@ -87,6 +87,7 @@ fn serve(world: &World, c: &Chain, client: Arc<dyn ChainClient>, dir: &std::path
     let mut checks = PreSignChecks::default();
     checks.cosigners.insert(CredentialId::unchecked(COSIGNER), CheckEndpoint { url: cosigner_url, token: None });
     let api = Arc::new(Api {
+            scan_movers: Default::default(),
         store: Arc::new(ApiStore::open(dir.join("api.sqlite"), inst(), env_id()).unwrap()),
         coordinator: Arc::new(coordinator(world, c, in_process(&c.nodes), Arc::new(InMemoryOperationStore::new()))),
         broadcaster: Arc::new(broadcaster),

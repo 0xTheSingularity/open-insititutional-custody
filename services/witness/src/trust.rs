@@ -45,7 +45,7 @@ pub struct WitnessTrust {
     /// witness that only follows checkpoints and attestations sets `None`.
     pub operations: Option<ServiceKey>,
     /// Policy administrator keys, for verifying exported policy activations.
-    pub policy_admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    pub policy_admin_keys: Vec<(CredentialId, oic_policy_kernel::AdminKey)>,
     /// Signatures a policy activation needs.
     pub policy_admin_quorum: u8,
 }
@@ -151,11 +151,11 @@ impl WitnessTrust {
         )?;
         for (id, key) in &self.policy_admin_keys {
             require(
-                admins.insert(id) && admin_keys.insert(key.to_bytes()) && !key.is_weak(),
+                admins.insert(id) && admin_keys.insert(key.public_key_hex()) && key.validate().is_ok(),
                 "duplicate or weak policy admin credential",
             )?;
             require(
-                !purpose_keys.contains(&key.to_bytes()),
+                !matches!(key, oic_policy_kernel::AdminKey::Ed25519(k) if purpose_keys.contains(&k.to_bytes())),
                 "service key reused as policy admin key",
             )?;
         }

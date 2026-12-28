@@ -58,15 +58,11 @@ impl From<VerifyingKey> for ApproverKey {
     }
 }
 
-impl ApproverCredential {
-    /// Check an enrollment before storing it: valid identifiers, a non-weak
-    /// Ed25519 key, or a valid WebAuthn key, RP, origins, and 16-byte AAGUID.
-    /// Failures are `InvalidRequest`.
+impl ApproverKey {
+    /// Check the key itself before enrolling it: a non-weak Ed25519 key, or a
+    /// valid WebAuthn key, RP, origins, and 16-byte AAGUID (`InvalidRequest`).
     pub fn validate(&self) -> OicResult<()> {
-        if CredentialId::new(self.credential_id.as_str()).is_none() || CredentialId::new(self.person_id.as_str()).is_none() {
-            return Err(OicError::invalid_request("invalid approval credential or person identity"));
-        }
-        match &self.verifying_key {
+        match self {
             ApproverKey::Ed25519(key) if key.is_weak() => Err(OicError::invalid_request("weak approval key")),
             ApproverKey::Ed25519(_) => Ok(()),
             ApproverKey::WebAuthn { aaguid: Some(aaguid), .. } if aaguid.len() != 16 => Err(OicError::invalid_request("AAGUID must be 16 bytes")),
@@ -79,6 +75,44 @@ impl ApproverCredential {
                     .map_err(|_| OicError::invalid_request("invalid WebAuthn enrollment"))
             }
         }
+    }
+
+    /// Verify `signature` over the domain-separated hash `h`, returning a
+    /// WebAuthn assertion's signature counter (`None` for Ed25519).
+    pub fn verify(&self, h: &Hash32, signature: &SignatureBytes) -> OicResult<Option<u32>> {
+        match (self, signature.scheme) {
+            (ApproverKey::Ed25519(key), SchemeId::Ed25519Pure) => {
+                let sig = ed25519_signature(signature)?;
+                key.verify_strict(&h.0, &sig).map_err(|_| OicError::invalid_signature("approval signature does not verify"))?;
+                Ok(None)
+            }
+            (ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, backup_eligible, .. }, SchemeId::WebAuthnEs256) => {
+                let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
+                let verified = oic_webauthn::verify_canonical_assertion(
+                    &oic_webauthn::EnrolledCredential { public_key_sec1: &public_key_sec1.0, rp_id, allowed_origins: &origins },
+                    &h.0,
+                    &signature.bytes.0,
+                )
+                .map_err(|_| OicError::invalid_signature("WebAuthn approval does not verify"))?;
+                if verified.backup_eligible != *backup_eligible {
+                    return Err(OicError::invalid_signature("authenticator backup eligibility changed"));
+                }
+                Ok(Some(verified.sign_count))
+            }
+            _ => Err(OicError::invalid_signature("approval signature scheme differs from enrollment")),
+        }
+    }
+}
+
+impl ApproverCredential {
+    /// Check an enrollment before storing it: valid identifiers, a non-weak
+    /// Ed25519 key, or a valid WebAuthn key, RP, origins, and 16-byte AAGUID.
+    /// Failures are `InvalidRequest`.
+    pub fn validate(&self) -> OicResult<()> {
+        if CredentialId::new(self.credential_id.as_str()).is_none() || CredentialId::new(self.person_id.as_str()).is_none() {
+            return Err(OicError::invalid_request("invalid approval credential or person identity"));
+        }
+        self.verifying_key.validate()
     }
 }
 
@@ -162,27 +196,7 @@ pub fn verify_grant_counter(grant: &ApprovalGrant, approvers: &[ApproverCredenti
         return Err(OicError::stale_evidence("approval grant is issued in the future"));
     }
     let h = grant_signing_hash(b)?;
-    match (&cred.verifying_key, grant.signature.scheme) {
-        (ApproverKey::Ed25519(key), SchemeId::Ed25519Pure) => {
-            let sig = ed25519_signature(&grant.signature)?;
-            key.verify_strict(&h.0, &sig).map_err(|_| OicError::invalid_signature("approval signature does not verify"))?;
-            Ok(None)
-        }
-        (ApproverKey::WebAuthn { public_key_sec1, rp_id, allowed_origins, backup_eligible, .. }, SchemeId::WebAuthnEs256) => {
-            let origins: Vec<_> = allowed_origins.iter().map(String::as_str).collect();
-            let verified = oic_webauthn::verify_canonical_assertion(
-                &oic_webauthn::EnrolledCredential { public_key_sec1: &public_key_sec1.0, rp_id, allowed_origins: &origins },
-                &h.0,
-                &grant.signature.bytes.0,
-            )
-            .map_err(|_| OicError::invalid_signature("WebAuthn approval does not verify"))?;
-            if verified.backup_eligible != *backup_eligible {
-                return Err(OicError::invalid_signature("authenticator backup eligibility changed"));
-            }
-            Ok(Some(verified.sign_count))
-        }
-        _ => Err(OicError::invalid_signature("approval signature scheme differs from enrollment")),
-    }
+    cred.verifying_key.verify(&h, &grant.signature)
 }
 
 /// Any invalid grant fails the whole set. Multiple authenticators belonging to

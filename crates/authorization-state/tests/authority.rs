@@ -43,7 +43,7 @@ fn config() -> AuthorityConfig {
         institution_id: inst(),
         environment_id: env(),
         authority_key_id: KeyId::unchecked("authority-key-1"),
-        admin_keys: (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(),
+        admin_keys: (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(),
         admin_quorum: 2,
         freeze_responders: vec![(responder().0, responder().1.verifying_key())],
         release_receipt_ttl_seconds: 60,
@@ -1792,7 +1792,7 @@ fn admin_roster_widening_waits_narrowing_is_immediate_and_both_survive_reopen() 
     assert_eq!(genesis, config().genesis_roster());
 
     let mut wider = genesis.successor().unwrap();
-    wider.admin_keys.push((admin(4).0, admin(4).1.verifying_key()));
+    wider.admin_keys.push((admin(4).0, admin(4).1.verifying_key().into()));
     let wider = sign_admin_roster(wider, &[admin(1), admin(2)]).unwrap();
     let outcome = a.propose_admin_roster(&wider).unwrap();
     let PolicyChangeOutcome::Scheduled { activates_at, .. } = outcome else { panic!("{outcome:?}") };
@@ -1837,7 +1837,7 @@ fn admin_roster_widening_waits_narrowing_is_immediate_and_both_survive_reopen() 
     let ch = change.hash().unwrap();
     assert_eq!(code(a.change_credential(change, vec![sign_cred(&admin(1), &ch), sign_cred(&admin(3), &ch)])), ErrorCode::InvalidSignature);
     let mut back = narrower.successor().unwrap();
-    back.admin_keys.push((admin(3).0, admin(3).1.verifying_key()));
+    back.admin_keys.push((admin(3).0, admin(3).1.verifying_key().into()));
     assert_eq!(code(a.propose_admin_roster(&sign_admin_roster(back, &[admin(1), admin(3)]).unwrap())), ErrorCode::InvalidSignature);
 
     let fence = a.fence_token();
@@ -1882,7 +1882,7 @@ fn admin_roster_keeps_administrators_separate_from_approvers() {
     let genesis = e.auth.admin_roster().unwrap();
     let with = |id: &str, key: &SigningKey| {
         let mut r = genesis.successor().unwrap();
-        r.admin_keys.push((CredentialId::unchecked(id), key.verifying_key()));
+        r.admin_keys.push((CredentialId::unchecked(id), key.verifying_key().into()));
         sign_admin_roster(r, &[admin(1), admin(2)]).unwrap()
     };
     assert_eq!(code(e.auth.propose_admin_roster(&with("approver-1", &SigningKey::from_bytes(&[91; 32])))), ErrorCode::InvalidRequest, "an approver's id");

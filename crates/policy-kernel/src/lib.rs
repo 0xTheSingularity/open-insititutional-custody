@@ -41,11 +41,13 @@
 //! `evaluation_is_deterministic`, `denied_destination_always_denies`, and
 //! `allow_implies_limits_respected`.
 
+mod admin_records;
 mod approvals;
 mod hashing;
 mod mainnet;
 mod roster;
 
+pub use admin_records::*;
 pub use approvals::*;
 pub use hashing::*;
 pub use mainnet::*;

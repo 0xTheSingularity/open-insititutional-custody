@@ -74,7 +74,8 @@ impl Installation {
                             .try_into()
                             .unwrap(),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .into(),
                 )
             })
             .collect();
@@ -1676,7 +1677,7 @@ fn device_verifier(install: &Installation, catalog: &Value, enrollment: &Materia
         .as_array()
         .unwrap()
         .iter()
-        .map(|v| (serde_json::from_value(v["credential_id"].clone()).unwrap(), key(v["public_key_hex"].as_str().unwrap())))
+        .map(|v| (serde_json::from_value(v["credential_id"].clone()).unwrap(), key(v["public_key_hex"].as_str().unwrap()).into()))
         .collect();
     let trust_config: oic_signer::SignerTrustConfig = serde_json::from_value(catalog["signer_trust_config"].clone()).unwrap();
     let admin_roster: oic_signer::AdminRoster = serde_json::from_value(catalog["admin_roster"].clone()).unwrap();
@@ -1984,7 +1985,7 @@ async fn super_wallet_refused_by_the_signer_quorum_leaves_no_active_wallet() {
     let in_force = || async { serde_json::from_value::<oic_signer::AdminRoster>(s.ok("GET", "/v1/admin-roster", &reader, None).await["current"].clone()).unwrap() };
     // The outside administrator joins the admin roster.
     let mut joined = in_force().await.successor().unwrap();
-    joined.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key()));
+    joined.admin_keys.push((outsider.0.clone(), outsider.1.verifying_key().into()));
     approve(s.ok("POST", "/v1/admin-roster/proposals", &admin, Some(serde_json::to_value(&joined).unwrap())).await, &["local-admin-1", "local-admin-2"], false).await;
     // It signs the enrollment, the policy, the signer trust configuration
     // and every destination with local-admin-3, so it and local-admin-3

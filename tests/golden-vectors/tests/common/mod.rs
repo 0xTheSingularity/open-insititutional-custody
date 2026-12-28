@@ -159,7 +159,7 @@ pub fn authority_config(admins: &[(CredentialId, SigningKey)], responder: &(Cred
         institution_id: inst(),
         environment_id: env_id(),
         authority_key_id: authority_key_id(),
-        admin_keys: admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(),
+        admin_keys: admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect(),
         admin_quorum: 2,
         freeze_responders: vec![(responder.0.clone(), responder.1.verifying_key())],
         release_receipt_ttl_seconds: 60,
@@ -208,7 +208,7 @@ impl World {
             approvers: self.approver_credentials(),
         };
         TrustRoots {
-            admin_roster: oic_signer::sign_admin_roster(oic_signer::admin_roster(inst(), env_id(), self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(), 2), &self.admins).unwrap(),
+            admin_roster: oic_signer::sign_admin_roster(oic_signer::admin_roster(inst(), env_id(), self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect(), 2), &self.admins).unwrap(),
             trust_config: sign_signer_trust_config(SignerTrustConfig::genesis(inst(), env_id(), governance, builds, profiles, 0), &self.admins).unwrap(),
             enrolled_materials: None,
             max_clock_skew_seconds: 30,
@@ -1283,7 +1283,7 @@ pub fn build_domain_vectors() -> BTreeMap<String, Vec<DomainVector>> {
     let roster = w.trust_roots(vec![f.profile.clone()]).admin_roster;
     out.push(v("admin-roster-genesis", d::ADMIN_ROSTER, "AdminRoster", &roster, oic_policy_kernel::admin_roster_hash(&roster).unwrap()));
     let mut wider = roster.successor().unwrap();
-    wider.admin_keys.push((CredentialId::unchecked("admin-4"), ed25519_dalek::SigningKey::from_bytes(&[64; 32]).verifying_key()));
+    wider.admin_keys.push((CredentialId::unchecked("admin-4"), ed25519_dalek::SigningKey::from_bytes(&[64; 32]).verifying_key().into()));
     let wider = oic_policy_kernel::sign_admin_roster(wider, &w.admins[..2]).unwrap();
     out.push(v("admin-roster-successor-widening", d::ADMIN_ROSTER, "AdminRoster", &wider, oic_policy_kernel::admin_roster_hash(&wider).unwrap()));
 

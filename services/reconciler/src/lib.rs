@@ -21,6 +21,7 @@
 mod source;
 mod store;
 mod workflow;
+pub use oic_policy_kernel::JournalCorrection;
 pub use source::*;
 pub use store::{Enrollment, OperationsExport, OperationsStore, SEALED_OPERATIONS_SNAPSHOT_PURPOSE, verify_signature};
 
@@ -70,36 +71,6 @@ pub struct AllowancePair {
     pub permit2: bool,
     /// The value the last such log set, 32 bytes; zero after a revocation.
     pub last_logged: Bytes,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct JournalCorrection {
-    /// Must be the reconciler's institution.
-    pub institution_id: InstitutionId,
-    /// Must be the reconciler's environment.
-    pub environment_id: EnvironmentId,
-    /// The open difference case it resolves.
-    pub case_id: CaseId,
-    /// The checkpoint whose difference it posts.
-    pub checkpoint_id: CheckpointId,
-    /// The wallet whose holdings it adjusts.
-    pub chain_wallet_id: ChainWalletId,
-    /// The asset it adjusts.
-    pub asset_id: AssetId,
-    /// Credit or debit.
-    pub side: EntrySide,
-    /// Exactly the checkpoint difference, in base units.
-    pub amount: Amount,
-    /// Why, recorded with the entry.
-    pub reason: String,
-}
-
-impl JournalCorrection {
-    /// Return the domain-separated hash administrators sign to authorize this
-    /// exact correction. Canonical encoding errors propagate.
-    pub fn hash(&self) -> OicResult<Hash32> {
-        domain_hash(domains::CONFIG_PROPOSAL, &("journal-correction", self))
-    }
 }
 
 /// The reconciler service: indexes chain movements into a signed journal,
@@ -1550,7 +1521,9 @@ impl Reconciler {
                 .iter()
                 .find(|(id, _)| id == &signature.credential_id)
                 .ok_or_else(|| OicError::invalid_signature("unknown correction administrator"))?;
-            verify_signature(&key.1, hash, &signature.signature)?;
+            if !key.1.verifies(&hash, &signature.signature) {
+                return Err(OicError::invalid_signature("correction signature does not verify"));
+            }
             approved.insert(signature.credential_id.clone());
         }
         if approved.len() < roster.admin_quorum as usize || approved.is_empty() {

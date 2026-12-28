@@ -30,7 +30,7 @@ fn config() -> AuthorityConfig {
         authority_key_id: KeyId::unchecked("authority-receipts"),
         admin_keys: [21, 22, 23]
             .into_iter()
-            .map(|seed| (admin_id(seed), admin_key(seed).verifying_key()))
+            .map(|seed| (admin_id(seed), admin_key(seed).verifying_key().into()))
             .collect(),
         admin_quorum: 2,
         freeze_responders: vec![],
@@ -1180,4 +1180,70 @@ fn an_exact_grant_for_a_replacement_revision_takes_the_place_of_the_earlier_gran
     assert_eq!(recorded.iter().map(|r| &r.grant).collect::<Vec<_>>(), vec![&replacement]);
     // The earlier grant no longer counts toward any reservation.
     scenario.reject(ErrorCode::ApprovalRequired, || scenario.authority.reserve(scenario.request(vec![first.clone()])));
+}
+
+/// Administrators' passkeys replace the generated Ed25519 administrators:
+/// add them, re-sign the policy, then drop the old keys. From then on only
+/// the passkeys can change what the authority enforces.
+#[test]
+fn administrators_passkeys_take_over_from_the_generated_keys() {
+    let s = Scenario::new(Arc::new(InMemoryAuthorityStore::new()), 1, "proposer");
+    let people = [Passkey::new(61, "admin-ana", "ana"), Passkey::new(62, "admin-bo", "bo")];
+    let sign = |who: &Passkey, h: Hash32, origin: &str| CredentialSignature {
+        credential_id: who.credential.credential_id.clone(),
+        signature: who.grant_with(s.body(who), h, origin, 0x05).signature,
+    };
+    let by_people = |h: Hash32| people.iter().map(|p| sign(p, h, ORIGIN)).collect::<Vec<_>>();
+    let genesis = s.authority.admin_roster().unwrap();
+    assert!(
+        !serde_json::to_string(&genesis).unwrap().contains("ed25519"),
+        "an Ed25519 administrator encodes as it did before passkeys"
+    );
+
+    // 1. Add the people beside the generated administrators.
+    let mut both = genesis.successor().unwrap();
+    both.admin_keys.extend(people.iter().map(|p| {
+        (p.credential.credential_id.clone(), oic_policy_kernel::AdminKey::Passkey(p.credential.verifying_key.clone()))
+    }));
+    both.administrative_signatures = signatures(oic_policy_kernel::admin_roster_hash(&both).unwrap());
+    s.authority.propose_admin_roster(&both).unwrap();
+    let stored: oic_policy_kernel::AdminRoster = serde_json::from_slice(&serde_json::to_vec(&both).unwrap()).unwrap();
+    assert_eq!(stored, both, "the roster survives storage");
+    assert_eq!(from_canonical_bytes::<oic_policy_kernel::AdminRoster>(&canonical_bytes(&both).unwrap()).unwrap(), both);
+
+    // An administrator's passkey is never also an approval key.
+    let mut reuse = Passkey::new(61, "approver-ana", "ana").proposal();
+    reuse.previous_change = 0;
+    let refused = s.authority.change_credential(reuse.clone(), signatures(reuse.hash().unwrap())).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+
+    // 2. The old keys cannot leave while the policy rests on them alone.
+    let mut only = both.successor().unwrap();
+    only.admin_keys.retain(|(id, _)| id.as_str() == "admin-ana" || id.as_str() == "admin-bo");
+    let h = oic_policy_kernel::admin_roster_hash(&only).unwrap();
+    only.administrative_signatures = by_people(h);
+    assert_eq!(s.authority.propose_admin_roster(&only).unwrap_err().code, ErrorCode::InvalidSignature);
+    let mut next = policy(1);
+    next.policy_epoch = Epoch(5);
+    next.activation_epoch = Epoch(5);
+    let ph = policy_hash(&next).unwrap();
+    next.administrative_signatures = by_people(ph);
+    s.authority.set_policy(&next).unwrap();
+
+    // 3. One person, or a passkey used on another site, is not a quorum.
+    for bad in [vec![sign(&people[0], h, ORIGIN)], vec![sign(&people[0], h, ORIGIN), sign(&people[1], h, "https://wallet.custody.example")], vec![sign(&people[0], h, ORIGIN), sign(&people[1], ph, ORIGIN)]] {
+        only.administrative_signatures = bad;
+        assert_eq!(s.authority.propose_admin_roster(&only).unwrap_err().code, ErrorCode::InvalidSignature);
+    }
+    only.administrative_signatures = by_people(h);
+    s.authority.propose_admin_roster(&only).unwrap();
+
+    // 4. The generated keys now change nothing.
+    let mut after = policy(1);
+    after.policy_epoch = Epoch(6);
+    after.activation_epoch = Epoch(6);
+    after.administrative_signatures = signatures(policy_hash(&after).unwrap());
+    assert_eq!(s.authority.set_policy(&after).unwrap_err().code, ErrorCode::InvalidSignature);
+    after.administrative_signatures = by_people(policy_hash(&after).unwrap());
+    s.authority.set_policy(&after).unwrap();
 }

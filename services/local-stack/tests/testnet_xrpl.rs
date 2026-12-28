@@ -155,7 +155,7 @@ fn verifier(handoff: &Path) -> IndependentVerifier {
         .map(|v| {
             (
                 serde_json::from_value(v["credential_id"].clone()).unwrap(),
-                VerifyingKey::from_bytes(&hex::decode(v["public_key_hex"].as_str().unwrap()).unwrap().try_into().unwrap()).unwrap(),
+                VerifyingKey::from_bytes(&hex::decode(v["public_key_hex"].as_str().unwrap()).unwrap().try_into().unwrap()).unwrap().into(),
             )
         })
         .collect();

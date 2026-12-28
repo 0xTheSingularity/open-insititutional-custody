@@ -520,7 +520,7 @@ fn reserve_verifies_the_policy_under_the_roster_in_force() {
     use ed25519_dalek::{Signer as _, SigningKey};
     let mut fixture = Fixture::new(Chain::Evm, 2);
     let mut roster = fixture.executor.authority.genesis_roster().successor().unwrap();
-    roster.admin_keys = [1u8, 2, 4].map(|seed| (CredentialId::unchecked(format!("admin-{seed}")), SigningKey::from_bytes(&[seed; 32]).verifying_key())).to_vec();
+    roster.admin_keys = [1u8, 2, 4].map(|seed| (CredentialId::unchecked(format!("admin-{seed}")), SigningKey::from_bytes(&[seed; 32]).verifying_key().into())).to_vec();
     roster.administrative_signatures = common::admin_signatures(oic_signer::admin_roster_hash(&roster).unwrap());
     let policy = &mut fixture.built.package.policy;
     let hash = policy_hash(policy).unwrap();

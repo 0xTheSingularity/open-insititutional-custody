@@ -181,7 +181,28 @@ async fn call(app: &Router, method: &str, path: &str, token: &str, body: Option<
     let response = app.clone().oneshot(req).await.unwrap();
     let status = response.status();
     let bytes = to_bytes(response.into_body(), 4_194_304).await.unwrap();
+    if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["signed_hash"].is_string() && v["change"].is_object()) {
+        signing_page_agrees(std::str::from_utf8(&bytes).unwrap());
+    }
     (status, serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) })))
+}
+
+/// The browser signing page rebuilds this proposal and gets the hash the API
+/// reports. It refuses, by name, the kinds no console flow proposes.
+fn signing_page_agrees(proposal: &str) {
+    let shown = oic_approval_web::admin_request(proposal);
+    let v: Value = serde_json::from_str(proposal).unwrap();
+    let kind = v["change"].as_object().unwrap().keys().next().unwrap().clone();
+    if ["wallet", "recovery_ceremony", "key_enrollment"].contains(&kind.as_str()) {
+        assert!(shown.unwrap_err().contains("cannot show this change"), "{kind}");
+        return;
+    }
+    let card: Value = serde_json::from_str(&shown.unwrap_or_else(|e| panic!("{kind}: {e}"))).unwrap();
+    assert_eq!(card["signed_hash"], v["signed_hash"], "{kind}");
+    // A hash for anything else is refused.
+    let mut other = v.clone();
+    other["signed_hash"] = json!(format!("0x{}", "11".repeat(32)));
+    assert!(oic_approval_web::admin_request(&other.to_string()).unwrap_err().starts_with("Refused"), "{kind}");
 }
 
 fn sign(key: &SigningKey, id: &CredentialId, hash: &Hash32) -> CredentialSignature {
@@ -1022,7 +1043,7 @@ async fn token_enrollment_needs_admin_quorum_and_reenrolls_the_signers() {
     let enrolled: MaterialEnrollment = serde_json::from_value(enrolled).unwrap();
     assert_eq!(enrolled.enrollment_epoch, Epoch(2));
     assert!(enrolled.assets.contains(&oic_policy_kernel::asset_hash(&meme).unwrap()) && provisioned.assets.is_subset(&enrolled.assets));
-    let keys: Vec<_> = world.admins.iter().map(|(id, k)| (id.clone(), k.verifying_key())).collect();
+    let keys: Vec<_> = world.admins.iter().map(|(id, k)| (id.clone(), k.verifying_key().into())).collect();
     oic_policy_kernel::verify_material_enrollment_admin_signatures(&enrolled, &keys, 2).unwrap();
     // A restart installs the provisioned epoch-1 enrollment again; the newer one stays.
     assert_eq!(api.install_material_enrollment(&provisioned).unwrap().enrollment_epoch, Epoch(2));
@@ -1207,7 +1228,7 @@ fn admin4() -> (CredentialId, SigningKey) {
 /// The successor of `r` that adds admin-4 (widening) with `quorum`.
 fn with_admin4(r: &oic_signer::AdminRoster, quorum: u8) -> oic_signer::AdminRoster {
     let mut next = r.successor().unwrap();
-    next.admin_keys.push((admin4().0, admin4().1.verifying_key()));
+    next.admin_keys.push((admin4().0, admin4().1.verifying_key().into()));
     next.admin_quorum = quorum;
     next
 }
@@ -1350,7 +1371,7 @@ async fn admin_roster_proposals_carry_diffs_quorum_and_delay() {
     skipped.roster_epoch = Epoch(genesis.roster_epoch.0 + 2);
     assert_eq!(propose_roster(&app, &skipped).await.0, StatusCode::CONFLICT);
     let mut rotated = genesis.successor().unwrap();
-    rotated.admin_keys[0].1 = admin4().1.verifying_key();
+    rotated.admin_keys[0].1 = admin4().1.verifying_key().into();
     let (status, error) = propose_roster(&app, &rotated).await;
     assert_eq!((status, &error["code"]), (StatusCode::BAD_REQUEST, &json!("INVALID_REQUEST")), "a key rotates under a new credential id: {error}");
 

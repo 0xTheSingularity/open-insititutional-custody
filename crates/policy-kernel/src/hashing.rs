@@ -1,7 +1,8 @@
 //! Commitments the kernel binds to (RFC 0001 §3.2, §4.2) and administrative
 //! quorum verification for policy bundles.
 
-use ed25519_dalek::{Signature, VerifyingKey};
+use crate::AdminKey;
+use ed25519_dalek::Signature;
 use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
 use serde::Serialize;
@@ -116,7 +117,7 @@ pub fn destination_hash(d: &CounterpartyDestination) -> OicResult<Hash32> {
 /// Verify that at least `quorum` distinct administrative credentials signed
 /// `destination_hash(d)` (RFC 0002 §7: every beneficiary change follows the
 /// administrative quorum process). `quorum == 0` is rejected.
-pub fn verify_destination_admin_signatures(d: &CounterpartyDestination, admin_keys: &[(CredentialId, VerifyingKey)], quorum: u8) -> OicResult<()> {
+pub fn verify_destination_admin_signatures(d: &CounterpartyDestination, admin_keys: &[(CredentialId, AdminKey)], quorum: u8) -> OicResult<()> {
     if quorum == 0 {
         return Err(OicError::invalid_request("administrative quorum must be at least 1"));
     }
@@ -185,18 +186,17 @@ pub fn ed25519_signature(sig: &SignatureBytes) -> OicResult<Signature> {
     Ok(Signature::from_bytes(&bytes))
 }
 
-/// Count distinct enrolled credentials whose Ed25519 signature (verify_strict)
-/// over `message` is valid. Signatures from unknown credentials are ignored;
+/// Count distinct enrolled credentials whose signature over the hash `message`
+/// is valid ([`AdminKey::verifies`]). Signatures from unknown credentials are ignored;
 /// a credential is counted at most once.
-pub fn count_quorum_signatures(message: &[u8], signatures: &[CredentialSignature], keys: &[(CredentialId, VerifyingKey)]) -> usize {
+pub fn count_quorum_signatures(message: &[u8; 32], signatures: &[CredentialSignature], keys: &[(CredentialId, AdminKey)]) -> usize {
     let mut counted: Vec<&CredentialId> = Vec::new();
     for s in signatures {
         if counted.contains(&&s.credential_id) {
             continue;
         }
         let Some((_, key)) = keys.iter().find(|(id, _)| id == &s.credential_id) else { continue };
-        let Ok(sig) = ed25519_signature(&s.signature) else { continue };
-        if key.verify_strict(message, &sig).is_ok() {
+        if key.verifies(&Hash32(*message), &s.signature) {
             counted.push(&s.credential_id);
         }
     }
@@ -206,7 +206,7 @@ pub fn count_quorum_signatures(message: &[u8], signatures: &[CredentialSignature
 /// Verify that at least `quorum` distinct administrative credentials signed
 /// `policy_hash(bundle)` (§4.2: a single administrator cannot activate a
 /// policy). `quorum == 0` is rejected as a misconfiguration.
-pub fn verify_policy_admin_signatures(bundle: &PolicyBundle, admin_keys: &[(CredentialId, VerifyingKey)], quorum: u8) -> OicResult<()> {
+pub fn verify_policy_admin_signatures(bundle: &PolicyBundle, admin_keys: &[(CredentialId, AdminKey)], quorum: u8) -> OicResult<()> {
     if quorum == 0 {
         return Err(OicError::invalid_request("administrative quorum must be at least 1"));
     }
@@ -288,7 +288,7 @@ pub fn material_enrollment<'a>(
 
 /// Verify that at least `quorum` distinct administrative credentials signed
 /// `material_enrollment_hash(e)`. `quorum == 0` is rejected.
-pub fn verify_material_enrollment_admin_signatures(e: &MaterialEnrollment, admin_keys: &[(CredentialId, VerifyingKey)], quorum: u8) -> OicResult<()> {
+pub fn verify_material_enrollment_admin_signatures(e: &MaterialEnrollment, admin_keys: &[(CredentialId, AdminKey)], quorum: u8) -> OicResult<()> {
     if quorum == 0 {
         return Err(OicError::invalid_request("administrative quorum must be at least 1"));
     }

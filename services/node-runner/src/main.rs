@@ -697,13 +697,13 @@ pub(crate) fn open_authority(
     )?))
 }
 
-fn admin_keys(admins: &AdminTrust) -> OicResult<Vec<(CredentialId, ed25519_dalek::VerifyingKey)>> {
+fn admin_keys(admins: &AdminTrust) -> OicResult<Vec<(CredentialId, oic_policy_kernel::AdminKey)>> {
     admins
         .credentials
         .iter()
         .map(|(id, key)| {
             let bytes: [u8; 32] = key.bytes.as_slice().try_into().map_err(|_| OicError::invalid_request("admin key length"))?;
-            Ok((id.clone(), ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| OicError::invalid_request("admin key point"))?))
+            Ok((id.clone(), ed25519_dalek::VerifyingKey::from_bytes(&bytes).map_err(|_| OicError::invalid_request("admin key point"))?.into()))
         })
         .collect()
 }

@@ -78,7 +78,7 @@ impl World {
             institution_id: inst(),
             environment_id: env_id(),
             authority_key_id: authority_key_id(),
-            admin_keys: admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect(),
+            admin_keys: admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect(),
             admin_quorum: 2,
             freeze_responders: vec![(CredentialId::unchecked("responder-1"), SigningKey::from_bytes(&[77; 32]).verifying_key())],
             release_receipt_ttl_seconds: 60,
@@ -89,8 +89,8 @@ impl World {
         World { authority, authority_sk, admins, approvers, clock }
     }
 
-    pub fn admin_keys(&self) -> Vec<(CredentialId, VerifyingKey)> {
-        self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key())).collect()
+    pub fn admin_keys(&self) -> Vec<(CredentialId, oic_policy_kernel::AdminKey)> {
+        self.admins.iter().map(|(c, k)| (c.clone(), k.verifying_key().into())).collect()
     }
 
     pub fn approver_credentials(&self) -> Vec<ApproverCredential> {

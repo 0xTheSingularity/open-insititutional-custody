@@ -145,7 +145,7 @@ pub fn registry_enrollment(r: &oic_replicated_authority::Registry) -> MaterialEn
 /// The first administrative roster over `admin_keys`, quorum 2, signed by
 /// the same admins as [`admin_signatures`].
 #[allow(dead_code)]
-pub fn registry_admin_roster(r: &oic_replicated_authority::Registry, admin_keys: Vec<(CredentialId, ed25519_dalek::VerifyingKey)>) -> oic_signer::AdminRoster {
+pub fn registry_admin_roster(r: &oic_replicated_authority::Registry, admin_keys: Vec<(CredentialId, oic_policy_kernel::AdminKey)>) -> oic_signer::AdminRoster {
     let mut roster = oic_signer::admin_roster(r.vaults[0].institution_id.clone(), r.vaults[0].environment_id.clone(), admin_keys, 2);
     roster.administrative_signatures = admin_signatures(oic_signer::admin_roster_hash(&roster).unwrap());
     roster
@@ -403,7 +403,7 @@ impl Fixture {
                     .map(|seed| {
                         (
                             CredentialId::unchecked(format!("admin-{seed}")),
-                            SigningKey::from_bytes(&[seed; 32]).verifying_key(),
+                            SigningKey::from_bytes(&[seed; 32]).verifying_key().into(),
                         )
                     })
                     .collect(),

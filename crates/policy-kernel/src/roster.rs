@@ -14,12 +14,98 @@
 //! holder's diff; a widening roster waits for the holder's
 //! privilege-expansion delay.
 
-use crate::count_quorum_signatures;
+use crate::{count_quorum_signatures, ApproverKey};
 use ed25519_dalek::VerifyingKey;
 use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// How an administrator signs: a raw Ed25519 key, or the administrator's own
+/// passkey or security key ([`ApproverKey::WebAuthn`]), whose challenge is
+/// the signed hash. An Ed25519 key encodes exactly as it did before passkeys
+/// were accepted, so existing rosters keep their hash.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum AdminKey {
+    /// Pure Ed25519 over the signed hash.
+    Ed25519(VerifyingKey),
+    /// A WebAuthn key; [`AdminKey::validate`] refuses any other variant, so
+    /// an Ed25519 key has one encoding.
+    Passkey(ApproverKey),
+}
+
+/// Reads bytes (or JSON's array of them) as an Ed25519 key and a map as a
+/// passkey. Not `serde(untagged)`: its buffering reads the byte strings of a
+/// canonical CBOR passkey as if they were JSON's hex text, and fails.
+impl<'de> Deserialize<'de> for AdminKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{value, Error, MapAccess, SeqAccess, Visitor};
+        struct Key;
+        impl<'de> Visitor<'de> for Key {
+            type Value = AdminKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an Ed25519 public key or a passkey")
+            }
+            fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<AdminKey, E> {
+                VerifyingKey::deserialize(value::BytesDeserializer::new(v)).map(AdminKey::Ed25519)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, v: A) -> Result<AdminKey, A::Error> {
+                VerifyingKey::deserialize(value::SeqAccessDeserializer::new(v)).map(AdminKey::Ed25519)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, v: A) -> Result<AdminKey, A::Error> {
+                ApproverKey::deserialize(value::MapAccessDeserializer::new(v)).map(AdminKey::Passkey)
+            }
+        }
+        d.deserialize_any(Key)
+    }
+}
+
+impl From<VerifyingKey> for AdminKey {
+    fn from(key: VerifyingKey) -> Self {
+        Self::Ed25519(key)
+    }
+}
+
+impl AdminKey {
+    /// Check the key before it joins a roster (`InvalidRequest`).
+    pub fn validate(&self) -> OicResult<()> {
+        match self {
+            AdminKey::Ed25519(key) if key.is_weak() => Err(OicError::invalid_request("weak administrator key")),
+            AdminKey::Ed25519(_) => Ok(()),
+            AdminKey::Passkey(ApproverKey::Ed25519(_)) => Err(OicError::invalid_request("an Ed25519 administrator key is not a passkey")),
+            AdminKey::Passkey(key) => key.validate(),
+        }
+    }
+
+    /// Whether `signature` is this administrator's over the hash `h`.
+    pub fn verifies(&self, h: &Hash32, signature: &SignatureBytes) -> bool {
+        match self {
+            AdminKey::Ed25519(key) => ApproverKey::Ed25519(*key).verify(h, signature).is_ok(),
+            AdminKey::Passkey(ApproverKey::Ed25519(_)) => false,
+            AdminKey::Passkey(key) => key.verify(h, signature).is_ok(),
+        }
+    }
+
+    /// Whether this is the same public key as `other`, whatever RP or
+    /// origins either names.
+    pub fn same_key(&self, other: &ApproverKey) -> bool {
+        match (self, other) {
+            (AdminKey::Ed25519(a), ApproverKey::Ed25519(b)) => a == b,
+            (AdminKey::Passkey(ApproverKey::WebAuthn { public_key_sec1: a, .. }), ApproverKey::WebAuthn { public_key_sec1: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    /// The public key in hex, for a diff or a listing.
+    pub fn public_key_hex(&self) -> String {
+        let bytes = match self {
+            AdminKey::Ed25519(k) | AdminKey::Passkey(ApproverKey::Ed25519(k)) => k.as_bytes().as_slice(),
+            AdminKey::Passkey(ApproverKey::WebAuthn { public_key_sec1, .. }) => public_key_sec1.as_slice(),
+        };
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
 
 /// The administrative keys and quorum in force, signed by administrators.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +119,8 @@ pub struct AdminRoster {
     /// [`admin_roster_hash`] of the roster at `roster_epoch - 1`; `None`
     /// exactly at epoch 1.
     pub previous_roster_hash: Option<Hash32>,
-    /// Administrative credentials and their Ed25519 keys; ids are unique.
-    pub admin_keys: Vec<(CredentialId, VerifyingKey)>,
+    /// Administrative credentials and their keys; ids are unique.
+    pub admin_keys: Vec<(CredentialId, AdminKey)>,
     /// Distinct administrative signatures an administrative act needs; at
     /// least 1 and at most `admin_keys.len()`.
     pub admin_quorum: u8,
@@ -55,7 +141,7 @@ pub struct AdminRosterUnsigned<'a> {
     /// See [`AdminRoster`].
     pub previous_roster_hash: Option<Hash32>,
     /// See [`AdminRoster`].
-    pub admin_keys: &'a [(CredentialId, VerifyingKey)],
+    pub admin_keys: &'a [(CredentialId, AdminKey)],
     /// See [`AdminRoster`].
     pub admin_quorum: u8,
 }
@@ -93,7 +179,7 @@ pub fn admin_roster_hash(r: &AdminRoster) -> OicResult<Hash32> {
 }
 
 /// The unsigned first roster (`roster_epoch` 1, no predecessor).
-pub fn admin_roster(institution_id: InstitutionId, environment_id: EnvironmentId, admin_keys: Vec<(CredentialId, VerifyingKey)>, admin_quorum: u8) -> AdminRoster {
+pub fn admin_roster(institution_id: InstitutionId, environment_id: EnvironmentId, admin_keys: Vec<(CredentialId, AdminKey)>, admin_quorum: u8) -> AdminRoster {
     AdminRoster {
         institution_id,
         environment_id,
@@ -137,7 +223,7 @@ pub fn check_admin_roster_shape(r: &AdminRoster, institution_id: &InstitutionId,
     if r.admin_quorum == 0 || r.admin_keys.len() < usize::from(r.admin_quorum) {
         return Err(OicError::invalid_request("administrative quorum must be at least 1 and satisfiable"));
     }
-    Ok(())
+    r.admin_keys.iter().try_for_each(|(_, key)| key.validate())
 }
 
 /// Check `r` on its own: [`check_admin_roster_shape`], then at least

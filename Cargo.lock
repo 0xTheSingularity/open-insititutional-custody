@@ -4537,6 +4537,8 @@ name = "oic-approval-web"
 version = "0.1.0"
 dependencies = [
  "oic-approval-client",
+ "oic-approval-verifier",
+ "oic-authorization-state",
  "oic-domain-types",
  "oic-policy-kernel",
  "oic-webauthn",
@@ -5121,6 +5123,7 @@ dependencies = [
  "oic-adapter-evm",
  "oic-adapter-solana",
  "oic-approval-verifier",
+ "oic-approval-web",
  "oic-at-rest",
  "oic-authorization-state",
  "oic-canonical-encoding",

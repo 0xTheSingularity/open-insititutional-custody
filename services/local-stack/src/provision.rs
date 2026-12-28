@@ -175,13 +175,13 @@ fn trust_config_or_earlier_shape<'de, D: serde::Deserializer<'de>>(d: D) -> Resu
     }
 }
 
-pub(crate) fn admins(p: &Provisioned) -> OicResult<Vec<(CredentialId, VerifyingKey)>> {
+pub(crate) fn admins(p: &Provisioned) -> OicResult<Vec<(CredentialId, oic_policy_kernel::AdminKey)>> {
     p.admins
         .iter()
         .map(|(id, k)| {
             Ok((
                 id.clone(),
-                VerifyingKey::from_bytes(k.as_slice().try_into().map_err(io)?).map_err(io)?,
+                VerifyingKey::from_bytes(k.as_slice().try_into().map_err(io)?).map_err(io)?.into(),
             ))
         })
         .collect()

@@ -214,7 +214,7 @@ impl<S: AuthorityStore> Authority<S> {
     // The authority RPC server refuses to serve under a roster holding the
     // receipt key, so no such roster goes in force.
     fn check_roster_receipt_key(&self, roster: &oic_policy_kernel::AdminRoster) -> OicResult<()> {
-        if roster.admin_keys.iter().any(|(_, k)| *k == self.verifying_key()) {
+        if roster.admin_keys.iter().any(|(_, k)| *k == self.verifying_key().into()) {
             return Err(OicError::invalid_request("administrative and authority signing keys must be separate"));
         }
         Ok(())

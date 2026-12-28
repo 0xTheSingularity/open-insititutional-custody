@@ -91,7 +91,7 @@ impl DevelopmentAdminKeys {
     pub(crate) fn roster_sign(&self, roster: &oic_signer::AdminRoster, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
         self.admins
             .iter()
-            .filter(|(id, k)| roster.admin_keys.contains(&(id.clone(), SigningKey::from_bytes(k).verifying_key())))
+            .filter(|(id, k)| roster.admin_keys.contains(&(id.clone(), SigningKey::from_bytes(k).verifying_key().into())))
             .map(|(id, _)| self.admin_sign(id, hash))
             .collect()
     }

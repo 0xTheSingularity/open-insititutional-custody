@@ -39,7 +39,9 @@
 pub mod client;
 pub mod display;
 pub mod grants;
+mod signer_trust;
 
 pub use client::*;
 pub use display::*;
 pub use grants::*;
+pub use signer_trust::*;

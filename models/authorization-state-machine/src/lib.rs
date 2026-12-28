@@ -287,7 +287,7 @@ fn config() -> AuthorityConfig {
             institution_id: inst(),
             environment_id: env(),
             authority_key_id: KeyId::unchecked("authority"),
-            admin_keys: (1..=2).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(),
+            admin_keys: (1..=2).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(),
             admin_quorum: 2,
             freeze_responders: vec![(responder().0, responder().1.verifying_key())],
             release_receipt_ttl_seconds: 60,

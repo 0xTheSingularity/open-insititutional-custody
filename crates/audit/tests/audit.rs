@@ -386,7 +386,7 @@ fn authority_config() -> AuthorityConfig {
         institution_id: InstitutionId::unchecked("inst-1"),
         environment_id: EnvironmentId::unchecked("testnet"),
         authority_key_id: KeyId::unchecked("authority-key-1"),
-        admin_keys: (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key())).collect(),
+        admin_keys: (1..=3).map(admin).map(|(c, k)| (c, k.verifying_key().into())).collect(),
         admin_quorum: 2,
         freeze_responders: vec![(responder().0, responder().1.verifying_key())],
         release_receipt_ttl_seconds: 60,

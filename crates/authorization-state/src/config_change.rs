@@ -276,7 +276,7 @@ pub fn material_enrollment_diff(before: &MaterialEnrollment, after: &MaterialEnr
 /// narrows. A lower `admin_quorum` widens, a higher one narrows. Epochs, the
 /// predecessor hash and signatures are not compared.
 pub fn admin_roster_diff(before: &oic_policy_kernel::AdminRoster, after: &oic_policy_kernel::AdminRoster) -> ConfigDiff {
-    let hex = |k: &ed25519_dalek::VerifyingKey| k.to_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = oic_policy_kernel::AdminKey::public_key_hex;
     let mut out = Vec::new();
     for (id, a) in &after.admin_keys {
         let path = format!("admin_keys[{id}]");

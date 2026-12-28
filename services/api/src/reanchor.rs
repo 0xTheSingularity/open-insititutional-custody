@@ -11,7 +11,6 @@
 //! the returned proposal. Nothing calls this automatically.
 
 use crate::*;
-use oic_canonical_encoding::domain_hash;
 use oic_domain_types::*;
 use oic_authorization_state::{AuthorityStore, ChangeDirection, ConfigDiff, DiffEntry, ReservationState};
 use serde::{Deserialize, Serialize};
@@ -30,51 +29,6 @@ pub trait ScanMover: Send + Sync {
     /// Run `commit` with scanning stopped and, when it succeeds, restart the
     /// scan after `at`.
     fn restart_at(&self, at: &StateReference, commit: &mut dyn FnMut() -> OicResult<()>) -> OicResult<()>;
-}
-
-/// One wallet's holdings of one asset when a re-anchor was proposed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReanchorBalance {
-    /// Custody wallet.
-    pub chain_wallet_id: ChainWalletId,
-    /// Its address.
-    pub address: Bytes,
-    /// Watched asset.
-    pub asset_id: AssetId,
-    /// Balance on chain at the new anchor.
-    pub chain_balance: Amount,
-    /// Balance the journal holds; all that stays spendable.
-    pub journal_balance: Amount,
-}
-
-/// Exactly what administrators sign to move a scan.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScanReanchor {
-    /// Institution of this install.
-    pub institution_id: InstitutionId,
-    /// Environment of this install.
-    pub environment_id: EnvironmentId,
-    /// Profile whose scan moves.
-    pub chain_profile_id: ChainProfileId,
-    /// Genesis hash the endpoint reported.
-    pub genesis_hash: Bytes,
-    /// Scan anchor being replaced, when the profile had one.
-    pub old_anchor: Option<(u64, Bytes)>,
-    /// Last block scanned; nothing after it up to the new anchor will be.
-    pub last_scanned: (u64, Bytes),
-    /// Block the scan restarts after.
-    pub new_anchor: (u64, Bytes),
-    /// Every watched wallet and asset.
-    pub balances: Vec<ReanchorBalance>,
-    /// Why, as the proposer stated it.
-    pub reason: String,
-}
-
-impl ScanReanchor {
-    /// The hash administrators sign.
-    pub fn hash(&self) -> OicResult<Hash32> {
-        domain_hash(domains::CONFIG_PROPOSAL, &("scan-reanchor", self))
-    }
 }
 
 /// Body of `POST /v1/reconciliation/reanchor`.

@@ -10,6 +10,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 oic-approval-client = { path = "../independent-approval-client", default-features = false }
+oic-approval-verifier = { workspace = true }
+oic-authorization-state = { workspace = true }
 oic-domain-types = { workspace = true }
 oic-policy-kernel = { workspace = true }
 oic-webauthn = { workspace = true }
