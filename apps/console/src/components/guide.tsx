@@ -17,6 +17,7 @@ const sections = [
   { id: "roles", label: "Who does what" },
   { id: "sign-in", label: "Sign in the first time" },
   { id: "invite", label: "Invite someone" },
+  { id: "admin-keys", label: "Take over Admin signing" },
   { id: "fund", label: "Add funds" },
   { id: "propose", label: "Propose a transfer" },
   { id: "approve", label: "Approve a transfer" },
@@ -210,6 +211,25 @@ export function GuideView({ approverOrigin }: { approverOrigin?: string }) {
             Nobody can change their own roles or approve their own transfer. In a team of three where
             two approve, give everyone both Proposer and Approver, and make a second person Admin so
             they can add your roles.
+          </p>
+        </Section>
+
+        <Section id="admin-keys">
+          <p>
+            At first the wallet server signs changes to addresses, limits and people by itself, once
+            two Admins confirm them. Give each Admin their own key and it no longer can. Do this
+            before the wallet holds real money.
+          </p>
+          <Steps who="three or more Admins">
+            <li>Add everyone&apos;s approval keys first. It takes fewer signatures before the change.</li>
+            <li>Each Admin opens <To href="/team" />, goes to <b>Admin keys</b> and adds one key: Touch ID, a YubiKey or a Ledger.</li>
+            <li>One Admin chooses <b>Hand signing to these keys</b>, and another confirms it.</li>
+            <li>Two Admins choose <b>Review and sign</b> and sign what is waiting: who the Admins are, the rules and every allowed address.</li>
+          </Steps>
+          <p>
+            It is done when Admin keys says <b>The wallet server cannot sign them</b>. From then on,
+            two Admins sign each change on the approver page. If someone loses their key, they choose <b>Replace
+            my key</b> and the other two sign that.
           </p>
         </Section>
 

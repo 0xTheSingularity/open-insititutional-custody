@@ -183,6 +183,17 @@ for a in local-admin-1 local-admin-2; do
 done
 ```
 
+People can take these keys over (`services/local-stack/src/admin_people.rs`).
+`POST /local/v1/admin-people` names one passkey per person, at least one more
+than the quorum. After they sign, the install deletes its administrator keys
+and the helpers above answer 409:
+
+| Route | Does |
+| --- | --- |
+| `GET /local/v1/admin-people` | Who the administrators are, whether this host still signs, and what waits |
+| `GET /local/v1/admin-changes`, `GET /local/v1/admin-changes/{id}` | What waits for signatures, freeze lifts and book corrections included |
+| `POST /local/v1/admin-changes/{id}/signatures` | Takes one person's signature; the last one needed puts the change in force |
+
 Installs bootstrapped before these keys or `administrator.json` existed have
 neither: they keep working, and the helpers answer 409. Bootstrap a new
 install to get them.

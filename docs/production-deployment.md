@@ -1,8 +1,9 @@
 # Production deployment
 
 **Verdict today: no-go.** The software runs as one process on one machine
-with all three signer shares and the administrator keys in one directory, and
-its mainnet gate is locked. It is not audited.
+with all three signer shares in one directory, and its mainnet gate is
+locked. Until three people take over the administrator keys, those are in
+that directory too. It is not audited.
 
 ## Target topology
 
@@ -167,15 +168,17 @@ Done:
 - [x] Late-listed deposits counted once; wrong old blocks refused visibly
 - [x] Administrator-signed re-anchor when the history is gone
 - [x] Readiness page reports evidence and fails closed
+- [x] Administrator and approver keys held by people: passkeys, YubiKeys or
+      Ledgers, taken over from the install on Team & access
+- [x] Slack and email alerts for transfers, and for the wallet or its chain
+      stopping (Cloudflare host)
+- [x] Console screens for payment addresses and the records signers need
 
 Code still missing:
 
 - [ ] Signer network that moves funds on a live chain
-- [ ] Administrator and approver keys held by people, not generated into the
-      install
 - [ ] Rollback witness outside the signing host for the one-host stack
-- [ ] Metrics and alerting
-- [ ] Console screens for destination and enrolment proposals
+- [ ] Metrics
 - [ ] Mainnet use of Ethereum, Base, BNB and Solana (the wallet runs testnets
       only)
 
