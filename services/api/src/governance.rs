@@ -767,7 +767,7 @@ impl<S: AuthorityStore> Api<S> {
 
     /// Every destination version signers accept: those whose hash the
     /// material enrollment in force lists, as the API holds them.
-    pub(crate) fn enrolled_destinations(&self) -> OicResult<Vec<CounterpartyDestination>> {
+    pub fn enrolled_destinations(&self) -> OicResult<Vec<CounterpartyDestination>> {
         let Some(enrollment) = self.store.material_enrollment()? else { return Ok(Vec::new()) };
         let mut ids: std::collections::BTreeSet<DestinationId> = self.catalog.destinations.keys().map(|(id, _)| id.clone()).collect();
         ids.extend(self.store.records::<CounterpartyDestination>("destination")?.into_iter().map(|d| d.destination_id));
@@ -1145,6 +1145,14 @@ impl<S: AuthorityStore> Api<S> {
         let proposal: ConfigurationProposal = self.store.record("proposal", id)?.ok_or_else(|| missing("configuration proposal"))?;
         self.authorize_proposal(principal, &proposal, Scope::Read)?;
         Ok(proposal)
+    }
+
+    /// Every configuration proposal in any state, oldest first, without an
+    /// access check: for a deployment that lists what waits for signatures.
+    pub fn configuration_proposal_records(&self) -> OicResult<Vec<ConfigurationProposal>> {
+        let mut out: Vec<ConfigurationProposal> = self.store.records("proposal")?;
+        out.sort_by(|a, b| (a.proposed_at, &a.proposal_id).cmp(&(b.proposed_at, &b.proposal_id)));
+        Ok(out)
     }
 
     /// Add one administrator's signature over `signed_hash`

@@ -104,10 +104,11 @@ pub fn router(o: ApproverOrigin) -> Result<Router, Box<dyn std::error::Error + S
         let (file, mime) = (*file, *mime);
         r = r.route(route, get(move |State(s): State<Arc<Shared>>| async move { serve(s.o.web.join(file), mime).await }));
     }
-    Ok(r.route("/install/trust.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("handoff/trust.json"), "application/json").await }))
+    Ok(r.route("/install/trust.json", get(trust))
         .route("/install/key.json", get(|State(s): State<Arc<Shared>>| async move { serve(s.o.install.join("independent/approver.json"), "application/json").await }))
         .route("/api/approval-credentials", get(|State(s): State<Arc<Shared>>| async move { forward(&s, s.http.get(format!("{}/v1/approval-credentials", s.o.stack))).await }))
-        .route("/api/admin/roster", get(|State(s): State<Arc<Shared>>| async move { administer(&s, s.http.get(format!("{}/v1/admin-roster", s.o.stack))).await }))
+        .route("/api/admin/roster", get(|State(s): State<Arc<Shared>>| async move { administer(&s, s.http.get(format!("{}/local/v1/admin-people", s.o.stack))).await }))
+        .route("/api/admin/changes", get(|State(s): State<Arc<Shared>>| async move { administer(&s, s.http.get(format!("{}/local/v1/admin-changes", s.o.stack))).await }))
         .route("/api/admin/changes/{id}", get(change))
         .route("/api/admin/changes/{id}/signatures", post(sign_change))
         .route("/api/intents/{id}/preview", get(preview))
@@ -193,11 +194,39 @@ async fn preview(State(s): State<Arc<Shared>>, Path(id): Path<String>) -> Respon
     forward(&s, s.http.get(format!("{}/v1/intents/{id}/preview", s.o.stack))).await
 }
 
+/// The installation's trust roots, with the administrators in force: once
+/// people take over, the ones bootstrap wrote no longer sign anything.
+async fn trust(State(s): State<Arc<Shared>>) -> Response {
+    let path = s.o.install.join("handoff/trust.json");
+    let Some(bearer) = &s.administrator else {
+        return serve(path, "application/json").await;
+    };
+    let roots = async {
+        let mut roots: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&path).await?)?;
+        let reply = s.http.get(format!("{}/v1/admin-roster", s.o.stack)).bearer_auth(bearer).send().await?.error_for_status()?;
+        let status: oic_service_api::AdminRosterStatus = serde_json::from_slice(&reply.bytes().await?)?;
+        let keys = status.current.admin_keys.iter().map(|(id, key)| {
+            let mut entry = serde_json::json!({"credential_id": id, "public_key_hex": key.public_key_hex()});
+            if let oic_policy_kernel::AdminKey::Passkey(key) = key {
+                entry["passkey"] = serde_json::json!(key);
+            }
+            entry
+        });
+        roots["admin_keys"] = keys.collect();
+        roots["admin_quorum"] = status.current.admin_quorum.into();
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(roots)
+    };
+    match roots.await {
+        Ok(roots) => axum::Json(roots).into_response(),
+        Err(_) => plain(StatusCode::BAD_GATEWAY, "Custody API unreachable; is oic-local-stack running?"),
+    }
+}
+
 async fn change(State(s): State<Arc<Shared>>, Path(id): Path<String>) -> Response {
     if let Some(r) = bad_id(&id) {
         return r;
     }
-    administer(&s, s.http.get(format!("{}/v1/configuration-proposals/{id}", s.o.stack))).await
+    administer(&s, s.http.get(format!("{}/local/v1/admin-changes/{id}", s.o.stack))).await
 }
 
 /// Refuse a post that did not come from this page or is oversized.
@@ -215,7 +244,7 @@ async fn sign_change(State(s): State<Arc<Shared>>, Path(id): Path<String>, h: He
     if let Some(r) = refuse_post(&s, &id, &h, &body) {
         return r;
     }
-    let req = s.http.post(format!("{}/v1/configuration-proposals/{id}/approvals", s.o.stack)).header("content-type", "application/json").body(body);
+    let req = s.http.post(format!("{}/local/v1/admin-changes/{id}/signatures", s.o.stack)).header("content-type", "application/json").body(body);
     administer(&s, req).await
 }
 

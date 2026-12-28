@@ -29,6 +29,7 @@
 pub mod approver;
 mod chain;
 mod commonware;
+mod admin_people;
 mod dev_admin;
 mod http;
 mod provision;
@@ -135,6 +136,8 @@ pub struct Stack {
     /// DEVELOPMENT-ONLY admin and freeze-responder keys; `None` for installs
     /// bootstrapped before they were kept.
     dev_admin: Option<dev_admin::DevelopmentAdminKeys>,
+    /// People taking over from those keys (`admin_people.rs`).
+    admin_people: admin_people::AdminPeople,
     /// Super wallet users on the Solana FROST key (see `users.rs`).
     users: Arc<users::LocalUsers>,
     /// Every signer of the install, in participant order. Quorum-signed
@@ -875,6 +878,7 @@ impl Stack {
                 .verifying_key()
                 .to_bytes(),
             dev_admin,
+            admin_people: admin_people::AdminPeople::open(state)?,
             users,
             signers,
             signer_trust_file,

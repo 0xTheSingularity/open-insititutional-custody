@@ -61,6 +61,10 @@ pub(crate) fn router(stack: Arc<Stack>) -> Router {
         .route("/local/v1/status", get(status))
         .route("/local/v1/controls", post(control))
         .route("/local/v1/vaults", post(create_vault))
+        .route("/local/v1/admin-people", get(admin_people).post(set_admin_people))
+        .route("/local/v1/admin-changes", get(admin_changes))
+        .route("/local/v1/admin-changes/{id}", get(admin_change))
+        .route("/local/v1/admin-changes/{id}/signatures", post(sign_admin_change))
         .route("/local/v1/configuration-proposals/{id}/approve", post(approve_proposal))
         .route("/local/v1/reanchors/{id}/approve", post(approve_reanchor))
         .route("/local/v1/cases/{id}/correct", post(correct_case))
@@ -88,6 +92,10 @@ async fn tick(State(s): State<Arc<Stack>>, request: Request, next: Next) -> Resp
     let stack = s.clone();
     if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_signer_trust()).await.unwrap_or_else(|e| Err(io(e))) {
         eprintln!("oic-local-stack: handing signer trust changes to the signers: {e}");
+    }
+    let stack = s.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || stack.sync_admin_people()).await.unwrap_or_else(|e| Err(io(e))) {
+        eprintln!("oic-local-stack: moving the administrators to people: {e}");
     }
     response
 }
@@ -233,6 +241,66 @@ struct LiftOf {
     at_commit_sequence: u64,
 }
 
+/// Run `f` with the authenticated principal on a blocking thread.
+async fn as_principal<T: serde::Serialize + Send + 'static>(
+    s: Arc<Stack>,
+    h: &HeaderMap,
+    f: impl FnOnce(&Stack, &ApiCredential) -> OicResult<T> + Send + 'static,
+) -> Result<Json<T>, HttpError> {
+    let p = s.api.authenticate(bearer(h)?).map_err(|e| HttpError(StatusCode::UNAUTHORIZED, e))?;
+    Ok(Json(tokio::task::spawn_blocking(move || f(&s, &p)).await.map_err(io)??))
+}
+
+/// `GET /local/v1/admin-people` (read on every vault): whether people sign
+/// administrative changes, and who the administrators are.
+async fn admin_people(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Value>, HttpError> {
+    as_principal(s, &h, |s, p| {
+        let roster = s.api.admin_roster(p)?.current;
+        Ok(json!({"server_signs": s.server_signs()?, "admin_quorum": roster.admin_quorum, "admin_keys": roster.admin_keys}))
+    })
+    .await
+}
+
+/// `POST /local/v1/admin-people` (administer on every vault): see `admin_people.rs`.
+async fn set_admin_people(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    b: Result<Json<crate::admin_people::People>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Vec<Value>>, HttpError> {
+    let people = body(b)?;
+    as_principal(s, &h, move |s, p| {
+        s.set_admin_people(p, people)?;
+        // The signers learn a new roster before anyone is asked to sign
+        // under it, and the next step follows at once.
+        s.sync_signer_trust()?;
+        s.sync_admin_people()?;
+        s.admin_changes(p)
+    })
+    .await
+}
+
+/// `GET /local/v1/admin-changes` (read on every vault).
+async fn admin_changes(State(s): State<Arc<Stack>>, h: HeaderMap) -> Result<Json<Vec<Value>>, HttpError> {
+    as_principal(s, &h, |s, p| s.admin_changes(p)).await
+}
+
+/// `GET /local/v1/admin-changes/{id}` (read on every vault).
+async fn admin_change(State(s): State<Arc<Stack>>, h: HeaderMap, Path(id): Path<String>) -> Result<Json<Value>, HttpError> {
+    as_principal(s, &h, move |s, p| s.admin_change(p, &id)).await
+}
+
+/// `POST /local/v1/admin-changes/{id}/signatures` (administer on every
+/// vault): one administrator's `CredentialSignature`.
+async fn sign_admin_change(
+    State(s): State<Arc<Stack>>,
+    h: HeaderMap,
+    Path(id): Path<String>,
+    b: Result<Json<CredentialSignature>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, HttpError> {
+    let signature = body(b)?;
+    as_principal(s, &h, move |s, p| s.sign_admin_change(p, &id, signature)).await
+}
+
 /// `POST /local/v1/vaults` (administer on every vault): provision the
 /// caller's credential for the new vault id, then create it with
 /// `POST /v1/vaults` semantics.
@@ -265,6 +333,9 @@ async fn approve_proposal(
         let proposal = s.api.configuration_proposal(p, &id)?;
         if matches!(proposal.change, oic_service_api::ConfigurationChange::Reanchor { .. }) {
             return Err(OicError::invalid_request("approve a re-anchor through /local/v1/reanchors/{id}/approve, typing its reason and amounts"));
+        }
+        if !s.server_signs()? {
+            return Err(OicError::new(ErrorCode::Conflict, "people hold the administrator keys: sign this change on the approver page"));
         }
         let signature = keys.admin_sign(&who.credential_id, &proposal.signed_hash)?;
         s.api.approve_configuration(p, &id, signature)
@@ -332,6 +403,10 @@ async fn approve_reanchor(
         if typed.reason != reanchor.reason || expected != given {
             return Err(OicError::invalid_request("the typed reason or amounts do not match the proposal; nothing was signed"));
         }
+        // The people read the same reason and amounts where they sign.
+        if !s.server_signs()? {
+            return Ok(proposal);
+        }
         let roster = s.api.coordinator.authority().admin_roster()?;
         for signature in keys.roster_sign(&roster, &proposal.signed_hash)? {
             if proposal.state != oic_service_api::ProposalState::PendingApprovals {
@@ -348,7 +423,8 @@ async fn approve_reanchor(
     .await
 }
 
-/// `POST /local/v1/cases/{id}/correct`: sign the journal correction for an
+/// `POST /local/v1/cases/{id}/correct`: returns the journal entry id, or the
+/// request to sign once people hold the administrator keys. Sign the journal correction for an
 /// open difference case with the development administrators, only when the
 /// operator typed its exact amount (administer on the vault). The
 /// reconciler checks the quorum, case and checkpoint as for any correction.
@@ -357,7 +433,7 @@ async fn correct_case(
     h: HeaderMap,
     Path(id): Path<String>,
     b: Result<Json<Correct>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<JournalEntryId>, HttpError> {
+) -> Result<Json<Value>, HttpError> {
     let typed = body(b)?;
     governed(s, &h, move |s, p, keys| {
         s.api.authorize(p, &vault_id(), oic_service_api::Scope::Administer)?;
@@ -390,9 +466,13 @@ async fn correct_case(
             amount: difference,
             reason: typed.reason,
         };
+        if !s.server_signs()? {
+            return serde_json::to_value(s.request_signatures(crate::admin_people::Act::Correction { correction })?).map_err(io);
+        }
         let roster = s.api.coordinator.authority().admin_roster()?;
         let signatures = keys.roster_sign(&roster, &correction.hash()?)?;
-        s.api.reconciler.resolve_difference(&correction, &signatures, s.api.coordinator.authority(), s.api.clock.now())
+        let entry = s.api.reconciler.resolve_difference(&correction, &signatures, s.api.coordinator.authority(), s.api.clock.now())?;
+        serde_json::to_value(entry).map_err(io)
     })
     .await
 }
@@ -409,8 +489,9 @@ fn freeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminK
 
 /// Sign and apply the lift of exactly the freeze committed at `approved`.
 /// A freeze renewed since the approval has another commit point and is
-/// refused, so approvals for an older freeze never lift a newer one.
-fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope, approved: u64) -> OicResult<u64> {
+/// refused, so approvals for an older freeze never lift a newer one. Returns
+/// the commit sequence, or the request to sign once people hold the keys.
+fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdminKeys, scope: FreezeScope, approved: u64) -> OicResult<Value> {
     let authority = s.api.coordinator.authority();
     let record = authority.freeze_record(&scope)?.ok_or_else(|| OicError::new(ErrorCode::NotFound, "scope is not frozen"))?;
     if record.at_commit_sequence != approved {
@@ -419,9 +500,14 @@ fn unfreeze_with(s: &Stack, p: &ApiCredential, keys: &dev_admin::DevelopmentAdmi
             format!("the freeze in force was committed at {}, not at the approved {approved}", record.at_commit_sequence),
         ));
     }
-    let hash = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence).hash()?;
+    let proposal = oic_authorization_state::UnfreezeProposal::new(inst(), s.provisioned.environment_id.clone(), scope.clone(), record.at_commit_sequence);
+    if !s.server_signs()? {
+        let vaults = if let FreezeScope::Vault { vault_id } = &scope { s.api.authorize(p, vault_id, Scope::Administer) } else { s.api.authorize_institution(p, Scope::Administer) };
+        vaults?;
+        return serde_json::to_value(s.request_signatures(crate::admin_people::Act::Unfreeze { proposal })?).map_err(io);
+    }
     let roster = s.api.coordinator.authority().admin_roster()?;
-    s.api.unfreeze(p, scope, keys.roster_sign(&roster, &hash)?)
+    Ok(s.api.unfreeze(p, scope, keys.roster_sign(&roster, &proposal.hash()?)?)?.into())
 }
 
 /// `POST /local/v1/vaults/{id}/freeze` with `{"reason":...}` (recover on the vault).
@@ -453,7 +539,7 @@ async fn unfreeze_vault(
     h: HeaderMap,
     Path(id): Path<String>,
     b: Result<Json<LiftOf>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<u64>, HttpError> {
+) -> Result<Json<Value>, HttpError> {
     let LiftOf { at_commit_sequence } = body(b)?;
     governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Vault { vault_id: VaultId::unchecked(id) }, at_commit_sequence)).await
 }
@@ -463,7 +549,7 @@ async fn lift_halt(
     State(s): State<Arc<Stack>>,
     h: HeaderMap,
     b: Result<Json<LiftOf>, axum::extract::rejection::JsonRejection>,
-) -> Result<Json<u64>, HttpError> {
+) -> Result<Json<Value>, HttpError> {
     let LiftOf { at_commit_sequence } = body(b)?;
     governed(s, &h, move |s, p, keys| unfreeze_with(s, p, keys, FreezeScope::Global, at_commit_sequence)).await
 }

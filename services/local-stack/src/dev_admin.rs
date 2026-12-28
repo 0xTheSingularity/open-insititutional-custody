@@ -59,10 +59,29 @@ impl DevelopmentAdminKeys {
         let keys: Self = read(&path)?;
         let public: Vec<(CredentialId, Bytes)> =
             keys.admins.iter().map(|(id, k)| (id.clone(), Bytes(SigningKey::from_bytes(k).verifying_key().to_bytes().to_vec()))).collect();
-        if keys.profile != PROFILE || public != provisioned.admins {
+        // Empty once people took over (`admin_people.rs`).
+        if keys.profile != PROFILE || !(public.is_empty() || public == provisioned.admins) {
             return Err(io("development admin keys do not belong to this local install"));
         }
         Ok(Some(keys))
+    }
+
+    /// Delete the administrator keys from the file, keeping the freeze
+    /// responder's: a freeze only stops things.
+    pub(crate) fn forget_admins(state: &Path) -> OicResult<()> {
+        let path = state.join(FILE);
+        if !path.exists() {
+            return Ok(());
+        }
+        let mut keys: Self = read(&path)?;
+        keys.admins.clear();
+        crate::storage::replace(&path, &keys)
+    }
+
+    /// The administrators on `roster` whose key is held here.
+    pub(crate) fn on_roster(&self, roster: &oic_signer::AdminRoster) -> Vec<&CredentialId> {
+        let held = |id: &CredentialId, k: &[u8; 32]| roster.admin_keys.contains(&(id.clone(), SigningKey::from_bytes(k).verifying_key().into()));
+        self.admins.iter().filter(|(id, k)| held(id, k)).map(|(id, _)| id).collect()
     }
 
     /// The designated freeze responder the authority is configured with.
@@ -89,11 +108,7 @@ impl DevelopmentAdminKeys {
     /// `roster` (with the same key): the administrators whose signatures
     /// count once the roster changed.
     pub(crate) fn roster_sign(&self, roster: &oic_signer::AdminRoster, hash: &Hash32) -> OicResult<Vec<CredentialSignature>> {
-        self.admins
-            .iter()
-            .filter(|(id, k)| roster.admin_keys.contains(&(id.clone(), SigningKey::from_bytes(k).verifying_key().into())))
-            .map(|(id, _)| self.admin_sign(id, hash))
-            .collect()
+        self.on_roster(roster).into_iter().map(|id| self.admin_sign(id, hash)).collect()
     }
 
     /// Signatures of the first two administrators (the genesis quorum) over

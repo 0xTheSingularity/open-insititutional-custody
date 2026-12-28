@@ -66,6 +66,10 @@ impl Installation {
             .unwrap()
             .iter()
             .map(|v| {
+                if let Some(passkey) = v.get("passkey") {
+                    let key = oic_policy_kernel::AdminKey::Passkey(serde_json::from_value(passkey.clone()).unwrap());
+                    return (serde_json::from_value(v["credential_id"].clone()).unwrap(), key);
+                }
                 (
                     serde_json::from_value(v["credential_id"].clone()).unwrap(),
                     VerifyingKey::from_bytes(
@@ -1337,6 +1341,139 @@ async fn superseded_schedule_never_reaches_the_signers_after_a_restart() {
     let now = in_force(&s.ok("GET", "/local/v1/catalog", &reader, None).await);
     assert_eq!(now.config_epoch, Epoch(held.config_epoch.0 + 1));
     assert!(names(&now).contains(&"approver-b".to_string()) && !names(&now).contains(&"approver-a".to_string()), "{:?}", names(&now));
+}
+
+/// One person's administrator key: a software security key.
+struct Admin {
+    key: p256::ecdsa::SigningKey,
+    raw_id: Vec<u8>,
+}
+impl Admin {
+    fn new(seed: u8) -> Self {
+        Admin { key: p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap(), raw_id: vec![seed; 20] }
+    }
+    fn credential_id(&self) -> String {
+        use sha2::Digest as _;
+        format!("admin-{}", &hex::encode(sha2::Sha256::digest(&self.raw_id))[..32])
+    }
+    fn on_roster(&self) -> Value {
+        let sec1 = self.key.verifying_key().to_encoded_point(true);
+        json!([self.credential_id(), {"web_authn": {
+            "public_key_sec1": format!("0x{}", hex::encode(sec1.as_bytes())), "rp_id": PASSKEY_RP,
+            "allowed_origins": [PASSKEY_ORIGIN], "backup_eligible": false,
+        }}])
+    }
+    /// What the approver page posts for `change`: the hash it rebuilt from
+    /// the record, signed by this key.
+    fn sign(&self, change: &str) -> String {
+        use base64::Engine as _;
+        use p256::ecdsa::signature::Signer as _;
+        use sha2::Digest as _;
+        let card: Value = serde_json::from_str(&oic_approval_web::admin_request(change).unwrap()).unwrap();
+        let challenge = hex::decode(card["signed_hash"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+        let client = json!({"type": "webauthn.get", "challenge": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge), "origin": PASSKEY_ORIGIN, "crossOrigin": false}).to_string();
+        let mut auth = sha2::Sha256::digest(PASSKEY_RP.as_bytes()).to_vec();
+        auth.push(0x05);
+        auth.extend_from_slice(&0u32.to_be_bytes());
+        let mut signed = auth.clone();
+        signed.extend_from_slice(&sha2::Sha256::digest(client.as_bytes()));
+        let signature: p256::ecdsa::Signature = self.key.sign(&signed);
+        let answer = json!({"authenticator_data": hex::encode(auth), "client_data_json": hex::encode(client), "signature": hex::encode(signature.to_der().as_bytes())});
+        oic_approval_web::admin_signature(&self.credential_id(), &answer.to_string()).unwrap()
+    }
+}
+
+/// The approver page's origin in front of a running stack.
+struct Page(axum::Router);
+impl Page {
+    fn open(install: &Installation, s: &Server) -> Self {
+        assert_eq!(install.handoff.file_name().unwrap(), "handoff");
+        let origin = "http://127.0.0.1:8788".to_string();
+        let install = install.handoff.parent().unwrap().to_path_buf();
+        Page(oic_service_local_stack::approver::router(oic_service_local_stack::approver::ApproverOrigin { web: install.clone(), install, stack: s.url.clone(), origin, public_origin: None }).unwrap())
+    }
+    async fn send(&self, method: &str, path: &str, body: String) -> (StatusCode, String) {
+        use tower::ServiceExt as _;
+        let request = axum::http::Request::builder().method(method).uri(path).header("host", "127.0.0.1:8788").header("origin", "http://127.0.0.1:8788").body(axum::body::Body::from(body)).unwrap();
+        let reply = self.0.clone().oneshot(request).await.unwrap();
+        let status = StatusCode::from_u16(reply.status().as_u16()).unwrap();
+        (status, String::from_utf8(axum::body::to_bytes(reply.into_body(), 1 << 22).await.unwrap().to_vec()).unwrap())
+    }
+    async fn waiting(&self) -> Vec<String> {
+        let (status, body) = self.send("GET", "/api/admin/changes", String::new()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        serde_json::from_str::<Vec<Value>>(&body).unwrap().iter().map(|c| c["proposal_id"].as_str().unwrap().to_string()).collect()
+    }
+    async fn sign(&self, id: &str, who: &Admin) -> (StatusCode, Value) {
+        let (status, change) = self.send("GET", &format!("/api/admin/changes/{id}"), String::new()).await;
+        assert_eq!(status, StatusCode::OK, "{change}");
+        let (status, body) = self.send("POST", &format!("/api/admin/changes/{id}/signatures"), who.sign(&change)).await;
+        (status, serde_json::from_str(&body).unwrap_or_else(|_| json!({ "raw": body })))
+    }
+}
+
+/// Three people take the administrator keys over from the ones bootstrap
+/// generated: they sign on the approver page's origin with the page's own
+/// code, one signature is never a quorum, this host cannot sign any more,
+/// and the wallet still restarts, pays, freezes and unfreezes.
+/// Verify: `cargo test -p oic-service-local-stack --test money_loop people_take_over`
+#[tokio::test]
+async fn people_take_over_the_administrator_keys() {
+    let install = Installation::new();
+    let (admin, reader) = (install.token("administrator"), install.token("reader"));
+    let people = [Admin::new(31), Admin::new(32), Admin::new(33)];
+    let stranger = Admin::new(34);
+    let body = |who: &[Admin]| Some(json!({"people": who.iter().map(Admin::on_roster).collect::<Vec<_>>()}));
+    let s = Server::start(&install, false).await;
+    let page = Page::open(&install, &s);
+    let take_over = "/local/v1/admin-people";
+    assert_eq!(s.call("POST", take_over, &reader, body(&people)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(s.call("POST", take_over, &admin, body(&people[..2])).await.0, StatusCode::BAD_REQUEST, "nobody could replace a lost key");
+    assert_eq!(s.ok("GET", take_over, &reader, None).await["server_signs"], json!(true));
+
+    s.ok("POST", take_over, &admin, body(&people)).await;
+    let mut rounds = 0;
+    loop {
+        let waiting = page.waiting().await;
+        let Some(id) = waiting.first() else { break };
+        rounds += 1;
+        assert!(rounds < 20, "still waiting: {waiting:?}");
+        assert_eq!(page.sign(id, &stranger).await.0, StatusCode::FORBIDDEN, "not an administrator");
+        let refused = s.call("POST", &format!("/local/v1/configuration-proposals/{id}/approve"), &admin, Some(json!({"credential_id": "local-admin-1"}))).await;
+        assert_eq!(refused.0, StatusCode::CONFLICT, "this host signs nothing for people: {}", refused.1);
+        let (_, one) = page.sign(id, &people[rounds % 3]).await;
+        assert_eq!(one["state"], json!("pending_approvals"), "one person is not a quorum: {one}");
+        let (_, two) = page.sign(id, &people[(rounds + 1) % 3]).await;
+        assert!(two["state"]["active"].is_object(), "{two}");
+    }
+    let now = s.ok("GET", take_over, &reader, None).await;
+    assert_eq!(now["server_signs"], json!(false));
+    let ids: Vec<&Value> = now["admin_keys"].as_array().unwrap().iter().map(|k| &k[0]).collect();
+    assert_eq!(ids, people.iter().map(|p| json!(p.credential_id())).collect::<Vec<_>>().iter().collect::<Vec<_>>());
+    drop(s);
+
+    // Restarted from disk, where only the freeze responder's key is left.
+    let s = Server::start(&install, false).await;
+    let page = Page::open(&install, &s);
+    let (status, roots) = page.send("GET", "/install/trust.json", String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{roots}");
+    fs::write(install.handoff.join("trust.json"), roots).unwrap();
+    let _ = prepare(&install, &s, "solana", "after-take-over").await;
+    s.ok("POST", "/v1/intents/after-take-over/submit", &install.token("console"), None).await;
+    s.control(&install, "solana", "mined", "advance", None).await;
+    let paid = s.control(&install, "solana", "final", "advance", None).await;
+    assert_eq!(amount(&paid["status"]["balances"][1]["beneficiary_balance"]), 1_234_567, "{paid}");
+
+    let frozen = s.ok("POST", "/local/v1/vaults/operating/freeze", &admin, Some(json!({"reason": "drill"}))).await;
+    let lift = Some(json!({"at_commit_sequence": frozen["commit_sequence"]}));
+    let request = s.ok("POST", "/local/v1/vaults/operating/unfreeze", &admin, lift.clone()).await;
+    let id = request["proposal_id"].as_str().unwrap();
+    assert_eq!(page.waiting().await, [id]);
+    assert_eq!(page.sign(id, &people[0]).await.1["state"], json!("pending_approvals"));
+    assert_eq!(page.sign(id, &people[0]).await.1["state"], json!("pending_approvals"), "the same person again counts once");
+    assert!(page.sign(id, &people[1]).await.1["state"]["active"].is_object());
+    assert_eq!(s.call("POST", "/local/v1/vaults/operating/unfreeze", &admin, lift).await.0, StatusCode::NOT_FOUND, "lifted");
+    assert!(page.waiting().await.is_empty());
 }
 
 async fn assert_open_rejected(install: &Installation) {

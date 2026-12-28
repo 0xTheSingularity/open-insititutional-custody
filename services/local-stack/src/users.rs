@@ -387,6 +387,9 @@ fn enroll_user_wallet(s: &Stack, root: &RootId) -> OicResult<UserWallet> {
     let keys = s.dev_admin.as_ref().ok_or_else(|| {
         OicError::new(ErrorCode::Conflict, "this install has no development admin keys; bootstrap a new install to enroll super wallet users' wallets")
     })?;
+    if !s.server_signs()? {
+        return Err(OicError::new(ErrorCode::Conflict, "people hold the administrator keys, and enrolling a super wallet user's wallet still needs the ones this host had"));
+    }
     let admin = s.api.credentials.iter().find(|c| c.credential_id == crate::provision::administrator()).cloned().ok_or_else(|| {
         OicError::new(ErrorCode::Conflict, "this install has no administrator credential; bootstrap a new install to enroll super wallet users' wallets")
     })?;

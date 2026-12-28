@@ -298,6 +298,17 @@ const fold = (credential) => ({
 
 /** Show one Admin change, rebuilt from its record, ready to sign. */
 async function reviewChange(id, keys) {
+  if (id === "next") {
+    clearInterval(timer);
+    for (const section of ["review", "admin", "done"]) $(section).hidden = true;
+    $("heading").textContent = "Sign an Admin change";
+    try {
+      id = await nextChange(keys);
+    } catch (e) {
+      return status(String(e.message ?? e), "bad");
+    }
+    if (!id) return status("Nothing is waiting for your signature.", "ok");
+  }
   const seq = ++reviewSeq;
   const superseded = () => seq !== reviewSeq;
   clearInterval(timer);
@@ -312,7 +323,7 @@ async function reviewChange(id, keys) {
     const text = new TextDecoder().decode(record);
     const card = JSON.parse(adminRequest(text));
     const proposal = JSON.parse(text);
-    const { current } = JSON.parse(new TextDecoder().decode(roster));
+    const current = JSON.parse(new TextDecoder().decode(roster));
     const passkeys = current.admin_keys.filter(([, key]) => key.web_authn);
     $("admin-title").textContent = card.title;
     $("admin-rows").replaceChildren(
@@ -338,6 +349,16 @@ async function reviewChange(id, keys) {
   }
 }
 
+/** An Admin key is named after its own key id. */
+const adminName = async (rawId) => `admin-${hex(await crypto.subtle.digest("SHA-256", rawId)).slice(0, 32)}`;
+
+/** The oldest waiting change none of `keys` signed yet, if any. */
+async function nextChange(keys) {
+  const mine = await Promise.all(keys.map((key) => adminName(unhex(key))));
+  const waiting = JSON.parse(new TextDecoder().decode(await bytes("/api/admin/changes")));
+  return waiting.find((c) => !c.signatures.some((s) => mine.includes(s.credential_id)))?.proposal_id;
+}
+
 /** Sign the change on screen with whichever Admin key the person taps. */
 async function signChange({ seq, id, card, passkeys, keys }) {
   $("admin-sign").disabled = true;
@@ -356,8 +377,8 @@ async function signChange({ seq, id, card, passkeys, keys }) {
       .catch((e) => {
         throw e.name === "NotAllowedError" ? new Error("The key was not used, so nothing was signed. Try again when you are ready.") : e;
       });
-    // An Admin key is named after its own key id, so the tap says whose it is.
-    const name = `admin-${hex(await crypto.subtle.digest("SHA-256", credential.rawId)).slice(0, 32)}`;
+    // The tap says whose key it is.
+    const name = await adminName(credential.rawId);
     if (!passkeys.some(([admin]) => admin === name)) throw new Error("That is not an Admin key of this wallet, so nothing was signed.");
     if (seq !== reviewSeq) throw new Error("Another change was opened while signing; nothing was sent.");
     const r = await fetch(`/api/admin/changes/${encodeURIComponent(id)}/signatures`, {
@@ -386,6 +407,9 @@ async function signChange({ seq, id, card, passkeys, keys }) {
             : "It has every signature it needs and is in force.";
     $("done").hidden = false;
     status("Signature sent.", "ok");
+    // The signature is in; not finding the next change must not look like a failure.
+    $("admin-next").hidden = !(await nextChange(keys).catch(() => null));
+    $("admin-next").onclick = () => void reviewChange("next", keys);
   } catch (e) {
     status(String(e.message ?? e), "bad");
     $("admin-reason").textContent = String(e.message ?? e);
