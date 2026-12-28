@@ -51,12 +51,23 @@ export type ApproverEnrollment = {
   label: string;
 };
 
+/** The one key an admin signs changes to the wallet itself with. */
+export type AdminKey = {
+  user_id: string;
+  credential_id: string;
+  raw_credential_id: string;
+  label: string;
+  verifying_key: ApproverEnrollment["credential"]["verifying_key"];
+};
+
 /** What an admin change does once approved. */
 export type AdminChangeAction =
   | { kind: "role"; user_id: string; roles: Role[]; vaults: string[] }
   | { kind: "setting"; key: "mainnet_enabled"; value: boolean }
   | { kind: "custody"; proposal_id: string }
   | { kind: "approval_key"; enrollment: ApproverEnrollment }
+  /** Let exactly these people's keys sign changes to the wallet. */
+  | { kind: "admin_people"; people: AdminKey[] }
   /** Lift exactly the freeze committed at `at_commit_sequence` (a vault, or `global` for the halt). */
   | { kind: "unfreeze"; scope: string; at_commit_sequence: number };
 
@@ -139,6 +150,9 @@ function apply(db: DatabaseSync, actor: Principal, change: AdminChange): AdminCh
     // The console quorum is met; `POST custody-api/v1/approval-keys/{change}/enroll`
     // now has the custody admins sign the key in (custody-admin.ts).
     audit(db, actor.username, "approval_key.quorum", action.enrollment.credential.credential_id, `quorum=${change.change_id}`);
+  } else if (action.kind === "admin_people") {
+    // `POST custody-api/v1/admin-people/{change}/apply` now starts it.
+    audit(db, actor.username, "admin_people.quorum", action.people.map((p) => p.credential_id).join(","), `quorum=${change.change_id}`);
   } else if (action.kind === "unfreeze") {
     // The console quorum is met; `POST custody-api/v1/freezes/.../lift` now
     // has the custody admin quorum sign this freeze's UnfreezeProposal.
@@ -324,6 +338,57 @@ export function proposeApprovalKeyChange(db: DatabaseSync, actor: Principal, enr
   save(db, change);
   audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; ${enrollment.credential.credential_id}; needs ${change.required} of ${eligible.length} admins`);
   return change;
+}
+
+/** Active admins, with the Admin key each added. */
+export function adminsWithKeys(db: DatabaseSync): { user_id: string; display_name: string; key: AdminKey | null }[] {
+  const names = new Map((db.prepare("SELECT user_id, display_name FROM users").all() as { user_id: string; display_name: string }[]).map((u) => [u.user_id, u.display_name]));
+  return voters(db, { kind: "custody", proposal_id: "" }).map((user_id) => ({
+    user_id,
+    display_name: names.get(user_id) ?? user_id,
+    key: getRecord<AdminKey>(db, "admin-key", user_id)?.value ?? null,
+  }));
+}
+
+/**
+ * Open the console admin quorum to have every active admin's own key sign
+ * changes to the wallet, in place of whoever signs them now. Needs one key
+ * more than {@link ADMIN_QUORUM}, so the others can replace a lost one.
+ */
+export function proposeAdminPeople(db: DatabaseSync, actor: Principal): AdminChange {
+  requireCapability(actor, "people.manage");
+  const admins = adminsWithKeys(db);
+  const missing = admins.filter((a) => !a.key).map((a) => a.display_name);
+  if (admins.length <= ADMIN_QUORUM) throw new AuthError(409, `This needs ${ADMIN_QUORUM + 1} admins, so that the others can replace a lost key.`);
+  if (missing.length) throw new AuthError(409, `Every admin adds an Admin key first. Still missing: ${missing.join(", ")}.`);
+  const people = admins.map((a) => a.key!);
+  const same = JSON.stringify(people);
+  const open = listRecords<AdminChange>(db, "admin-change")
+    .map((r) => expire(db, r.value))
+    .find((c) => c.action.kind === "admin_people" && c.status === "pending" && JSON.stringify(c.action.people) === same);
+  if (open) return open;
+  const change: AdminChange = {
+    change_id: `chg-${randomBytes(6).toString("hex")}`,
+    action: { kind: "admin_people", people },
+    summary: `Let ${admins.map((a) => a.display_name).join(", ")} sign wallet changes with their own keys`.slice(0, 160),
+    status: "pending",
+    required: ADMIN_QUORUM,
+    approvals: [{ user_id: actor.user_id, at: now() }],
+    proposed_by: actor.user_id,
+    created_at: now(),
+    expires_at: now() + EXPIRY_SECONDS,
+    decided_at: null,
+    reason: null,
+  };
+  save(db, change);
+  audit(db, actor.username, "admin_change.propose", change.change_id, `${change.summary}; ${people.map((p) => p.credential_id).join(",")}`);
+  return change;
+}
+
+/** The people the console quorum approved as `changeId`, or null. */
+export function approvedAdminPeople(db: DatabaseSync, changeId: string): AdminKey[] | null {
+  const change = getRecord<AdminChange>(db, "admin-change", changeId)?.value;
+  return change?.status === "applied" && change.action.kind === "admin_people" ? change.action.people : null;
 }
 
 /** The enrollment the console quorum approved as `changeId`, or null. */

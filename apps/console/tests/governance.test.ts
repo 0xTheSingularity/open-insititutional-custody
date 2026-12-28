@@ -36,6 +36,8 @@ async function world(t: TestContext) {
     let raw = "";
     for await (const chunk of request) raw += chunk;
     const body = raw ? JSON.parse(raw) : null;
+    // Every proposal asks who signs; here the custody service itself does.
+    if (request.url === "/local/v1/admin-people") return void response.setHeader("content-type", "application/json").end('{"server_signs":true}');
     seen.push({ method: request.method!, url: request.url!, auth: String(request.headers.authorization), body });
     response.setHeader("content-type", "application/json");
     const url = request.url!;

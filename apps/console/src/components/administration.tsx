@@ -98,6 +98,7 @@ import {
 import { roleLabels, roles, type Role } from "@/lib/roles";
 import type { PersonView } from "@/lib/auth";
 import type { AdminChange } from "@/lib/admin-changes";
+import { AdminKeys, startTakeOver } from "@/components/admin-keys";
 import { ApprovalKeys } from "@/components/approval-keys";
 import { CustodyProposalDetails, activeReceipt, rejectedReason, scheduledAt, type CustodyProposal } from "@/components/custody-proposal";
 import { createPasskey, getPasskey, type CreateOptions, type GetOptions } from "@/lib/passkey-client";
@@ -468,6 +469,7 @@ function AdminChanges({
   const enrollKey = async (change: AdminChange) => {
     try {
       const r = (await custodyRequest(`approval-keys/${change.change_id}/enroll`, { method: "POST" })) as { state: string; activates_at?: number };
+      if (r.state === "signatures") return " It waits for Admin keys: sign it above, then finish it here.";
       return r.state === "active" ? " The key can approve transfers now." : ` Finish it here after ${time(r.activates_at ?? 0)}, when its waiting time has passed.`;
     } finally {
       activeKeys.reload();
@@ -476,7 +478,8 @@ function AdminChanges({
   const lift = async (change: AdminChange) => {
     if (change.action.kind !== "unfreeze") return "";
     try {
-      const r = (await custodyRequest(`${freezePath(change.action.scope)}/lift`, { method: "POST" })) as { commit_sequence: number };
+      const r = (await custodyRequest(`${freezePath(change.action.scope)}/lift`, { method: "POST" })) as { commit_sequence: number | null };
+      if (r.commit_sequence === null) return " It waits for Admin keys: sign it above.";
       return ` Lifted at authority commit ${r.commit_sequence}.`;
     } finally {
       freezes.reload();
@@ -503,7 +506,7 @@ function AdminChanges({
         ? ` The custody service signed it; activate it here after ${new Date((scheduledAt(state) ?? 0) * 1000).toLocaleString()}, when its widening delay has passed.`
         : state && typeof state === "object" && "rejected" in state
           ? ` The custody service rejected it: ${String((state as { rejected: { reason?: unknown } }).rejected.reason ?? "propose it again")}.`
-          : ` The custody service recorded the signatures and is still waiting for more: the signer administrators in force, and those of any scheduled signer trust change, must also reach their quorum through POST /v1/configuration-proposals/${change.action.proposal_id}/approvals.`;
+          : ` It still waits for signatures. If an Admin keys box shows above, sign it there. Otherwise the signer administrators in force, and those of any scheduled signer trust change, must also reach their quorum through POST /v1/configuration-proposals/${change.action.proposal_id}/approvals.`;
   };
   const activateCustody = (change: AdminChange) =>
     void action.run(async () => {
@@ -533,6 +536,7 @@ function AdminChanges({
       if (result.status !== "applied") return `Approved (${result.approvals.length} of ${result.required}).`;
       if (result.action.kind === "unfreeze") return `${result.summary}: approved.${await lift(result)}`;
       if (result.action.kind === "approval_key") return `${result.summary}: approved.${await enrollKey(result)}`;
+      if (result.action.kind === "admin_people") return `${result.summary}: approved.${await startTakeOver(result.change_id)}`;
       const signed = await signCustody(result);
       setProposalRefresh((n) => n + 1);
       return `${result.summary}: approved and recorded in the audit log.${signed}`;
@@ -552,7 +556,7 @@ function AdminChanges({
         <CardTitle className="text-base">Admin changes waiting for a quorum</CardTitle>
         <CardDescription>
           Granting or removing Admin, turning mainnet on, allowing an address, adding a token,
-          changing a policy, adding an approval key and lifting a freeze take effect only after 2 admins approve,
+          changing a policy, adding an approval key, handing over Admin signing and lifting a freeze take effect only after 2 admins approve,
           each with a fresh passkey prompt. The
           proposer counts as the first approval; the person being changed
           cannot approve. Unapproved changes expire after 48 hours.
@@ -1148,6 +1152,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
     return (
       <div className="space-y-6">
         {header}
+        <AdminKeys principal={principal} changes={changes.data} waitingOnly />
         {readTeam ? <AdminChanges principal={principal} changes={changes} names={names} offboarded={offboarded} onApplied={people.reload} /> : <Notice title="Read-only">Pending admin changes are visible to admins and auditors.</Notice>}
       </div>
     );
@@ -1220,6 +1225,7 @@ export function TeamView({ principal, pending }: { principal: Principal; pending
       {readTeam && !people.data && !people.error && <p className="text-sm text-muted-foreground">Loading people…</p>}
       <YourPasskeys />
       <ApprovalKeys principal={principal} />
+      <AdminKeys principal={principal} changes={changes.data} onProposed={changes.reload} />
       {!readTeam && (
         <Notice title="Your access">
           You are {principal.roles.map((r) => roleLabels[r]).join(" + ")} on{" "}
@@ -1646,11 +1652,11 @@ function PoliciesSection({ principal }: { principal: Principal }) {
                     void action.run(async () => {
                       const reply = (await custodyRequest(`policy-drafts/${open.draft_id}/propose`, { method: "POST" })) as {
                         proposal: { proposal_id: string; policy_epoch?: number };
-                        change: AdminChange;
+                        change: AdminChange | null;
                       };
                       drafts.reload();
                       return `Proposed as ${reply.proposal.proposal_id}. ${
-                        reply.change.status === "applied" ? "The admin quorum is met." : "Another admin approves it at Team & access → Pending changes."
+                        !reply.change ? "It waits for Admin keys: sign it at Team & access → Pending changes." : reply.change.status === "applied" ? "The admin quorum is met." : "Another admin approves it at Team & access → Pending changes."
                       } The active policy is unchanged until then.`;
                     })
                   }
@@ -1913,8 +1919,9 @@ function FreezeSection({ principal }: { principal: Principal }) {
                 disabled={action.busy}
                 onClick={() =>
                   void action.run(async () => {
-                    const reply = (await custodyRequest(`${freezePath(freezeKey(f))}/lift-request`, { method: "POST" })) as { change: AdminChange };
+                    const reply = (await custodyRequest(`${freezePath(freezeKey(f))}/lift-request`, { method: "POST" })) as { change: AdminChange | null };
                     changes.reload();
+                    if (!reply.change) return "It waits for Admin keys: sign it at Team & access → Pending changes.";
                     return reply.change.status === "applied"
                       ? "The admin quorum already approved this lift. Lift it from Team & access → Pending changes."
                       : `Lift requested (${reply.change.approvals.length} of ${reply.change.required}). Another admin approves it at Team & access → Pending changes; the freeze stays until then.`;

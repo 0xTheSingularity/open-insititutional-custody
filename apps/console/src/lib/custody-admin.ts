@@ -33,7 +33,7 @@ import { randomBytes } from "node:crypto";
 import { addressBytes } from "./addresses";
 import { AuthError, audit, authenticate, requireCapability, type Principal } from "./auth";
 import type { Capability } from "./roles";
-import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet, approvedApprovalKey, type ApproverEnrollment } from "./admin-changes";
+import { ADMIN_QUORUM, custodyQuorumMet, custodyVoters, proposeCustodyChange, proposeUnfreezeChange, unfreezeQuorumMet, approvedAdminPeople, approvedApprovalKey, type ApproverEnrollment } from "./admin-changes";
 import type { PolicyDraft } from "./console-routes";
 import { custodyConfig } from "./custody-server";
 import { validateDraft, type ActivePolicy } from "./policy";
@@ -65,7 +65,7 @@ type Route = {
   method: "GET" | "POST";
   capability: Capability;
   upstream: string;
-  kind: "lookup" | "destination" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill" | "approval-key";
+  kind: "lookup" | "destination" | "asset" | "policy" | "read" | "sign" | "activate" | "reopen" | "draft" | "freeze" | "lift-request" | "lift" | "webhooks" | "webhook" | "credentials" | "credential" | "revoke" | "drill" | "approval-key" | "admin-people" | "take-over";
   id?: string;
   /** Freeze routes: `global` or the vault id. */
   scope?: string;
@@ -92,6 +92,9 @@ function route(path: string, method: string): Route | null {
     if (!/^[\x21-\x7e]{1,128}$/.test(id) || id === "." || id === "..") return null;
     return { method, capability: "config.request", upstream: `/v1/api-credentials/${encodeURIComponent(id)}/revocations`, kind: "revoke", id };
   }
+  if (path === "admin-people" && method === "GET") return { method, capability: "admin.read", upstream: "/local/v1/admin-people", kind: "admin-people" };
+  const people = /^admin-people\/(chg-[0-9a-f]{12})\/apply$/.exec(path);
+  if (people && method === "POST") return { method, capability: "people.manage", upstream: "/local/v1/admin-people", kind: "take-over", id: people[1] };
   if (path === "recovery-drills" && method === "POST") return { method, capability: "recovery.record", upstream: "/v1/recovery-drills", kind: "drill" };
   const freeze = /^freezes\/(global|vaults\/([^/]+))(\/lift-request|\/lift)?$/.exec(path);
   if (freeze && method === "POST") {
@@ -122,7 +125,7 @@ function route(path: string, method: string): Route | null {
 export function isCustodyAdminPath(path: string, method = "GET"): boolean {
   // Reading drills is a plain read through the read bearer (custody-server.ts).
   if (path === "recovery-drills") return method === "POST";
-  return /^(approval-keys\/[^/]+\/enroll|api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|destinations\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
+  return /^(approval-keys\/[^/]+\/enroll|admin-people(\/[^/]+\/apply)?|api-credentials(\/proposals|\/[^/]+\/revocations)?|assets\/lookup|assets\/proposals|destinations\/proposals|policies\/proposals|configuration-proposals\/[^/]+(\/sign|\/activate|\/reopen)?|policy-drafts\/[^/]+\/propose|webhooks|freezes\/(global|vaults\/[^/]+)(\/lift-request|\/lift)?)$/.test(path);
 }
 
 /** A freeze in force as `GET /v1/freezes` lists it; `scope` is `"global"` or `{ vault: { vault_id } }`. */
@@ -319,6 +322,29 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
     if (got.status !== 200) return refusal(got.status, got.value, "The custody service could not list API credentials.");
     return Array.isArray(got.value) ? Response.json(got.value, { headers }) : fail(502, "The custody service returned an unreadable credential inventory.");
   }
+  if (r.kind === "admin-people") {
+    const [status, waiting] = await Promise.all([upstream(config.origin, admin, r.upstream, "GET"), upstream(config.origin, admin, "/local/v1/admin-changes", "GET")]).catch(() => []);
+    if (!status || !waiting) return fail(502, "The custody service is unavailable.");
+    if (status.status !== 200 || waiting.status !== 200) return refusal(status.status !== 200 ? status.status : waiting.status, status.value, "The custody service could not list its administrators.");
+    const { server_signs, admin_quorum, admin_keys } = status.value as { server_signs: boolean; admin_quorum: number; admin_keys: [string, unknown][] };
+    const changes = waiting.value as { proposal_id: string; signatures: { credential_id: string }[] }[];
+    return Response.json(
+      { server_signs, admin_quorum, admins: admin_keys.map(([id]) => id), waiting: changes.map((c) => ({ proposal_id: c.proposal_id, signed_by: c.signatures.map((x) => x.credential_id) })) },
+      { headers },
+    );
+  }
+  if (r.kind === "take-over") {
+    const approved = withDb(env, (db) => {
+      const people = approvedAdminPeople(db, r.id!);
+      if (people) audit(db, principal.username, "admin_people.start", r.id!, people.map((p) => p.credential_id).join(","));
+      return people;
+    });
+    if (!approved) return fail(409, "The admins have not approved this hand-over yet.");
+    const got = await upstream(config.origin, admin, r.upstream, "POST", { people: approved.map((p) => [p.credential_id, p.verifying_key]) }).catch(() => null);
+    if (!got) return fail(502, "The custody service did not confirm the hand-over. Start it again: repeating this is harmless.");
+    if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the hand-over.");
+    return Response.json({ waiting: (got.value as unknown[]).length }, { headers });
+  }
   if (r.kind === "approval-key") return enrollApprovalKey(principal, r, config.origin, admin, env);
   if (r.kind === "draft") return proposeDraft(principal, r, config.origin, admin, env);
   if (r.kind === "lift-request" || r.kind === "lift") return liftFreeze(principal, r, config.origin, admin, env);
@@ -369,6 +395,11 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   }
 
   if (r.kind === "sign") {
+    // People sign on the approver page; report where the change stands.
+    if (await peopleSign(config.origin, admin)) {
+      const got = await upstream(config.origin, admin, `/v1/configuration-proposals/${r.id}`, "GET").catch(() => null);
+      return got?.status === 200 ? Response.json(got.value, { headers }) : fail(502, "The custody service could not return this proposal.");
+    }
     const signers = adminSigners(env);
     let last: unknown = null;
     for (const credential_id of signers) {
@@ -462,6 +493,7 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
   const proposal = got.value as Record<string, unknown>;
   const id = String(proposal.proposal_id ?? "");
   if (!PROPOSAL.test(id)) return fail(502, "The custody service returned an unreadable proposal.");
+  if (await peopleSign(config.origin, admin)) return Response.json({ proposal, change: null }, { status: 201, headers });
   try {
     const change = withDb(env, (db) => proposeCustodyChange(db, principal, id, summaryOf(r.kind, body!, proposal)));
     return Response.json({ proposal, change }, { status: 201, headers });
@@ -472,6 +504,17 @@ export async function handleCustodyAdmin(request: Request, path: string, env: Re
 
 const adminSigners = (env: Readonly<Record<string, string | undefined>>) =>
   (env.OIC_CONSOLE_CUSTODY_ADMIN_SIGNERS ?? "local-admin-1,local-admin-2").split(",").map((s) => s.trim()).filter(Boolean);
+
+/**
+ * Whether people hold the administrator keys (`/local/v1/admin-people`).
+ * Their signatures on the approver page are then the quorum, so the console
+ * opens no vote of its own. A custody service without that route signs
+ * itself, and refuses to once people hold the keys.
+ */
+async function peopleSign(origin: string, admin: string): Promise<boolean> {
+  const got = await upstream(origin, admin, "/local/v1/admin-people", "GET").catch(() => null);
+  return got?.status === 200 && (got.value as { server_signs?: unknown } | null)?.server_signs === false;
+}
 
 /** The full record for a new address, or the refusal to show. */
 async function destinationRecord(body: Record<string, unknown>, origin: string, admin: string): Promise<Record<string, unknown> | Response> {
@@ -568,6 +611,7 @@ async function enrollApprovalKey(principal: Principal, r: Route, origin: string,
     let proposal = (Array.isArray(got.value) ? got.value[0] : null) as { proposal_id?: unknown; state?: unknown } | null;
     const path = String(proposal?.proposal_id ?? "");
     if (!PROPOSAL.test(path)) return fail(502, "The custody service returned an unreadable proposal.");
+    if (proposal!.state === "pending_approvals" && (await peopleSign(origin, admin))) return Response.json({ state: "signatures" }, { headers });
     if (proposal!.state === "pending_approvals")
       for (const credential_id of adminSigners(env)) {
         const signed = await upstream(origin, admin, `/local/v1/configuration-proposals/${path}/approve`, "POST", { credential_id }).catch(() => null);
@@ -611,6 +655,14 @@ async function liftFreeze(principal: Principal, r: Route, origin: string, admin:
   if (!freeze) return fail(409, scope === "global" ? "No global halt is in force." : `Vault ${scope} is not frozen.`);
   const what = scope === "global" ? "the global halt" : `the freeze of vault ${scope}`;
   if (r.kind === "lift-request") {
+    if (await peopleSign(origin, admin)) {
+      const path = scope === "global" ? "/local/v1/halt/lift" : `/local/v1/vaults/${encodeURIComponent(scope)}/unfreeze`;
+      const got = await upstream(origin, admin, path, "POST", { at_commit_sequence: freeze.at_commit_sequence }).catch(() => null);
+      if (!got) return fail(502, "The custody service did not confirm the request. Asking again is harmless.");
+      if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused the request.");
+      withDb(env, (db) => audit(db, principal.username, "freeze.lift_request", scope, `commit ${freeze.at_commit_sequence}; waits for Admin keys`));
+      return Response.json({ freeze, change: null }, { status: 201, headers });
+    }
     try {
       const change = withDb(env, (db) =>
         proposeUnfreezeChange(db, principal, scope, freeze.at_commit_sequence, `Lift ${what} (commit ${freeze.at_commit_sequence}: ${freeze.reason})`),
@@ -635,6 +687,8 @@ async function liftFreeze(principal: Principal, r: Route, origin: string, admin:
   const got = await upstream(origin, admin, r.upstream, "POST", { at_commit_sequence: freeze.at_commit_sequence }).catch(() => null);
   if (!got) return fail(502, "The custody service did not confirm the lift. Read the freezes in force before lifting again.");
   if (got.status !== 200) return refusal(got.status, got.value, "The custody service refused to lift the freeze.");
+  // People hold the keys since this lift was approved: it waits for them.
+  if (typeof got.value !== "number") return Response.json({ lifted: null, commit_sequence: null }, { headers });
   withDb(env, (db) => audit(db, principal.username, "freeze.lifted", scope, `authority commit ${String(got.value)}`));
   return Response.json({ lifted: scope, commit_sequence: got.value }, { headers });
 }
@@ -662,6 +716,7 @@ async function proposeDraft(principal: Principal, r: Route, origin: string, admi
     destinations: [...new Set(c.destinations.map((d) => d.destination_id))],
   });
   if (errors.length) return fail(422, errors.join(" "));
+  const people = await peopleSign(origin, admin);
   const bundle = { ...active, ...saved.value.content, policy_epoch: active.policy_epoch + 1, administrative_signatures: [] };
   try {
     withDb(env, (db) => audit(db, principal.username, "policy.draft_propose", r.id!, `epoch ${bundle.policy_epoch} sent to the custody service`));
@@ -676,7 +731,7 @@ async function proposeDraft(principal: Principal, r: Route, origin: string, admi
   if (!PROPOSAL.test(id)) return fail(502, "The custody service returned an unreadable proposal.");
   try {
     const change = withDb(env, (db) => {
-      const opened = proposeCustodyChange(db, principal, id, `Activate policy epoch ${bundle.policy_epoch} from draft "${saved.value.title}"`);
+      const opened = people ? null : proposeCustodyChange(db, principal, id, `Activate policy epoch ${bundle.policy_epoch} from draft "${saved.value.title}"`);
       const draft: PolicyDraft = { ...saved.value, status: "proposed", proposal_id: id, updated_by: principal.user_id, updated_at: Math.floor(Date.now() / 1000) };
       if (putRecord(db, "policy-draft", draft.draft_id, draft, saved.revision) === null)
         throw new AuthError(409, "The draft changed while it was proposed. The custody proposal is open; find it at Team & access → Pending changes.");

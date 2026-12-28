@@ -20,6 +20,7 @@
  * | GET people/directory (active names and roles only) | funds.read |
  * | POST session/passkey/{options,login,enroll-options,enroll} | none (passkey sign-in and invitation) |
  * | POST passkeys/options, POST passkeys (add your own passkey) | signed in |
+ * | GET admin-keys, POST admin-keys/options, POST admin-keys (your own), POST admin-people (open the vote) | Admin; reading needs `admin.read` |
  * | GET approval-keys (your own), POST approval-keys/options, POST approval-keys | signed in; adding needs the Approver role |
  * | GET people, GET audit, GET audit/export?format=json\|csv, GET admin-changes | admin.read |
  * | POST people, PUT people/{id}, POST people/{id}/{revoke-sessions,disable} | people.manage |
@@ -65,12 +66,13 @@ import {
 import {
   approveAdminChange,
   listAdminChanges,
+  proposeAdminPeople,
   listOwnApprovalKeys,
   mainnetEnabled,
   proposeAdminChange,
   rejectAdminChange,
 } from "./admin-changes";
-import { approvalKeyOptions, requestApprovalKey } from "./approval-keys";
+import { adminKeyOptions, adminKeys, approvalKeyOptions, requestApprovalKey, saveAdminKey } from "./approval-keys";
 import { custodyConfig, readCustody } from "./custody-server";
 import { passkeyCounts } from "./passkeys";
 import { ssoConfig, ssoIdentity } from "./sso";
@@ -113,8 +115,8 @@ const ROUTES: [string, RegExp][] = [
   ["GET", /^session$/],
   ["POST", /^session\/(bootstrap|login|enroll|logout|sso)$/],
   ["POST", /^session\/passkey\/(options|login|enroll-options|enroll)$/],
-  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys|approval-keys)$/],
-  ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options|approval-keys|approval-keys\/options)$/],
+  ["GET", /^(people|people\/directory|audit|audit\/export|freshness|cases|policy-drafts|migrations|admin-changes|settings|passkeys|approval-keys|admin-keys)$/],
+  ["POST", /^(people|policy-drafts|migrations|admin-changes|passkeys|passkeys\/options|approval-keys|approval-keys\/options|admin-keys|admin-keys\/options|admin-people)$/],
   ["POST", /^admin-changes\/chg-[0-9a-f]{12}\/(challenge|approve|reject)$/],
   ["POST", /^super-wallet\/[0-9a-f]{64}\/step-up\/(escrow-withdraw|network-delegation)$/],
   ["PUT", /^people\/[A-Za-z0-9-]{1,64}$/],
@@ -370,6 +372,10 @@ async function route(
     return method === "GET"
       ? { status: 200, body: listOwnApprovalKeys(db, principal) }
       : { status: 201, body: write(db, () => requestApprovalKey(db, principal, body, env)) };
+  if (path === "admin-keys/options") return { status: 200, body: write(db, () => adminKeyOptions(db, principal, env)) };
+  if (path === "admin-keys")
+    return method === "GET" ? { status: 200, body: adminKeys(db, principal, env) } : { status: 201, body: write(db, () => saveAdminKey(db, principal, body, env)) };
+  if (path === "admin-people") return { status: 201, body: write(db, () => proposeAdminPeople(db, principal)) };
   if (path === "settings") {
     requireCapability(principal, "funds.read");
     return { status: 200, body: { mainnet_enabled: mainnetEnabled(db) } };

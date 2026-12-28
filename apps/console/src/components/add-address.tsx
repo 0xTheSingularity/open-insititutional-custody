@@ -59,10 +59,10 @@ export function AddAddress({ catalog }: { catalog: LocalCatalog }) {
             event.preventDefault();
             void action.run(async () => {
               setProposed(false);
-              await custodyRequest("destinations/proposals", { method: "POST", body: { network_id: network, ...fields } });
+              const { change } = (await custodyRequest("destinations/proposals", { method: "POST", body: { network_id: network, ...fields } })) as { change: unknown };
               setFields(empty);
               setProposed(true);
-              return "Address proposed. Another Admin approves it under Pending changes.";
+              return change ? "Address proposed. Another Admin approves it under Pending changes." : "Address proposed. Two Admins sign it under Pending changes.";
             });
           }}
         >
