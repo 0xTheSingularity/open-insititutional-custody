@@ -1464,6 +1464,22 @@ async fn people_take_over_the_administrator_keys() {
     let paid = s.control(&install, "solana", "final", "advance", None).await;
     assert_eq!(amount(&paid["status"]["balances"][1]["beneficiary_balance"]), 1_234_567, "{paid}");
 
+    // An address the people allow is payable after they also sign it into
+    // the signers' enrollment, which is offered to them by itself.
+    let catalog = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    let mut payee: CounterpartyDestination = serde_json::from_value(catalog["destinations"][1].clone()).unwrap();
+    payee.destination_id = DestinationId::unchecked("people-payee");
+    payee.administrative_signatures.clear();
+    s.ok("POST", "/v1/destinations/proposals", &admin, Some(serde_json::to_value(&payee).unwrap())).await;
+    for step in ["the address", "the enrollment"] {
+        let waiting = page.waiting().await;
+        assert_eq!(waiting.len(), 1, "{step}");
+        page.sign(&waiting[0], &people[0]).await;
+        assert!(page.sign(&waiting[0], &people[2]).await.1["state"]["active"].is_object(), "{step}");
+    }
+    let listed = s.ok("GET", "/local/v1/catalog", &reader, None).await;
+    assert!(listed["destinations"].as_array().unwrap().iter().any(|d| d["destination_id"] == "people-payee"), "{listed}");
+
     let frozen = s.ok("POST", "/local/v1/vaults/operating/freeze", &admin, Some(json!({"reason": "drill"}))).await;
     let lift = Some(json!({"at_commit_sequence": frozen["commit_sequence"]}));
     let request = s.ok("POST", "/local/v1/vaults/operating/unfreeze", &admin, lift.clone()).await;

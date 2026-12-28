@@ -267,7 +267,14 @@ impl Stack {
         let mut requests = lock(&self.admin_people.requests)?;
         let Some(at) = requests.iter().position(|r| r.proposal_id == id) else {
             drop(requests);
-            return serde_json::to_value(self.api.approve_configuration(p, id, signature)?).map_err(crate::storage::io);
+            let proposal = self.api.approve_configuration(p, id, signature)?;
+            // Signers pay an approved address only once their enrollment lists
+            // it, which the same people sign as the next change.
+            if matches!((&proposal.change, &proposal.state), (ConfigurationChange::Destination { min_signatures: None, .. }, ProposalState::Active { .. })) {
+                let min_signatures = self.api.coordinator.authority().admin_roster()?.admin_quorum;
+                self.api.propose_enrollment_resign(p, EnrollmentResign { min_signatures })?;
+            }
+            return serde_json::to_value(proposal).map_err(crate::storage::io);
         };
         let authority = self.api.coordinator.authority();
         let roster = authority.admin_roster()?;
